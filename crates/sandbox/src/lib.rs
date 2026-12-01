@@ -90,6 +90,10 @@ impl Daytona {
         })
     }
 
+    pub fn authorized(&self, tenant: &str) -> bool {
+        self.deployments.contains_key(tenant)
+    }
+
     pub fn plan(&self, tenant: &str) -> Result<Execution, Error> {
         self.deployments.get(tenant).ok_or(Error::Denied)?;
         let mut id = [0u8; 16];

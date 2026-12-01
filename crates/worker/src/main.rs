@@ -10,7 +10,7 @@ use regional_sandbox::{Daytona, Deployment};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env, fs,
     path::{Path, PathBuf},
     sync::{
@@ -92,11 +92,26 @@ fn service() -> Result<Arc<Daytona>> {
         .map(Arc::new)
         .map_err(|e| format!("{e:?}"))
 }
+type Timers = Mutex<HashMap<(String, String), Instant>>;
 #[derive(Default)]
-struct CleanupRetries(Mutex<HashMap<(String, String), Instant>>);
+struct CleanupRetries {
+    retry: Timers,
+    observed_since: Timers,
+}
 impl CleanupRetries {
+    fn observation_expired(&self, key: &str, id: &str) -> bool {
+        // Five-minute provider TTL plus one minute for allocation visibility.
+        self.observed_since
+            .lock()
+            .unwrap()
+            .entry((key.into(), id.into()))
+            .or_insert_with(Instant::now)
+            .elapsed()
+            >= Duration::from_secs(360)
+    }
+
     fn admit(&self, key: &str, id: &str) -> bool {
-        let mut retries = self.0.lock().unwrap();
+        let mut retries = self.retry.lock().unwrap();
         let now = Instant::now();
         retries.retain(|_, after| *after > now);
         let slot = (key.to_owned(), id.to_owned());
@@ -113,6 +128,7 @@ fn turn(
     mode: &Mode,
     service: Arc<Daytona>,
     retries: &CleanupRetries,
+    shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
     let tenant = key
         .split('/')
@@ -123,10 +139,12 @@ fn turn(
         runtime: runtime.clone(),
         key: key.into(),
     };
+    let authorized = service.authorized(&tenant);
     let mut remote = Remote {
         object: object.clone(),
         tenant,
         service,
+        shutdown: shutdown.clone(),
     };
 
     let state = object.inspect()?;
@@ -143,15 +161,38 @@ fn turn(
             }
             let e = serde_json::from_value(c["execution"].clone())
                 .map_err(|_| "invalid execution identity")?;
-            if let Err(err) = remote.cleanup(id, &e, c["sandbox_id"].is_string()) {
+            if let Err(err) = remote.cleanup(id, &e, c, retries) {
                 eprintln!("sandbox cleanup pending for {key}: {err}");
+            } else {
+                retries
+                    .observed_since
+                    .lock()
+                    .unwrap()
+                    .remove(&(key.into(), id.into()));
             }
             break;
         }
     }
-    let mut driver =
-        Driver::new(object, mode.model()?, 16, Duration::from_secs(90)).with_sandbox(remote);
-    driver.step().map(|_| ())
+    if shutdown.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let mut model = mode.model(authorized)?;
+    model.shutdown = shutdown;
+    let mut driver = Driver::new(object, model, 16, Duration::from_secs(90));
+    if authorized {
+        driver = driver.with_sandbox(remote);
+    }
+    if let agent_driver::Step::Blocked { call_id, reason } = driver.step()? {
+        if let Some(run) = state["calls"]
+            .as_array()
+            .and_then(|calls| calls.iter().find(|c| c["call_id"] == call_id))
+            .and_then(|c| c["run_id"].as_str())
+        {
+            eprintln!("{key} cancelling run {run}: {reason}; configure REGIONAL_DAYTONA_CONFIG for this tenant");
+            driver.cancel(run)?;
+        }
+    }
+    Ok(())
 }
 fn authority(db: &Path) -> Result<Arc<Runtime>> {
     match env::var("REGIONAL_BACKEND")
@@ -213,40 +254,68 @@ fn run() -> Result<()> {
     }
     let pause = env::var_os("REGIONAL_PAUSE_FILE").map(PathBuf::from);
     let mode = Mode::load()?;
-    let _ = mode.model()?;
+    let _ = mode.model(false)?;
     let service = service()?;
     let runtime = authority(&db)?;
     let retries = CleanupRetries::default();
     let mut scheduler = schedule::Schedule::default();
-    while !stop.load(Ordering::Acquire) {
-        if !pause
-            .as_ref()
-            .is_some_and(|p| p.try_exists().unwrap_or(true))
-        {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|e| e.to_string())?
-                .as_secs() as i64;
-            match runtime.ready_agents(now) {
-                Ok(keys) => thread::scope(|scope| {
-                    for key in scheduler.batch(keys, parallel) {
-                        if stop.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let (runtime, mode, service, retries) =
-                            (&runtime, &mode, service.clone(), &retries);
-                        scope.spawn(move || {
-                            if let Err(e) = turn(runtime, &key, mode, service, retries) {
-                                eprintln!("worker turn {key}: {e}")
+    thread::scope(|scope| -> Result<()> {
+        let mut active = HashMap::<String, thread::ScopedJoinHandle<'_, ()>>::new();
+        while !stop.load(Ordering::Acquire) {
+            active.retain(|_, task| !task.is_finished());
+            if active.len() < parallel
+                && !pause
+                    .as_ref()
+                    .is_some_and(|p| p.try_exists().unwrap_or(true))
+            {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|e| e.to_string())?
+                    .as_secs() as i64;
+                match runtime.ready_agents(now) {
+                    Ok(keys) => {
+                        // Another worker can finish cleanup between discovery passes.
+                        let ready: HashSet<_> = keys.iter().map(String::as_str).collect();
+                        retries
+                            .observed_since
+                            .lock()
+                            .unwrap()
+                            .retain(|(key, _), _| ready.contains(key.as_str()));
+                        retries
+                            .retry
+                            .lock()
+                            .unwrap()
+                            .retain(|_, until| *until > Instant::now());
+
+                        for key in scheduler
+                            .batch(keys, parallel - active.len(), |t| active.contains_key(t))
+                        {
+                            if stop.load(Ordering::Acquire) {
+                                break;
                             }
-                        });
+                            let tenant = key.split('/').nth(1).unwrap().to_owned();
+                            let (runtime, mode, service, retries) =
+                                (&runtime, &mode, service.clone(), &retries);
+                            let shutdown = stop.clone();
+                            active.insert(
+                                tenant,
+                                scope.spawn(move || {
+                                    if let Err(e) =
+                                        turn(runtime, &key, mode, service, retries, shutdown)
+                                    {
+                                        eprintln!("worker turn {key}: {e}");
+                                    }
+                                }),
+                            );
+                        }
                     }
-                }),
-                Err(e) => eprintln!("worker discovery: {e}"),
+                    Err(e) => eprintln!("worker discovery: {e}"),
+                }
             }
+            thread::sleep(Duration::from_millis(500));
         }
-        thread::sleep(Duration::from_millis(500));
-    }
+        Ok(())
+    })?;
     Ok(())
 }
 fn main() {

@@ -38,7 +38,7 @@ fn published_runs_through_driver() {
         let key = format!("agent/t/{name}");
         let mut d = Driver::new(
             Object::open(&db, &key).unwrap(),
-            Mode::Demo.model().unwrap(),
+            Mode::Demo.model(true).unwrap(),
             16,
             Duration::from_secs(10),
         )
@@ -91,6 +91,7 @@ fn replay_and_active_claim_are_inert() {
         &Mode::Demo,
         svc,
         &CleanupRetries::default(),
+        Default::default(),
     )
     .unwrap();
     assert_eq!(r.inspect().unwrap()["calls"][0]["status"], "started");
@@ -108,11 +109,14 @@ fn fair_batches() {
     .map(String::from)
     .collect::<Vec<_>>();
     let mut s = schedule::Schedule::default();
-    assert_eq!(s.batch(keys.clone(), 2), ["agent/a/x", "agent/b/x"]);
-    assert_eq!(s.batch(keys, 2), ["agent/c/x", "agent/a/y"]);
+    assert_eq!(
+        s.batch(keys.clone(), 2, |_| false),
+        ["agent/a/x", "agent/b/x"]
+    );
+    assert_eq!(s.batch(keys, 2, |_| false), ["agent/c/x", "agent/a/y"]);
 }
 #[test]
-fn denied_tenant_gets_tool_receipt() {
+fn denied_tenant_finishes_without_scheduling_sandbox() {
     let dir = tempdir().unwrap();
     let db = dir.path().join("authority.sqlite");
     let key = "agent/t/demo";
@@ -130,12 +134,18 @@ fn denied_tenant_gets_tool_receipt() {
             &Mode::Demo,
             svc.clone(),
             &CleanupRetries::default(),
+            Default::default(),
         )
         .unwrap();
     }
     let state = r.inspect().unwrap();
     assert_eq!(state["runs"][0]["status"], "completed");
-    assert_eq!(state["calls"][1]["result"]["exit_code"], 126);
+    assert_eq!(state["calls"].as_array().unwrap().len(), 1);
+    assert!(!r
+        .runtime
+        .ready_agents(1)
+        .unwrap()
+        .contains(&key.to_string()));
 }
 
 #[test]
@@ -167,4 +177,145 @@ fn stale_claim_cannot_dispatch_after_another_owner_claims() {
     }
     let state = object.inspect().unwrap();
     assert_eq!(state["calls"][0]["status"], "started");
+}
+
+#[test]
+fn revoked_capability_cancels_queued_exec_before_claim() {
+    let dir = tempdir().unwrap();
+    let key = "agent/t/revoked";
+    let object = Object::open(&dir.path().join("authority.sqlite"), key).unwrap();
+    let mut driver = Driver::new(
+        object,
+        Mode::Demo.model(true).unwrap(),
+        16,
+        Duration::from_secs(10),
+    )
+    .with_sandbox(Fixture);
+    driver.start("r", "demo:sandbox").unwrap();
+    assert_eq!(driver.step().unwrap(), Step::Model);
+    let runtime = &driver.runtime.runtime;
+    let service = Arc::new(Daytona::new(HashMap::new()).unwrap());
+    turn(
+        runtime,
+        key,
+        &Mode::Demo,
+        service,
+        &Default::default(),
+        Default::default(),
+    )
+    .unwrap();
+    let state = driver.runtime.inspect().unwrap();
+    assert_eq!(state["calls"][1]["status"], "cancelled");
+    assert!(state["calls"][1]["execution"].is_null());
+    assert!(!driver
+        .runtime
+        .runtime
+        .ready_agents(1)
+        .unwrap()
+        .iter()
+        .any(|k| k == key));
+}
+
+#[test]
+fn busy_tenant_preserves_other_tenants_progress_and_its_own_cursor() {
+    let keys = ["agent/a/one", "agent/a/two", "agent/b/one", "agent/c/one"].map(String::from);
+    let mut schedule = schedule::Schedule::default();
+    assert_eq!(
+        schedule.batch(keys.to_vec(), 2, |_| false),
+        ["agent/a/one", "agent/b/one"]
+    );
+    assert_eq!(
+        schedule.batch(keys.to_vec(), 1, |t| t == "a"),
+        ["agent/c/one"]
+    );
+    assert_eq!(schedule.batch(keys.to_vec(), 1, |_| false), ["agent/a/two"]);
+}
+
+#[test]
+fn ambiguous_absence_requires_full_ttl_and_visibility_grace() {
+    let retries = CleanupRetries::default();
+    let key = "agent/t/demo";
+    assert!(!retries.observation_expired(key, "a"));
+    let slot = (key.to_owned(), "a".to_owned());
+    retries
+        .observed_since
+        .lock()
+        .unwrap()
+        .insert(slot.clone(), Instant::now() - Duration::from_secs(359));
+    assert!(!retries.observation_expired(key, "a"));
+    retries
+        .observed_since
+        .lock()
+        .unwrap()
+        .insert(slot, Instant::now() - Duration::from_secs(361));
+    assert!(retries.observation_expired(key, "a"));
+    assert!(!retries.observation_expired(key, "b"));
+}
+
+#[test]
+fn reconciles_lost_submit_reply_before_cleanup_even_after_cancellation() {
+    use regional_sandbox::Outcome;
+    for cancelled in [false, true] {
+        let dir = tempdir().unwrap();
+        let key = "agent/t/recovery";
+        let object = Object::open(&dir.path().join("authority.sqlite"), key).unwrap();
+        let mut driver = Driver::new(
+            object.clone(),
+            Mode::Demo.model(true).unwrap(),
+            16,
+            Duration::from_secs(10),
+        )
+        .with_sandbox(Fixture);
+        driver.start("r", "demo:sandbox").unwrap();
+        driver.step().unwrap();
+        let mut remote = Remote {
+            object,
+            tenant: "t".into(),
+            service: Arc::new(Daytona::new(HashMap::new()).unwrap()),
+            shutdown: Default::default(),
+        };
+        for cmd in [
+            json!({"op":"claim","call_id":"r:2"}),
+            json!({"op":"sandbox_plan","call_id":"r:2","execution":{"tenant":"t","name":"ro-0123456789abcdef0123456789abcdef"}}),
+            json!({"op":"sandbox_submit_attempt","call_id":"r:2","sandbox_id":"s"}),
+        ] {
+            remote.object.send(&event_id().unwrap(), cmd).unwrap();
+        }
+        if cancelled {
+            driver.cancel("r").unwrap();
+        } else {
+            driver.mark_unknown("r:2").unwrap();
+        }
+        let call = &remote.object.inspect().unwrap()["calls"][1];
+        assert!(call["command_id"].is_null());
+        assert!(!remote
+            .reconcile("r:2", call, Outcome::Running("c".into()), |_| panic!(
+                "running"
+            ))
+            .unwrap());
+        let call = &remote.object.inspect().unwrap()["calls"][1];
+        assert_eq!(call["command_id"], "c");
+        assert!(remote
+            .reconcile(
+                "r:2",
+                call,
+                Outcome::Finished {
+                    command_id: "c".into(),
+                    exit_code: 7
+                },
+                |h| {
+                    assert_eq!(h, "c");
+                    Ok(b"partial".to_vec())
+                }
+            )
+            .unwrap());
+        let state = remote.object.inspect().unwrap();
+        assert_eq!(state["calls"][1]["result"]["text"], "partial");
+        assert_eq!(state["calls"][1]["result"]["exit_code"], 7);
+        assert_eq!(state["calls"][1]["resolution"]["actor"], "regional-worker");
+        assert_eq!(state["calls"][1]["cleanup_pending"], true);
+        if cancelled {
+            assert_eq!(state["runs"][0]["status"], "cancelled");
+        }
+    }
 }

@@ -9,7 +9,12 @@ pub struct Schedule {
 impl Schedule {
     // Admit at most one turn per tenant per batch. Rotate both levels even
     // when a tenant or an individual object remains continuously runnable.
-    pub fn batch(&mut self, keys: Vec<String>, limit: usize) -> Vec<String> {
+    pub fn batch(
+        &mut self,
+        keys: Vec<String>,
+        limit: usize,
+        busy: impl Fn(&str) -> bool,
+    ) -> Vec<String> {
         let mut tenants = BTreeMap::<String, Vec<String>>::new();
         for key in keys {
             let mut parts = key.split('/');
@@ -27,7 +32,7 @@ impl Schedule {
         }
         self.last_object
             .retain(|tenant, _| tenants.contains_key(tenant));
-        let mut names: Vec<_> = tenants.keys().cloned().collect();
+        let mut names: Vec<_> = tenants.keys().filter(|t| !busy(t)).cloned().collect();
         let split = names.partition_point(|name| name <= &self.tenant);
         names.rotate_left(split);
         let mut batch = Vec::new();
