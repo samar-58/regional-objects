@@ -1,6 +1,6 @@
 # Private beta delivery plan
 
-These are qualification targets and experiments. No benchmark or recovery drill has run yet.
+The table defines release criteria. Local evidence so far includes abrupt worker death before and after publication, restoration of a published alarm and receipt, rejection of a stale owner, and an online local authority backup restored with committed WAL data. The S3-compatible adapter also passed a loopback HTTP test with Moto 5.2.6: stale conditional writes returned 412, a second client recovered the published alarm, and both revisions' immutable snapshots remained readable. These drills ran on one machine. Zone loss, provider-side execution limits and partner recovery time require separate qualification.
 
 | Stage | Work | Evidence required to advance |
 | --- | --- | --- |
