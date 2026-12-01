@@ -10,9 +10,11 @@ an error for an ambiguous publication. Disable transport retries on sends.
 `Local(inspect, send)` adapts closures with the same argument and return types.
 
 Use `Driver::new(runtime, model, max_requests, timeout)` and call `step()`
-once per dispatch opportunity. The budget counts ordered persisted model
-calls per run across driver restarts. Budget exhaustion leaves the pending
-call inspectable. Use deployment-level concurrency limits, quotas, and
+once per dispatch opportunity. `with_sandbox_budget(limit)` (default 4) caps
+sandbox executions the same way. Both budgets count ordered, completed,
+persisted calls of that kind per run across driver restarts. Exhaustion
+returns `Step::Blocked { call_id, reason }` before any claim and leaves the
+pending call inspectable; the worker cancels that run. Use deployment-level concurrency limits, quotas, and
 provider spending caps across objects and runs. Scripted models consume a
 bounded response queue in memory. A recreated scripted model needs the
 appropriate remaining script from its caller.
@@ -28,8 +30,20 @@ Use `driver.with_sandbox(adapter)` for an isolated execution service.
 Implement `Sandbox::execute(&mut self, call_id, command, stop)` and bind
 the tenant and object identity into the adapter. The adapter enforces its
 own isolation and execution deadline and polls stop. Return at most 4096
-UTF-8 bytes and an i32 exit code. An ambiguous execution error records
-unknown. File tools execute inside the committed claim transaction.
+UTF-8 bytes and an i32 exit code. File tools execute inside the committed
+claim transaction.
+
+Ownership starts only with a fresh `claimed: true` receipt for the selected
+call. A replayed claim returns `Idle`; a lost, malformed or mismatched claim
+returns an error. In both cases another worker may hold the claim, so the
+driver neither dispatches nor marks it unknown. Once this driver owns the
+claim, it re-inspects before and after dispatch. If that inspection fails,
+the deadline passes, the provider or sandbox fails, or result publication
+errors, replays or is rejected, it sends one `operator_mark_unknown` with
+actor `driver` and the reason. The runtime only transitions a still-started
+call, so the driver returns the actual outcome: `Unknown`, `Stopped` for a
+cancelled run, or `Idle` when the result had already committed. It never
+re-dispatches an unknown call.
 
 A crash or ambiguous publication can leave a started call. Inspect it and use
 `mark_unknown(call_id)` after confirming the worker is gone. Use

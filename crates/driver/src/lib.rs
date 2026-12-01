@@ -85,6 +85,7 @@ pub struct Driver<R, M> {
     pub model: M,
     sandbox: Option<Box<dyn Sandbox>>,
     max_requests: usize,
+    max_sandbox_calls: usize,
     timeout: Duration,
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -106,15 +107,76 @@ fn send(r: &mut impl Runtime, cmd: Value) -> Result<Receipt> {
     let id = u128::from_be_bytes(bytes);
     r.send(&format!("{id:032x}"), cmd)
 }
+// The runtime transitions only started calls and returns the actual status.
+fn uncertain(runtime: &mut impl Runtime, id: &str, reason: &str) -> Result<Step> {
+    let receipt = send(
+        runtime,
+        json!({"op":"operator_mark_unknown","call_id":id,
+        "actor":"driver","reason":reason}),
+    )
+    .map_err(|e| format!("{reason}: {e}"))?;
+    let Receipt::Fresh(body) = receipt else {
+        return Err(format!("{reason}: ambiguous unknown receipt"));
+    };
+    match (body["accepted"].as_bool(), body["status"].as_str()) {
+        (Some(true), Some("unknown")) => Ok(Step::Unknown),
+        // Already unknown: a cancellation (which turns started calls unknown)
+        // stays a stop; any other earlier transition stays unknown.
+        (Some(false), Some("unknown")) => Ok(if run_cancelled(runtime, id) {
+            Step::Stopped
+        } else {
+            Step::Unknown
+        }),
+        (Some(false), Some("cancelled")) => Ok(Step::Stopped),
+        (Some(false), Some("completed")) => Ok(Step::Idle),
+        _ => Err(format!("{reason}: unexpected unknown receipt")),
+    }
+}
+fn run_cancelled(runtime: &mut impl Runtime, id: &str) -> bool {
+    let Ok(state) = runtime.inspect() else {
+        return false;
+    };
+    let find = |key: &str, field: &str, value: &str| {
+        state[key]
+            .as_array()?
+            .iter()
+            .find(|v| v[field] == value)
+            .cloned()
+    };
+    find("calls", "call_id", id)
+        .and_then(|c| find("runs", "run_id", c["run_id"].as_str()?))
+        .is_some_and(|r| r["status"] == "cancelled")
+}
+
+enum Interrupt {
+    Cancelled,
+    Completed,
+    Uncertain(&'static str),
+}
+impl Interrupt {
+    fn finish(self, runtime: &mut impl Runtime, id: &str) -> Result<Step> {
+        match self {
+            Self::Cancelled => Ok(Step::Stopped),
+            Self::Completed => Ok(Step::Idle),
+            Self::Uncertain(reason) => uncertain(runtime, id, reason),
+        }
+    }
+}
 impl<R: Runtime, M: Model> Driver<R, M> {
     pub fn new(runtime: R, model: M, max_requests: usize, timeout: Duration) -> Self {
         Self {
             runtime,
             model,
             max_requests,
+            max_sandbox_calls: 4,
             timeout,
             sandbox: None,
         }
+    }
+    /// Limit sandbox executions per run, counting the persisted call ledger.
+    pub fn with_sandbox_budget(mut self, limit: usize) -> Self {
+        self.max_sandbox_calls = limit;
+        self
     }
     pub fn with_sandbox(mut self, sandbox: impl Sandbox + 'static) -> Self {
         self.sandbox = Some(Box::new(sandbox));
@@ -174,7 +236,7 @@ impl<R: Runtime, M: Model> Driver<R, M> {
                 if previous["status"] != "completed" {
                     return false;
                 }
-                if previous["kind"] == "model" {
+                if previous["kind"] == c["kind"] {
                     dispatched += 1
                 }
             }
@@ -187,8 +249,21 @@ impl<R: Runtime, M: Model> Driver<R, M> {
                     });
                     false
                 }
-                Some("sandbox") => true,
-                Some("model") => dispatched < self.max_requests,
+                Some(kind @ ("sandbox" | "model")) => {
+                    let (limit, reason) = if kind == "model" {
+                        (self.max_requests, "model request budget exhausted")
+                    } else {
+                        (self.max_sandbox_calls, "sandbox call budget exhausted")
+                    };
+                    if dispatched < limit {
+                        return true;
+                    }
+                    blocked = Some(Step::Blocked {
+                        call_id: c["call_id"].as_str().unwrap_or_default().into(),
+                        reason,
+                    });
+                    false
+                }
                 _ => false,
             }
         }) else {
@@ -196,13 +271,14 @@ impl<R: Runtime, M: Model> Driver<R, M> {
         };
         let id = call["call_id"].as_str().ok_or("missing call id")?;
         let run = call["run_id"].as_str().ok_or("missing run id")?;
-        let Receipt::Fresh(claim) = send(&mut self.runtime, json!({"op":"claim","call_id":id}))?
-        else {
-            return Ok(Step::Idle);
+        // Until a fresh receipt confirms this worker owns the claim, another
+        // worker may hold it: never dispatch and never mark it unknown.
+        let claim = match send(&mut self.runtime, json!({"op":"claim","call_id":id}))? {
+            Receipt::Replayed => return Ok(Step::Idle),
+            Receipt::Fresh(body) if body["claimed"] == false => return Ok(Step::Idle),
+            Receipt::Fresh(body) if body["claimed"] == true => body,
+            Receipt::Fresh(_) => return Err("unexpected claim receipt".into()),
         };
-        if claim["claimed"] != true {
-            return Ok(Step::Idle);
-        }
         if claim["kind"] != call["kind"] || claim["call_id"] != id || claim["run_id"] != run {
             return Err("claim does not match selected call".into());
         }
@@ -210,69 +286,79 @@ impl<R: Runtime, M: Model> Driver<R, M> {
             return Ok(Step::Tool);
         }
         if claim["kind"] == "model" && !claim["transcript"].is_array() {
-            return Err("unexpected claim receipt".into());
+            return uncertain(&mut self.runtime, id, "unexpected claim receipt");
         }
         let start = Instant::now();
         let runtime = &mut self.runtime;
         let timeout = self.timeout;
-        let mut stopped = false;
+        let mut interruption = None;
         let mut stop = || {
-            stopped = stopped
-                || start.elapsed() >= timeout
-                || runtime.inspect().map_or(true, |s| {
-                    !s["calls"].as_array().is_some_and(|cs| {
-                        cs.iter()
-                            .any(|c| c["call_id"] == id && c["status"] == "started")
-                    })
-                });
-            stopped
+            if interruption.is_none() {
+                interruption = if start.elapsed() >= timeout {
+                    Some(Interrupt::Uncertain("dispatch deadline exceeded"))
+                } else {
+                    let state = runtime.inspect().ok();
+                    let state = state.as_ref().filter(|s| s["version"] == 1);
+                    let lookup = |key: &str, field: &str, value: &str| {
+                        state?[key].as_array()?.iter().find(|v| v[field] == value)?["status"]
+                            .as_str()
+                    };
+                    match (
+                        lookup("runs", "run_id", run),
+                        lookup("calls", "call_id", id),
+                    ) {
+                        (_, Some("completed")) => Some(Interrupt::Completed),
+                        (Some("cancelled"), _) | (_, Some("cancelled")) => {
+                            Some(Interrupt::Cancelled)
+                        }
+                        (Some("active"), Some("started")) if start.elapsed() < timeout => None,
+                        _ => Some(Interrupt::Uncertain("cannot confirm active claim")),
+                    }
+                };
+            }
+            interruption.is_some()
         };
-        let unknown = || (json!({"op":"mark_unknown","call_id":id}), Step::Unknown);
         if stop() {
-            return Ok(Step::Stopped);
+            return interruption.unwrap().finish(runtime, id);
         }
-        let (cmd, outcome) = if claim["kind"] == "sandbox" {
-            let command = claim["command"].as_str().ok_or("missing sandbox command")?;
-            match self
-                .sandbox
-                .as_mut()
-                .ok_or("sandbox unavailable")?
-                .execute(id, command, &mut stop)
-            {
-                Ok((text, code)) if text.len() <= 4096 && u8::try_from(code).is_ok() => (
+        let result = if claim["kind"] == "sandbox" {
+            let (Some(command), Some(sandbox)) = (claim["command"].as_str(), self.sandbox.as_mut())
+            else {
+                return uncertain(runtime, id, "missing sandbox command or capability");
+            };
+            match sandbox.execute(id, command, &mut stop) {
+                Ok((text, code)) if text.len() <= 4096 && u8::try_from(code).is_ok() => Ok((
                     json!({"op":"sandbox_result","call_id":id,"text":text,"exit_code":code}),
                     Step::Sandbox,
-                ),
-                _ => unknown(),
+                )),
+                Ok(_) => Err("invalid sandbox result"),
+                Err(_) => Err("sandbox execution failed"),
             }
         } else {
             match self.model.complete(&claim["transcript"], &mut stop) {
-                Ok(r) if self.sandbox.is_none() && r.tools.iter().any(|t| t["op"] == "exec") => (
-                    json!({"op":"model_result","call_id":id,"text":"Run stopped because the requested sandbox capability is disabled.","tools":[]}),
-                    Step::Model,
-                ),
-                Ok(r) => (
+                Ok(r) if self.sandbox.is_none() && r.tools.iter().any(|t| t["op"] == "exec") => {
+                    Ok((
+                        json!({"op":"model_result","call_id":id,"text":"Run stopped because the requested sandbox capability is disabled.","tools":[]}),
+                        Step::Model,
+                    ))
+                }
+                Ok(r) => Ok((
                     json!({"op":"model_result","call_id":id,"text":r.text,"tools":r.tools}),
                     Step::Model,
-                ),
-                Err(_) => unknown(),
+                )),
+                Err(_) => Err("model request failed"),
             }
         };
         if stop() {
-            if start.elapsed() >= timeout {
-                send(runtime, unknown().0)?;
-                return Ok(Step::Unknown);
-            }
-            return Ok(Step::Stopped);
+            return interruption.unwrap().finish(runtime, id);
         }
-        match send(runtime, cmd)? {
-            Receipt::Fresh(body) if body["accepted"] == false => Ok(Step::Stopped),
-            Receipt::Fresh(body) if outcome == Step::Unknown && body["status"] == "unknown" => {
-                Ok(outcome)
-            }
-            Receipt::Fresh(body) if body["accepted"] == true => Ok(outcome),
-            Receipt::Fresh(_) => Err("unexpected completion receipt".into()),
-            Receipt::Replayed => Ok(Step::Idle),
+        let (cmd, outcome) = match result {
+            Ok(result) => result,
+            Err(reason) => return uncertain(runtime, id, reason),
+        };
+        match send(runtime, cmd) {
+            Ok(Receipt::Fresh(body)) if body["accepted"] == true => Ok(outcome),
+            _ => uncertain(runtime, id, "result rejected or publication unconfirmed"),
         }
     }
 }
