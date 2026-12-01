@@ -13,9 +13,9 @@
 //! - The snapshot is stored inline. The real design uploads a checksummed
 //!   delta/snapshot to regional storage and publishes only a reference.
 //! - `publish` returns `false` both for a stale epoch and for a stale revision;
-//!   callers must re-`load` to tell those apart. There is no ambiguous-outcome
-//!   path because a local commit either returns or errors.
-//! - `due_keys` is a full index scan over one table, not sharded wake summaries.
+//!   callers must inspect the committed receipt to resolve a lost reply. A
+//!   later head alone cannot establish which event advanced the revision.
+//! - `due_keys` uses the local due-time index. Regional storage uses shard hints.
 
 use std::path::Path;
 use std::time::Duration;
