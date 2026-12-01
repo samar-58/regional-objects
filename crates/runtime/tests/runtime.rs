@@ -510,10 +510,15 @@ fn custom_registry_without_builtins() {
 fn tick_rotates_past_a_permanently_failing_key() {
     let dir = tempdir().unwrap();
     let mut cfg = config();
-    cfg.limits = Limits { max_tick_keys: 1, ..Limits::default() };
+    cfg.limits = Limits {
+        max_tick_keys: 1,
+        ..Limits::default()
+    };
     let rt = Runtime::open_worker(&dir.path().join("a.sqlite"), cfg).unwrap();
-    rt.send("counter/acme/a", "e1", json!({"poison_alarm": 1})).unwrap(); // due first, always panics
-    rt.send("counter/acme/b", "e1", json!({"alarm": 2})).unwrap();
+    rt.send("counter/acme/a", "e1", json!({"poison_alarm": 1}))
+        .unwrap(); // due first, always panics
+    rt.send("counter/acme/b", "e1", json!({"alarm": 2}))
+        .unwrap();
     let first = rt.tick_report(10).unwrap();
     assert_eq!((first.fired, first.failures.len()), (0, 1));
     assert_eq!(first.failures[0].0, "counter/acme/a");
@@ -523,14 +528,144 @@ fn tick_rotates_past_a_permanently_failing_key() {
     // The poisoned alarm stays due and is retried, never silently dropped.
     let third = rt.tick_report(10).unwrap();
     assert_eq!(third.failures[0].0, "counter/acme/a");
-    assert_eq!(rt.wake_state("counter/acme/a").unwrap().unwrap()["next_alarm"], 1);
+    assert_eq!(
+        rt.wake_state("counter/acme/a").unwrap().unwrap()["next_alarm"],
+        1
+    );
 }
 
 #[test]
 fn wake_state_reports_one_consistent_head() {
     let dir = tempdir().unwrap();
     let rt = worker(&dir.path().join("a.sqlite"));
-    rt.send("counter/acme/p", "e1", json!({"pending": true, "alarm": 7})).unwrap();
+    rt.send("counter/acme/p", "e1", json!({"pending": true, "alarm": 7}))
+        .unwrap();
     let w = rt.wake_state("counter/acme/p").unwrap().unwrap();
-    assert_eq!(w, json!({"revision": 1, "pending": {"why": "test"}, "next_alarm": 7}));
+    assert_eq!(
+        w,
+        json!({"revision": 1, "pending": {"why": "test"}, "next_alarm": 7})
+    );
+}
+
+fn local_copies(authority: &std::path::Path) -> usize {
+    let root = std::path::PathBuf::from(format!("{}.objects", authority.display()));
+    let Ok(dirs) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    dirs.flatten()
+        .filter_map(|d| std::fs::read_dir(d.path()).ok())
+        .flatten()
+        .flatten()
+        .filter(|f| f.file_name().to_string_lossy().ends_with(".sqlite"))
+        .count()
+}
+
+#[test]
+fn object_cache_eviction_is_bounded_and_keeps_state() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("a.sqlite");
+    let mut cfg = config();
+    cfg.limits = Limits {
+        max_cached_objects: 4,
+        ..Limits::default()
+    };
+    let rt = Runtime::open_worker(&path, cfg).unwrap();
+    for round in 1..=3 {
+        for i in 0..40 {
+            let r = rt
+                .send(
+                    &format!("counter/t/k{i}"),
+                    &format!("e{round}"),
+                    json!({"add": 1}),
+                )
+                .unwrap();
+            assert_eq!(r["reply"]["n"], round);
+            assert!(
+                local_copies(&path) <= 4,
+                "local copies bounded by cache size"
+            );
+        }
+    }
+}
+
+#[test]
+fn concurrent_turns_under_eviction_pressure() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("a.sqlite");
+    let mut cfg = config();
+    cfg.limits = Limits {
+        max_cached_objects: 16,
+        ..Limits::default()
+    };
+    let rt = Arc::new(Runtime::open_worker(&path, cfg).unwrap());
+    let threads: Vec<_> = (0..8)
+        .map(|t| {
+            let rt = rt.clone();
+            std::thread::spawn(move || {
+                for i in 0..60 {
+                    // Overlapping keys across threads plus a hot shared key.
+                    let key = if i % 3 == 0 {
+                        "counter/t/hot".to_owned()
+                    } else {
+                        format!("counter/t/k{}", (i + t) % 24)
+                    };
+                    loop {
+                        match rt.send(&key, &format!("t{t}-{i}"), json!({"add": 1})) {
+                            Ok(_) => break,
+                            Err(Error::Overloaded(_)) => std::thread::yield_now(),
+                            Err(e) => panic!("{key}: {e}"),
+                        }
+                    }
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    let total: i64 = std::iter::once("counter/t/hot".to_owned())
+        .chain((0..24).map(|i| format!("counter/t/k{i}")))
+        .map(|k| {
+            rt.inspect(&k)
+                .unwrap()
+                .map_or(0, |v| v["n"].as_i64().unwrap())
+        })
+        .sum();
+    assert_eq!(total, 8 * 60, "every applied turn is in a published head");
+    assert!(local_copies(&path) <= 16);
+}
+
+#[test]
+fn shared_worker_is_released_and_reopen_reads_new_authority() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("server.sqlite");
+    let rt = Runtime::open_with(&path, config()).unwrap();
+    rt.send("counter/t/x", "e1", json!({"add": 5})).unwrap();
+    assert_eq!(local_copies(&path), 1);
+    drop(rt);
+    assert_eq!(local_copies(&path), 0, "last handle releases local copies");
+
+    // Replace the authority file while no handle is open.
+    for s in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{s}", path.display()));
+    }
+    let rt = Runtime::open_with(&path, config()).unwrap();
+    assert_eq!(rt.inspect("counter/t/x").unwrap(), None);
+    rt.send("counter/t/x", "e1", json!({"add": 2})).unwrap();
+
+    // Replace it again while a handle is still alive: a new open must not
+    // reuse the worker bound to the unlinked file.
+    for s in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{s}", path.display()));
+    }
+    let fresh = Runtime::open_with(&path, config()).unwrap();
+    assert_eq!(fresh.inspect("counter/t/x").unwrap(), None);
+    let again = Runtime::open_with(&path, config()).unwrap();
+    again.send("counter/t/x", "e9", json!({"add": 1})).unwrap();
+    assert_eq!(
+        fresh.inspect("counter/t/x").unwrap().unwrap()["n"],
+        1,
+        "handles share the new worker"
+    );
+    drop(rt);
 }

@@ -17,7 +17,7 @@ All of these are synchronous and take `&self`. `Runtime` is `Send + Sync`. Call 
 
 | Call | Returns |
 | --- | --- |
-| `Runtime::open(&Path)` | Shared worker on the SQLite authority file. It holds the builtin types `approval` and `agent`. Local copies go in `<path>.objects/p<pid>/`. Opening it on every request is cheap. |
+| `Runtime::open(&Path)` | Shared worker on the SQLite authority file. It holds the builtin types `approval` and `agent`. Concurrent handles for the same file share an object cache under `<path>.objects/`. Keep a handle alive for the lifetime of a service. Dropping the last handle closes its connections and removes its cache. |
 | `open_with(&Path, Config)` / `open_worker(&Path, Config)` | Same as `open` with a custom `Registry` and `Limits`. `open_worker` gives an independent worker, which models a separate process. |
 | `open_with_backend(Arc<dyn Backend>, local_dir, Config)` | A worker on any authority, such as `RegionalStoreBackend::new(store, threads, max_concurrent)`. That constructor runs `qualify_provider` once. |
 | `send(key, event_id, command) -> Result<Value>` | The receipt. |

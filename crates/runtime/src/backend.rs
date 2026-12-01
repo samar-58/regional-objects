@@ -4,6 +4,7 @@
 
 use std::fmt;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use regional_objects::authority::Authority;
@@ -61,28 +62,54 @@ pub trait Backend: Send + Sync + 'static {
     fn due_keys(&self, now: i64) -> BackendResult<Vec<String>>;
 }
 
-/// The root crate's single-file SQLite authority. A small pool of connections
-/// lets independent keys proceed concurrently; SQLite serializes writers.
+/// The root crate's single-file SQLite authority.
+///
+/// All mutations from this process go through one writer connection behind a
+/// mutex, so in-process writers queue on a fair-ish lock instead of colliding
+/// inside SQLite and sleeping in its busy-handler backoff. Reads use a small
+/// pool of separate WAL reader connections, which never block on the writer.
+/// Cross-process fencing is unchanged: every mutation is still a
+/// `BEGIN IMMEDIATE` transaction on the shared file with `synchronous = FULL`,
+/// and other processes' writers are serialized by SQLite's file lock.
 pub struct SqliteAuthority {
-    pool: Vec<Mutex<Authority>>,
+    writer: Mutex<Authority>,
+    readers: Vec<Mutex<Authority>>,
+    next_reader: AtomicUsize,
 }
 
 impl SqliteAuthority {
+    /// `connections` is the number of reader connections (at least one); one
+    /// additional connection is opened for writes.
     pub fn open(path: &Path, connections: usize) -> BackendResult<Self> {
-        let pool = (0..connections.max(1))
+        let writer = Mutex::new(Authority::open(path).map_err(sql)?);
+        let readers = (0..connections.max(1))
             .map(|_| Authority::open(path).map(Mutex::new).map_err(sql))
             .collect::<BackendResult<Vec<_>>>()?;
-        Ok(Self { pool })
+        Ok(Self {
+            writer,
+            readers,
+            next_reader: AtomicUsize::new(0),
+        })
     }
 
-    fn with<T>(&self, f: impl FnOnce(&mut Authority) -> rusqlite::Result<T>) -> BackendResult<T> {
-        for slot in &self.pool {
-            if let Ok(mut a) = slot.try_lock() {
-                return f(&mut a).map_err(sql);
+    fn write<T>(&self, f: impl FnOnce(&mut Authority) -> rusqlite::Result<T>) -> BackendResult<T> {
+        let mut a = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut a).map_err(sql)
+    }
+
+    fn read<T>(&self, f: impl FnOnce(&Authority) -> rusqlite::Result<T>) -> BackendResult<T> {
+        let n = self.readers.len();
+        let start = self.next_reader.fetch_add(1, Ordering::Relaxed) % n;
+        for i in 0..n {
+            if let Ok(a) = self.readers[(start + i) % n].try_lock() {
+                return f(&a).map_err(sql);
             }
         }
-        let mut a = self.pool[0].lock().unwrap_or_else(|e| e.into_inner());
-        f(&mut a).map_err(sql)
+        // All busy: queue on the rotating start so waiters spread out.
+        let a = self.readers[start]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        f(&a).map_err(sql)
     }
 }
 
@@ -97,10 +124,10 @@ fn sql(e: rusqlite::Error) -> BackendError {
 
 impl Backend for SqliteAuthority {
     fn acquire(&self, key: &str) -> BackendResult<i64> {
-        self.with(|a| a.acquire(key))
+        self.write(|a| a.acquire(key))
     }
     fn load(&self, key: &str) -> BackendResult<Option<Head>> {
-        self.with(|a| a.load(key))
+        self.read(|a| a.load(key))
     }
     fn publish(
         &self,
@@ -114,10 +141,10 @@ impl Backend for SqliteAuthority {
         // A local commit either returns or errors; an error before COMMIT
         // returned leaves the head unchanged or advanced, and the caller's
         // receipt lookup resolves which.
-        self.with(|a| a.publish(key, epoch, previous, snapshot, due))
+        self.write(|a| a.publish(key, epoch, previous, snapshot, due))
     }
     fn due_keys(&self, now: i64) -> BackendResult<Vec<String>> {
-        self.with(|a| a.due_keys(now))
+        self.read(|a| a.due_keys(now))
     }
 }
 

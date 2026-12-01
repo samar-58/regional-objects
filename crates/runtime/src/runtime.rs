@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::Transaction;
@@ -101,6 +101,17 @@ struct SlotState {
 struct Slot {
     state: Mutex<SlotState>,
     waiters: AtomicUsize,
+    /// Local copy. Unique per slot generation, so a copy being deleted after
+    /// eviction never aliases the copy of a later slot for the same key.
+    path: PathBuf,
+    /// Worker clock value of the last lookup, for eviction order.
+    used: AtomicU64,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        store::remove(&self.path);
+    }
 }
 
 /// Ownership cache and local object copies shared by every `Runtime` handle
@@ -112,6 +123,8 @@ struct Worker {
     slots: Mutex<HashMap<String, Arc<Slot>>>,
     inflight: AtomicUsize,
     scratch: AtomicU64,
+    /// Slot generation counter and LRU clock.
+    clock: AtomicU64,
     /// Last key visited by a truncated tick batch.
     tick_cursor: Mutex<Option<String>>,
 }
@@ -162,13 +175,16 @@ impl Worker {
             slots: Mutex::new(HashMap::new()),
             inflight: AtomicUsize::new(0),
             scratch: AtomicU64::new(0),
+            clock: AtomicU64::new(0),
             tick_cursor: Mutex::new(None),
         })
     }
 
-    fn local_path(&self, key: &str) -> PathBuf {
-        self.dir
-            .join(format!("{}.sqlite", &store::hex(key.as_bytes())[..40]))
+    fn local_path(&self, key: &str, generation: u64) -> PathBuf {
+        self.dir.join(format!(
+            "{}-{generation}.sqlite",
+            &store::hex(key.as_bytes())[..40]
+        ))
     }
 
     fn scratch_path(&self) -> PathBuf {
@@ -178,35 +194,82 @@ impl Worker {
         ))
     }
 
+    /// Slot for `key`, creating it if needed. At capacity, evicts a bounded
+    /// batch of the least recently used idle slots; slots referenced by a
+    /// caller are never evicted. Evicted copies are deleted after the map lock
+    /// is released (when the evicted `Arc`s drop).
     fn slot(&self, key: &str, limits: &Limits) -> Result<Arc<Slot>> {
-        let mut slots = lock(&self.slots);
-        if let Some(s) = slots.get(key) {
-            return Ok(s.clone());
-        }
-        if slots.len() >= limits.max_cached_objects {
-            let idle: Vec<String> = slots
-                .iter()
-                .filter(|(_, s)| Arc::strong_count(s) == 1)
-                .map(|(k, _)| k.clone())
-                .collect();
-            for k in idle {
-                slots.remove(&k);
-                store::remove(&self.local_path(&k));
+        let now = self.clock.fetch_add(1, Ordering::Relaxed);
+        let mut evicted: Vec<Arc<Slot>> = Vec::new();
+        let result = {
+            let mut slots = lock(&self.slots);
+            if let Some(s) = slots.get(key) {
+                s.used.store(now, Ordering::Relaxed);
+                return Ok(s.clone());
             }
-            if slots.len() >= limits.max_cached_objects {
-                return Err(Error::Overloaded("active object limit"));
+            let cap = limits.max_cached_objects;
+            if slots.len() >= cap {
+                // Only the map holds an idle slot's Arc, and new references
+                // are only handed out under this lock, so count == 1 is stable.
+                let mut idle: Vec<(u64, &String)> = slots
+                    .iter()
+                    .filter(|(_, s)| Arc::strong_count(s) == 1)
+                    .map(|(k, s)| (s.used.load(Ordering::Relaxed), k))
+                    .collect();
+                // Free room for this insert plus headroom, so the O(N) scan
+                // is amortized over many misses.
+                let want = (slots.len() + 1 - cap.min(slots.len()))
+                    .max(cap / 8)
+                    .max(1)
+                    .min(idle.len());
+                if want > 0 && want < idle.len() {
+                    idle.select_nth_unstable(want - 1);
+                }
+                let victims: Vec<String> = idle[..want].iter().map(|(_, k)| (*k).clone()).collect();
+                for k in victims {
+                    if let Some(s) = slots.remove(&k) {
+                        evicted.push(s);
+                    }
+                }
             }
-        }
-        let s = Arc::new(Slot {
-            state: Mutex::new(SlotState::default()),
-            waiters: AtomicUsize::new(0),
-        });
-        slots.insert(key.to_owned(), s.clone());
-        Ok(s)
+            if slots.len() >= cap {
+                Err(Error::Overloaded("active object limit"))
+            } else {
+                let s = Arc::new(Slot {
+                    state: Mutex::new(SlotState::default()),
+                    waiters: AtomicUsize::new(0),
+                    path: self.local_path(key, now),
+                    used: AtomicU64::new(now),
+                });
+                slots.insert(key.to_owned(), s.clone());
+                Ok(s)
+            }
+        };
+        drop(evicted); // file deletion outside the map lock
+        result
     }
 }
 
-static SHARED: OnceLock<Mutex<HashMap<PathBuf, Arc<Worker>>>> = OnceLock::new();
+/// Process-shared workers by canonical authority path. Weak, so a worker (its
+/// connections and local copies) is released when its last handle drops; the
+/// file identity detects an authority file replaced at the same path.
+struct SharedEntry {
+    worker: Weak<Worker>,
+    identity: Option<(u64, u64)>,
+}
+
+static SHARED: OnceLock<Mutex<HashMap<PathBuf, SharedEntry>>> = OnceLock::new();
+
+#[cfg(unix)]
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_identity(_path: &Path) -> Option<(u64, u64)> {
+    None
+}
 
 struct Admit<'a>(&'a AtomicUsize);
 impl Drop for Admit<'_> {
@@ -237,7 +300,9 @@ enum TurnOut {
 
 /// Handle to the durable object engine. Cheap to open repeatedly: handles
 /// opened on the same authority path in one process share a worker (warm
-/// object copies, owned epochs, in-flight limit). `Send + Sync`.
+/// object copies, owned epochs, in-flight limit) while any of them is alive.
+/// When the last handle drops the worker and its local copies are released,
+/// and a later open reads the authority file afresh. `Send + Sync`.
 pub struct Runtime {
     worker: Arc<Worker>,
     registry: Registry,
@@ -273,9 +338,14 @@ impl Runtime {
     pub fn open_with(path: &Path, config: Config) -> Result<Self> {
         let mut map = lock(SHARED.get_or_init(Default::default));
         if let Ok(canonical) = path.canonicalize() {
-            if let Some(w) = map.get(&canonical) {
+            let identity = file_identity(&canonical);
+            if let Some(w) = map
+                .get(&canonical)
+                .filter(|e| e.identity == identity)
+                .and_then(|e| e.worker.upgrade())
+            {
                 return Ok(Self {
-                    worker: w.clone(),
+                    worker: w,
                     registry: config.registry,
                     limits: config.limits,
                 });
@@ -286,10 +356,19 @@ impl Runtime {
         }
         let backend = SqliteAuthority::open(path, 4).map_err(backend_err)?;
         let canonical = path.canonicalize()?;
-        let dir = objects_dir(&canonical).join(format!("p{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let worker = Arc::new(Worker::new(Arc::new(backend), dir, false)?);
-        map.insert(canonical, worker.clone());
+        let identity = file_identity(&canonical);
+        // A fresh directory per worker: a worker being dropped on another
+        // thread may still be deleting its own directory.
+        let dir = objects_dir(&canonical).join(format!("p{}", unique()));
+        let worker = Arc::new(Worker::new(Arc::new(backend), dir, true)?);
+        map.retain(|_, e| e.worker.strong_count() > 0);
+        map.insert(
+            canonical,
+            SharedEntry {
+                worker: Arc::downgrade(&worker),
+                identity,
+            },
+        );
         Ok(Self {
             worker,
             registry: config.registry,
@@ -632,7 +711,7 @@ impl Runtime {
             return Err(Error::Overloaded("per-object queue limit"));
         }
         let mut st = lock(&slot.state);
-        let path = self.worker.local_path(key);
+        let path = slot.path.clone();
 
         for attempt in 0..self.limits.max_publish_attempts.max(1) {
             if attempt > 0 {
