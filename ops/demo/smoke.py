@@ -196,15 +196,43 @@ def smoke(workdir, server_exe, worker_exe):
         verify(port, tenant, other, approval, approved, started, agent)
         print("PASS approval, scripted agent, and tenant isolation", flush=True)
 
+        review_path = "/v1/agent/parked-review"
+        send(port, tenant, review_path, "review-start", {
+            "op": "start", "run_id": "review", "prompt": "demo:approval",
+        })
+
+        def awaiting_decision():
+            state = request(port, review_path, tenant)
+            return next((c for c in state["calls"]
+                         if c["kind"] == "approval" and c["status"] == "awaiting"), None)
+
+        parked = wait_for("agent approval request", awaiting_decision,
+                          [("server", server), ("worker", worker)])
         run([*snapshotter, db, backup], workdir, "online backup", 30)
         for process in (worker, server):
             process.kill()
             require(process.wait(timeout=5) == -signal.SIGKILL, "expected SIGKILL")
         stack.close()
 
-        port, _ = start_server(stack, server_exe, workdir, db, credentials, tenant)
+        port, server = start_server(stack, server_exe, workdir, db, credentials, tenant)
         restarted = stack.enter_context(child([worker_exe], workdir, env=worker_env))
         verify(port, tenant, other, approval, approved, started, agent)
+        require(awaiting_decision() == parked, "approval changed during restart")
+        request(port, review_path, other, expected=404)
+        decision = {"op": "decide_approval", "call_id": parked["call_id"], "approved": True}
+        receipt = send(port, tenant, review_path, "decision", decision)
+        require(receipt == send(port, tenant, review_path, "decision", decision),
+                "replayed decision returned a different receipt")
+        def finished_review():
+            state = request(port, review_path, tenant)
+            if state["runs"][0]["status"] != "completed":
+                return False
+            require([c["kind"] for c in state["calls"]] == ["model", "approval", "model"],
+                    "unexpected provider call after approval")
+            return True
+        wait_for("approved agent completion", finished_review,
+                 [("server", server), ("worker", restarted)])
+        print("PASS agent parked across restart and resumed once after approval", flush=True)
         require(restarted.poll() is None, "worker exited after restart")
         print("PASS receipts and state after SIGKILL and restart of both processes", flush=True)
         stack.close()
@@ -212,6 +240,7 @@ def smoke(workdir, server_exe, worker_exe):
         run([*snapshotter, backup, restored], workdir, "restore", 30)
         port, _ = start_server(stack, server_exe, restore_dir, restored, credentials, tenant)
         verify(port, tenant, other, approval, approved, started, agent)
+        require(awaiting_decision() == parked, "backup lost the parked approval")
         print("PASS receipts and state from the restored online backup", flush=True)
 
 

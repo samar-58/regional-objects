@@ -28,5 +28,4 @@ The script checks that:
 - An online snapshot taken while the processes are up can be restored to a
   fresh authority using `ops/local_snapshot.py` and served independently.
 
-The kill occurs after the scripted run completes. The restart verifies
-committed state and receipts. It does not interrupt an in-flight provider call.
+The kill occurs after the file run completes and while a second agent is parked for human approval. That agent recovers the original approval call ID, accepts a decision through authenticated HTTP, and finishes with one further scripted model call. Replaying the decision returns its original receipt. Restoring the earlier backup reproduces the parked state.
