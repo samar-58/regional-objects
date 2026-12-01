@@ -73,3 +73,129 @@ fn paused_worker_resumes_and_drains() {
         thread::sleep(Duration::from_millis(100));
     }
 }
+
+#[cfg(feature = "http-model")]
+#[test]
+fn http_model_configuration_is_tenant_scoped_and_validated_at_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret = "sk-fixture-never-logged-7f3a";
+    let entry = |extra: &str| {
+        format!(
+            r#"{{"acme":{{"endpoint":"https://127.0.0.1:9/v1/chat/completions","token_env":"ACME_MODEL_TOKEN","model":"m","max_requests":8,"max_tokens":512{extra}}}}}"#
+        )
+    };
+    let write = |name: &str, body: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, body).unwrap();
+        path
+    };
+    let legacy = [
+        (
+            "REGIONAL_MODEL_ENDPOINT",
+            "https://127.0.0.1:9/v1/chat/completions",
+        ),
+        ("REGIONAL_MODEL_TOKEN", secret),
+        ("REGIONAL_MODEL_NAME", "m"),
+    ];
+    type Case<'a> = (&'a str, Vec<(&'a str, String)>, &'a str);
+    let cases: Vec<Case> = vec![
+        (
+            "legacy without tenant",
+            legacy.iter().map(|(k, v)| (*k, v.to_string())).collect(),
+            "REGIONAL_MODEL_TENANT",
+        ),
+        (
+            "config plus legacy",
+            vec![
+                (
+                    "REGIONAL_MODEL_CONFIG",
+                    write("a.json", &entry("")).display().to_string(),
+                ),
+                ("REGIONAL_MODEL_TOKEN", secret.into()),
+                ("ACME_MODEL_TOKEN", secret.into()),
+            ],
+            "mutually exclusive",
+        ),
+        (
+            "missing token env",
+            vec![(
+                "REGIONAL_MODEL_CONFIG",
+                write("b.json", &entry("")).display().to_string(),
+            )],
+            "missing ACME_MODEL_TOKEN",
+        ),
+        (
+            "token cap out of range",
+            vec![
+                (
+                    "REGIONAL_MODEL_CONFIG",
+                    write("c.json", &entry("").replace("512", "5000"))
+                        .display()
+                        .to_string(),
+                ),
+                ("ACME_MODEL_TOKEN", secret.into()),
+            ],
+            "tenant acme",
+        ),
+        (
+            "request cap out of range",
+            vec![
+                (
+                    "REGIONAL_MODEL_CONFIG",
+                    write("d.json", &entry("").replace(":8,", ":65,"))
+                        .display()
+                        .to_string(),
+                ),
+                ("ACME_MODEL_TOKEN", secret.into()),
+            ],
+            "max_requests must be 1..=64",
+        ),
+        (
+            "unknown field",
+            vec![
+                (
+                    "REGIONAL_MODEL_CONFIG",
+                    write("e.json", &entry(r#","token":"inline""#))
+                        .display()
+                        .to_string(),
+                ),
+                ("ACME_MODEL_TOKEN", secret.into()),
+            ],
+            "invalid REGIONAL_MODEL_CONFIG",
+        ),
+    ];
+    for (label, vars, expected) in cases {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_regional-worker"));
+        cmd.env("REGIONAL_DB", dir.path().join("db.sqlite"))
+            .env("REGIONAL_MODEL", "http")
+            .env_remove("REGIONAL_DAYTONA_CONFIG");
+        for k in [
+            "REGIONAL_MODEL_CONFIG",
+            "REGIONAL_MODEL_ENDPOINT",
+            "REGIONAL_MODEL_TOKEN",
+            "REGIONAL_MODEL_NAME",
+            "REGIONAL_MODEL_TENANT",
+            "ACME_MODEL_TOKEN",
+        ] {
+            cmd.env_remove(k);
+        }
+        for (k, v) in vars {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{label}: worker started");
+        assert!(stderr.contains(expected), "{label}: {stderr}");
+        assert!(
+            !stderr.contains(secret) && !stderr.contains("inline"),
+            "{label}: {stderr}"
+        );
+    }
+    // Scripted mode refuses a model capability file instead of ignoring it.
+    let out = Command::new(env!("CARGO_BIN_EXE_regional-worker"))
+        .env("REGIONAL_MODEL", "scripted")
+        .env("REGIONAL_MODEL_CONFIG", dir.path().join("a.json"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+}

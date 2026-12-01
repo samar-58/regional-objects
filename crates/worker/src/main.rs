@@ -181,13 +181,28 @@ fn turn(
     if shutdown.load(Ordering::Acquire) {
         return Ok(());
     }
-    let mut model = mode.model(authorized)?;
+    // Select the model capability by tenant before any claim. A tenant
+    // without one gets a zero model budget: its next model call is reported
+    // blocked without a claim or provider request and its run is cancelled.
+    let capability = mode.capability(&remote.tenant);
+    let (max_requests, sandbox_budget) = capability
+        .as_ref()
+        .map_or((0, None), |c| (c.max_requests, c.max_sandbox_calls));
+    let mut model = mode.model(&remote.tenant, authorized)?;
     model.shutdown = shutdown;
-    let mut driver = Driver::new(object, model, 16, Duration::from_secs(90));
+    let mut driver = Driver::new(object, model, max_requests, Duration::from_secs(90));
+    if let Some(limit) = sandbox_budget {
+        driver = driver.with_sandbox_budget(limit);
+    }
     if authorized {
         driver = driver.with_sandbox(remote);
     }
     if let agent_driver::Step::Blocked { call_id, reason } = driver.step()? {
+        let reason = if capability.is_none() {
+            "tenant has no model capability"
+        } else {
+            reason
+        };
         if let Some(run) = state["calls"]
             .as_array()
             .and_then(|calls| calls.iter().find(|c| c["call_id"] == call_id))
@@ -259,7 +274,6 @@ fn run() -> Result<()> {
     }
     let pause = env::var_os("REGIONAL_PAUSE_FILE").map(PathBuf::from);
     let mode = Mode::load()?;
-    let _ = mode.model(false)?;
     let service = service()?;
     let runtime = authority(&db)?;
     let retries = CleanupRetries::default();

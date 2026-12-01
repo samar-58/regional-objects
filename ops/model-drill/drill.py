@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -122,23 +123,47 @@ def drill(d, target):
         server = stack.enter_context(smoke.child([target / "regional-server"], d, output=server_log, env={
             "REGIONAL_BIND": f"127.0.0.1:{port}", "REGIONAL_DB": str(db), "REGIONAL_CREDENTIALS": creds}))
         smoke.wait_for("server readiness", lambda: smoke.request(port, "/ready") or True, [("server", server)])
-        env = dict(REGIONAL_DB=str(db), REGIONAL_MODEL="http", REGIONAL_MODEL_NAME=MODEL,
-                   REGIONAL_MODEL_ENDPOINT=f"https://{fixture.origin}{PATH}",
-                   REGIONAL_MODEL_TOKEN=fixture.token, SSL_CERT_FILE=str(d / "ca.pem"))
+        base = dict(REGIONAL_DB=str(db), REGIONAL_MODEL="http", SSL_CERT_FILE=str(d / "ca.pem"))
+        # First worker: legacy single-provider env bound to the demo tenant only.
+        legacy = dict(base, REGIONAL_MODEL_NAME=MODEL, REGIONAL_MODEL_ENDPOINT=f"https://{fixture.origin}{PATH}",
+                      REGIONAL_MODEL_TOKEN=fixture.token, REGIONAL_MODEL_TENANT="demo")
+        # Restarted worker: per-tenant capability file; the secret stays in the environment.
+        config = d / "models.json"
+        config.write_text(json.dumps({"demo": dict(endpoint=f"https://{fixture.origin}{PATH}",
+                                                   token_env="DRILL_MODEL_TOKEN", model=MODEL,
+                                                   max_requests=16, max_tokens=1024)}))
+        per_tenant = dict(base, REGIONAL_MODEL_CONFIG=str(config), DRILL_MODEL_TOKEN=fixture.token)
         workers = []
 
-        def worker():
+        def worker(env):
             out = stack.enter_context(open(logs / f"worker{len(workers)}.log", "wb"))
             workers.append(stack.enter_context(smoke.child([target / "regional-worker"], d, env=env, output=out)))
 
-        def state(name):
+        def state(name, token=tenant):
             smoke.require(not fixture.failure, f"fixture assertion failed: {fixture.failure}")
-            return smoke.request(port, f"/v1/agent/{name}", tenant)
+            return smoke.request(port, f"/v1/agent/{name}", token)
+
+        def due(key):
+            with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as c:
+                return c.execute("SELECT due FROM heads WHERE key=?", (key,)).fetchone()
+
+        def unconfigured(name):
+            # The other tenant has no model capability: its run must end cancelled
+            # without a claim, a provider request or an open wake.
+            smoke.send(port, other, f"/v1/agent/{name}", "start",
+                       dict(op="start", run_id=name, prompt=f"drill:{name} {fixture.canary}"))
+            wait(f"{name} cancelled", lambda: state(name, other)["runs"][0]["status"] == "cancelled")
+            calls = state(name, other)["calls"]
+            smoke.require([(c["kind"], c["status"]) for c in calls] == [("model", "cancelled")] and
+                          calls[0].get("unknown_audit") is None, f"{name} cancelled before claim")
+            smoke.require(f"drill:{name}" not in fixture.seen, f"{name} reached the provider")
+            row = due(f"agent/other/{name}")
+            smoke.require(row is not None and row[0] is None, f"{name} left an open wake")
 
         def wait(label, probe):
             smoke.wait_for(label, probe, [("server", server), ("worker", workers[-1])])
 
-        worker()
+        worker(legacy)
         scenarios = ["files", "reject", "malformed", "redirect"]
         for name in scenarios:
             smoke.send(port, tenant, f"/v1/agent/{name}", "start",
@@ -161,11 +186,12 @@ def drill(d, target):
             return calls if [(c["kind"], c["status"]) for c in calls] == [("model", "unknown")] else None
         for name in scenarios[1:]:
             wait(f"{name} becomes unknown", lambda: unknown(name))
+        unconfigured("unconfigured-legacy")
 
         # A fresh worker must not re-dispatch any unknown call.
         workers[-1].terminate()
         smoke.require(workers[-1].wait(timeout=15) == 0, "worker failed to drain")
-        worker()
+        worker(per_tenant)
         time.sleep(3)
         smoke.require(workers[-1].poll() is None, "restarted worker exited")
         for name in scenarios[1:]:
@@ -173,9 +199,16 @@ def drill(d, target):
             smoke.require(len(fixture.seen[f"drill:{name}"]) == 1, f"{name} replayed")
             smoke.require(call["unknown_audit"] == {"actor": "driver", "reason": "model request failed"},
                           f"{name} unknown audit")
-        for name in scenarios:
+        unconfigured("unconfigured-config")
+        smoke.send(port, tenant, "/v1/agent/after-restart", "start",
+                   dict(op="start", run_id="after", prompt=f"drill:files {fixture.canary}"))
+        wait("configured tenant completes under REGIONAL_MODEL_CONFIG",
+             lambda: state("after-restart")["runs"][0]["status"] == "completed")
+        for name in scenarios + ["after-restart"]:
             smoke.require(fixture.token not in json.dumps(state(name)), f"credential stored in {name} state")
-        smoke.require(len(fixture.requests) == 5, "unexpected provider request count")
+        smoke.require(len(fixture.requests) == 7, "unexpected provider request count")
+        smoke.require(not any("drill:unconfigured" in json.dumps(r["body"]) for r in fixture.requests),
+                      "unconfigured tenant reached the provider")
         smoke.require(decoy.hits == 0, "credential followed redirect off the pinned origin")
         smoke.require(not fixture.failure, f"fixture assertion failed: {fixture.failure}")
         workers[-1].terminate()
@@ -190,7 +223,8 @@ def drill(d, target):
               "file-only tools advertised; model -> write/read -> final model committed; "
               "500, malformed and redirect completions durable unknown with one request each and no replay "
               "after worker restart; driver-audited reasons; token absent from ledger, token and transcript absent "
-              "from server/worker logs.")
+              "from server/worker logs; legacy env bound by REGIONAL_MODEL_TENANT and per-tenant REGIONAL_MODEL_CONFIG "
+              "both cancel an unconfigured tenant's run before claim with no provider request and no open wake.")
 
 
 if __name__ == "__main__":

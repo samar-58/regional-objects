@@ -38,7 +38,7 @@ fn published_runs_through_driver() {
         let key = format!("agent/t/{name}");
         let mut d = Driver::new(
             Object::open(&db, &key).unwrap(),
-            Mode::Demo.model(true).unwrap(),
+            Mode::Demo.model("t", true).unwrap(),
             16,
             Duration::from_secs(10),
         )
@@ -186,7 +186,7 @@ fn revoked_capability_cancels_queued_exec_before_claim() {
     let object = Object::open(&dir.path().join("authority.sqlite"), key).unwrap();
     let mut driver = Driver::new(
         object,
-        Mode::Demo.model(true).unwrap(),
+        Mode::Demo.model("t", true).unwrap(),
         16,
         Duration::from_secs(10),
     )
@@ -261,7 +261,7 @@ fn reconciles_lost_submit_reply_before_cleanup_even_after_cancellation() {
         let object = Object::open(&dir.path().join("authority.sqlite"), key).unwrap();
         let mut driver = Driver::new(
             object.clone(),
-            Mode::Demo.model(true).unwrap(),
+            Mode::Demo.model("t", true).unwrap(),
             16,
             Duration::from_secs(10),
         )
@@ -317,5 +317,162 @@ fn reconciles_lost_submit_reply_before_cleanup_even_after_cancellation() {
         if cancelled {
             assert_eq!(state["runs"][0]["status"], "cancelled");
         }
+    }
+}
+
+#[cfg(feature = "http-model")]
+mod tenant_models {
+    use super::*;
+    use crate::effects::Provider;
+    use std::net::TcpListener;
+
+    fn http_mode(endpoint: &str) -> Mode {
+        Mode::http(HashMap::from([(
+            "acme".to_string(),
+            Provider::fixture(endpoint, 3, Some(2)),
+        )]))
+        .unwrap()
+    }
+
+    #[test]
+    fn unconfigured_tenant_is_cancelled_without_claim_or_provider_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mode = http_mode(&format!(
+            "https://127.0.0.1:{}/v1/chat/completions",
+            listener.local_addr().unwrap().port()
+        ));
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("authority.sqlite");
+        let (other, acme) = ("agent/other/x", "agent/acme/x");
+        let mut stranger = Object::open(&db, other).unwrap();
+        let mut configured = Object::open(&db, acme).unwrap();
+        for (object, run) in [(&mut stranger, "a"), (&mut configured, "a")] {
+            object
+                .send("start", json!({"op":"start","run_id":run,"prompt":"hello"}))
+                .unwrap();
+        }
+        let svc = Arc::new(Daytona::new(HashMap::new()).unwrap());
+        // A single turn cancels the blocked run; the key leaves the ready index.
+        turn(
+            &stranger.runtime,
+            other,
+            &mode,
+            svc.clone(),
+            &CleanupRetries::default(),
+            Default::default(),
+        )
+        .unwrap();
+        let state = stranger.inspect().unwrap();
+        assert_eq!(state["runs"][0]["status"], "cancelled");
+        // A pending call is cancelled; a claimed (started) one would be unknown.
+        assert_eq!(state["calls"].as_array().unwrap().len(), 1);
+        assert_eq!(state["calls"][0]["status"], "cancelled");
+        assert!(state["calls"][0]["unknown_audit"].is_null());
+        let ready = stranger.runtime.ready_agents(1).unwrap();
+        assert!(!ready.iter().any(|k| k == other), "open wake for {other}");
+        // Further turns are inert and never touch the provider endpoint.
+        turn(
+            &stranger.runtime,
+            other,
+            &mode,
+            svc,
+            &CleanupRetries::default(),
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            listener.accept().map_err(|e| e.kind()).err(),
+            Some(std::io::ErrorKind::WouldBlock),
+            "provider contacted for an unconfigured tenant"
+        );
+        // The configured tenant's run is untouched.
+        let state = configured.inspect().unwrap();
+        assert_eq!(state["runs"][0]["status"], "active");
+        assert_eq!(state["calls"][0]["status"], "pending");
+        assert!(ready.iter().any(|k| k == acme));
+    }
+
+    #[test]
+    fn unconfigured_tenant_still_attempts_sandbox_cleanup() {
+        let dir = tempdir().unwrap();
+        let key = "agent/other/cleanup";
+        let object = Object::open(&dir.path().join("authority.sqlite"), key).unwrap();
+        let mut driver = Driver::new(
+            object.clone(),
+            Mode::Demo.model("other", true).unwrap(),
+            16,
+            Duration::from_secs(10),
+        )
+        .with_sandbox(Fixture);
+        driver.start("r", "demo:sandbox").unwrap();
+        driver.step().unwrap();
+        let mut writer = object.clone();
+        for cmd in [
+            json!({"op":"claim","call_id":"r:2"}),
+            json!({"op":"sandbox_plan","call_id":"r:2","execution":{"tenant":"other","name":"ro-0123456789abcdef0123456789abcdef"}}),
+        ] {
+            writer.send(&event_id().unwrap(), cmd).unwrap();
+        }
+        driver.cancel("r").unwrap();
+        assert_eq!(
+            writer.inspect().unwrap()["calls"][1]["cleanup_pending"],
+            true
+        );
+        let retries = CleanupRetries::default();
+        turn(
+            &object.runtime,
+            key,
+            &http_mode("https://127.0.0.1:9/v1/chat/completions"),
+            Arc::new(Daytona::new(HashMap::new()).unwrap()),
+            &retries,
+            Default::default(),
+        )
+        .unwrap();
+        // The cleanup attempt was admitted (and backs off) regardless of the
+        // missing model capability.
+        assert!(retries
+            .retry
+            .lock()
+            .unwrap()
+            .contains_key(&(key.to_owned(), "r:2".to_owned())));
+    }
+
+    #[test]
+    fn per_tenant_limits_are_bounded_and_secret_free() {
+        let ok = "https://model.example/v1/chat/completions";
+        let mode = http_mode(ok);
+        let c = mode.capability("acme").unwrap();
+        assert_eq!((c.max_requests, c.max_sandbox_calls), (3, Some(2)));
+        assert!(mode.capability("other").is_none());
+        let demo = Mode::Demo.capability("anyone").unwrap();
+        assert_eq!((demo.max_requests, demo.max_sandbox_calls), (16, None));
+        for (tenant, p) in [
+            ("acme", Provider::fixture(ok, 0, None)),
+            ("acme", Provider::fixture(ok, 65, None)),
+            ("acme", Provider::fixture(ok, 1, Some(17))),
+            (
+                "acme",
+                Provider::fixture("http://model.example/v1", 1, None),
+            ),
+            (
+                "acme",
+                Provider::fixture("https://model.example/v1?k=1", 1, None),
+            ),
+            ("a/b", Provider::fixture(ok, 1, None)),
+            ("", Provider::fixture(ok, 1, None)),
+        ] {
+            let err = match Mode::http(HashMap::from([(tenant.to_string(), p)])) {
+                Err(e) => e,
+                Ok(_) => panic!("accepted invalid entry for {tenant:?}"),
+            };
+            assert!(!err.contains("fixture-secret"), "secret in error: {err}");
+        }
+        assert!(Mode::http(HashMap::new()).is_err());
+        assert!(Mode::http(HashMap::from([(
+            "acme".to_string(),
+            Provider::fixture(ok, 64, Some(0))
+        )]))
+        .is_ok());
     }
 }
