@@ -1,0 +1,23 @@
+{
+  "moto": "5.1.17",
+  "backend": "s3",
+  "endpoint": "http://127.0.0.1:64313",
+  "bucket": "drill-b0059d81726e",
+  "prefix": "region",
+  "server_instances": 3,
+  "worker_instances": 2,
+  "caches_destroyed": 3,
+  "approval_history": [
+    {
+      "event_id": "submit",
+      "revision": 1
+    },
+    {
+      "revision": 2
+    }
+  ],
+  "agent_model_calls": 1,
+  "ack_to_owner_reaped_ms": 4.7,
+  "ack_to_receipt_read_ms": 28.6,
+  "elapsed_seconds": 24.66
+}
