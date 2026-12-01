@@ -25,3 +25,11 @@ For the economics test, replay identical agent traces with 0%, 5% and 50% shell 
 - Pin handler and state versions per object. Deploy readers for both formats, migrate by recorded revision with a canary cohort, then enable new writers. Keep a compatible handler for pending timers and replies. Drill rollback both before and after a state migration.
 - Verify authorization and tenant isolation at admission, receipt reads, event streams, artifact access and executor dispatch. Cap stored bytes, queue depth, active effects and model spend. Exercise tenant export, deletion and backup retention policy. Keep credentials and raw prompts out of default diagnostics.
 - Set numeric receipt, history and artifact retention from partner requirements before enrollment. Retain deduplication records through the documented client retry window. Test retries on both sides of expiry and publish the resulting behavior.
+
+## Partner onboarding and workspace transfer tests
+
+Give a developer with a prebuilt local stack a scripted model and a fake sandbox. Start the clock at their first CLI command. Have them send an approval request, advance a test clock to fire an alarm, interrupt a worker after a simulated tool accepts a command, and recover the receipt through the public API. Target five minutes to see the recovered outcome. Record installation time separately. Run the integration drill against real PostgreSQL with two worker processes so an in-memory test double cannot mask a locking or restart bug.
+
+Replay a small patch to a large repository with a warm checkout and again after sandbox replacement. Record bytes transferred, time to first command, checkpoint time and end-to-end cost for full restore and incremental sync. Verify the resulting workspace manifest in both runs. Use these results when choosing the adapter's transfer strategy.
+
+Beta custom handlers are written in Rust. Applications written in other languages can invoke deployed objects through HTTP. During onboarding, record whether partners need to author custom handlers in another language or can use the built-in agent surface. Use that evidence to prioritize a remote handler protocol.
