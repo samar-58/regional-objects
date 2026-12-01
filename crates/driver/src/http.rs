@@ -18,10 +18,22 @@ impl ChatModel {
     }
     pub fn new(endpoint: &str, token: String, model: String, max_tokens: u32) -> Result<Self> {
         let endpoint = Url::parse(endpoint).map_err(|_| "invalid endpoint")?;
-        if endpoint.scheme() != "https" || max_tokens == 0 || max_tokens > 4096 {
-            return Err("HTTPS endpoint and output token cap of 1..=4096 required".into());
+        if endpoint.scheme() != "https"
+            || endpoint.host_str().is_none()
+            || !endpoint.username().is_empty()
+            || endpoint.password().is_some()
+            || endpoint.query().is_some()
+            || endpoint.fragment().is_some()
+            || token.trim().is_empty()
+            || model.trim().is_empty()
+            || !(1..=4096).contains(&max_tokens)
+        {
+            return Err(
+                "expected a plain HTTPS endpoint, token, model and token cap of 1..=4096".into(),
+            );
         }
         let client = Client::builder()
+            .no_proxy()
             .pool_max_idle_per_host(0)
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
@@ -99,5 +111,27 @@ impl Model for ChatModel {
                 return result;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ChatModel;
+
+    #[test]
+    fn rejects_credential_bearing_or_ambiguous_endpoint_configuration() {
+        for endpoint in [
+            "http://example.test/chat",
+            "https://user@example.test/chat",
+            "https://user:pass@example.test/chat",
+            "https://example.test/chat?tenant=other",
+            "https://example.test/chat#fragment",
+        ] {
+            assert!(ChatModel::new(endpoint, "fixture".into(), "test".into(), 10).is_err());
+        }
+        let endpoint = "https://example.test/chat";
+        assert!(ChatModel::new(endpoint, " ".into(), "test".into(), 10).is_err());
+        assert!(ChatModel::new(endpoint, "fixture".into(), " ".into(), 10).is_err());
+        assert!(ChatModel::new(endpoint, "fixture".into(), "test".into(), 10).is_ok());
     }
 }
