@@ -505,3 +505,32 @@ fn custom_registry_without_builtins() {
     let names: HashSet<&str> = rt.registry().types().collect();
     assert_eq!(names, HashSet::from(["counter"]));
 }
+
+#[test]
+fn tick_rotates_past_a_permanently_failing_key() {
+    let dir = tempdir().unwrap();
+    let mut cfg = config();
+    cfg.limits = Limits { max_tick_keys: 1, ..Limits::default() };
+    let rt = Runtime::open_worker(&dir.path().join("a.sqlite"), cfg).unwrap();
+    rt.send("counter/acme/a", "e1", json!({"poison_alarm": 1})).unwrap(); // due first, always panics
+    rt.send("counter/acme/b", "e1", json!({"alarm": 2})).unwrap();
+    let first = rt.tick_report(10).unwrap();
+    assert_eq!((first.fired, first.failures.len()), (0, 1));
+    assert_eq!(first.failures[0].0, "counter/acme/a");
+    let second = rt.tick_report(10).unwrap();
+    assert_eq!(second.fired, 1, "healthy key reached on next batch");
+    assert_eq!(rt.inspect("counter/acme/b").unwrap().unwrap()["n"], 100);
+    // The poisoned alarm stays due and is retried, never silently dropped.
+    let third = rt.tick_report(10).unwrap();
+    assert_eq!(third.failures[0].0, "counter/acme/a");
+    assert_eq!(rt.wake_state("counter/acme/a").unwrap().unwrap()["next_alarm"], 1);
+}
+
+#[test]
+fn wake_state_reports_one_consistent_head() {
+    let dir = tempdir().unwrap();
+    let rt = worker(&dir.path().join("a.sqlite"));
+    rt.send("counter/acme/p", "e1", json!({"pending": true, "alarm": 7})).unwrap();
+    let w = rt.wake_state("counter/acme/p").unwrap().unwrap();
+    assert_eq!(w, json!({"revision": 1, "pending": {"why": "test"}, "next_alarm": 7}));
+}

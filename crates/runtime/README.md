@@ -1,0 +1,104 @@
+# regional-runtime
+
+The beta durable object engine. Each object `<type>/<tenant>/<name>` is a private SQLite database. In one turn the runtime:
+
+1. takes ownership of the key (it gets an epoch from the authority),
+2. restores the published head into a local copy,
+3. runs one trusted handler call in a write transaction, together with the receipt, alarm and wake-hint changes,
+4. publishes the whole file through a fenced conditional update.
+
+Results are returned only after publication. Work that was staged but not published is discarded and re-executed when the client retries.
+
+Run `cargo test` for the default build. Run `cargo test --features regional-store` to include the object-store adapter test.
+
+## Ingress ABI
+
+All of these are synchronous and take `&self`. `Runtime` is `Send + Sync`. Call it from `spawn_blocking`, never from async code.
+
+| Call | Returns |
+| --- | --- |
+| `Runtime::open(&Path)` | Shared worker on the SQLite authority file. It holds the builtin types `approval` and `agent`. Local copies go in `<path>.objects/p<pid>/`. Opening it on every request is cheap. |
+| `open_with(&Path, Config)` / `open_worker(&Path, Config)` | Same as `open` with a custom `Registry` and `Limits`. `open_worker` gives an independent worker, which models a separate process. |
+| `open_with_backend(Arc<dyn Backend>, local_dir, Config)` | A worker on any authority, such as `RegionalStoreBackend::new(store, threads, max_concurrent)`. That constructor runs `qualify_provider` once. |
+| `send(key, event_id, command) -> Result<Value>` | The receipt. |
+| `send_fresh(key, event_id, command) -> Result<(bool, Value)>` | `true` only when this call published the receipt on its first observed attempt. Dispatch effects only on `true`. |
+| `inspect(key) -> Result<Option<Value>>` | The handler's view of the published head, unwrapped. `None` means the object is missing, and nothing is created. |
+| `receipt(key, event_id) -> Result<Option<Value>>` | The receipt. This also covers alarm deliveries (`rt:alarm:<name>`). |
+| `events(key, after_revision, limit) -> Result<Option<Vec<Value>>>` | Entries in ascending revision order, at most 100. Each is `{"revision","event_id","status","reply"}` or `{"revision","event_id","status","error"}`. Command inputs are never returned. |
+| `tick(now) -> Result<usize>` / `tick_report(now)` | Delivers due alarms and returns how many were delivered. A failing key is reported in `tick_report` and does not block the others. |
+| `ready_agents(now) -> Result<Vec<String>>` / `ready(type)` | Sorted keys whose published head says they need a driver. Found by an authority scan only. |
+| `wake_state(key)` | `{"revision","pending","next_alarm"}` |
+
+Receipt JSON (format 1):
+
+```json
+{"format":1,"key":"approval/acme/x","event_id":"e1","revision":3,
+ "status":"applied","reply":{...},"digest":"<sha256 of canonical command>"}
+```
+
+A rejected receipt has `"status":"rejected"` and `"error":"<message>"` in place of `reply`. `send` returns it as `Err(Error::Rejected { receipt, .. })`.
+
+Input rules:
+
+- **Keys:** exactly three segments. Each segment is 1-64 characters from `[A-Za-z0-9._-]` and cannot be `.` or `..`.
+- **Event IDs:** 1-128 characters from `[A-Za-z0-9._:-]`. The `rt:` prefix is reserved.
+- **Commands:** must be JSON objects.
+
+Errors: `Error::status()` gives the HTTP status, `code()` a stable code, `retryable()` whether resending the same event is safe, and `to_json()` the response body.
+
+| Error | Status | Code | Retryable |
+| --- | --- | --- | --- |
+| `InvalidKey` | 400 | `invalid_key` | no |
+| `InvalidEventId` | 400 | `invalid_event_id` | no |
+| `InvalidCommand` | 400 | `invalid_command` | no |
+| `UnknownType` | 404 | `unknown_type` | no |
+| `EventConflict` (same ID, different command) | 409 | `event_conflict` | no |
+| `TooLarge` | 413 | `too_large` | no |
+| `Rejected` (durable) | 422 | `rejected` | no |
+| `Overloaded` | 429 | `overloaded` | yes |
+| `Contended` | 503 | `contended` | yes |
+| `Unconfirmed` (outcome unknown; resend the same ID) | 503 | `unconfirmed` | yes |
+| `Backend` | 503, or 502 if invalid | `backend_unavailable` | yes for 503, no for 502 |
+| `Handler` (panic) | 500 | `handler_failed` | no |
+| `Corrupt` | 500 | `corrupt` | no |
+| `Local` | 500 | `local_storage` | yes |
+
+## Handler SDK
+
+Implement `Handler` (`apply`, `inspect`, and optionally `pending` and `admit_external`) and register it with `Registry::register("type", handler)`. You can also use `FnHandler::new(apply_fn, inspect_fn)`, where:
+
+```rust
+apply_fn:   fn(&Transaction, &Value) -> Result<Value, String>
+inspect_fn: fn(&Transaction) -> Result<Value, String>
+```
+
+How a handler interacts with the turn:
+
+- **Results:** `Err` from `apply` rolls back the handler's writes and records a rejected receipt. A panic commits nothing.
+- **Alarms:** schedule them with `alarms::schedule(tx, name, due, command)`. A handler that does not depend on this crate can insert into `rt_alarms` directly.
+- **Table names:** tables prefixed `rt_` belong to the runtime.
+
+`tests/common/mod.rs` contains a complete custom type (`Counter`).
+
+Agent registration: `AgentHandler::new(regional_agent::apply, regional_agent::inspect, cleanup)`. An agent is ready when an active run has a `pending` call, or when `cleanup(tx)` returns true. Calls that are `started` or `unknown` never make an agent ready, so the runtime never re-dispatches them.
+
+## Wake index
+
+Every head is published with one `i64` hint that combines the next alarm time with a pending flag. See `src/hint.rs`.
+
+| Object state | Hint |
+| --- | --- |
+| idle | alarm `t` |
+| pending, no alarm | `-1` |
+| pending with alarm `t` | `-2 - t` |
+
+Because of this encoding, `due_keys(-1)` returns exactly the objects awaiting a driver, and `tick` finds due alarms for both idle and pending objects. Alarm times must be in `0..=hint::MAX_TIME`.
+
+## Guarantees and limits
+
+- **Acknowledgment:** happens at publication. Fenced publication: a deposed owner's turn is rejected, then re-run against the new head, where an existing receipt is returned instead of being applied twice.
+- **Ambiguous publication:** retried with the identical op ID, then confirmed by comparing the exact snapshot. If a publication is confirmed only after an uncertain attempt, `send_fresh` returns `false`.
+- **Retention:** receipts are retained for the last `receipt_retention` events (default 4096). An older event ID resent after it ages out executes again.
+- **Approval:** `Expire` is accepted only from its alarm; `send` refuses it. An `Approve` that commits before the alarm fires wins.
+- **Scans:** `tick` scans `due_keys` up to four times. With the object-store backend, each scan reads 64 shards.
+- **Snapshots:** the whole object file is the snapshot, bounded by `max_state_bytes` (default 8 MiB). There are no delta checkpoints yet.

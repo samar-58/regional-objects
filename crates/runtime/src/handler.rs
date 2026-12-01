@@ -155,8 +155,11 @@ impl AgentHandler {
 
     #[cfg(feature = "agent")]
     pub fn regional() -> Self {
-        // When regional_agent exports `has_pending_cleanup`, pass it here.
-        Self::new(regional_agent::apply, regional_agent::inspect, None)
+        Self::new(
+            regional_agent::apply,
+            regional_agent::inspect,
+            Some(regional_agent::has_pending_cleanup),
+        )
     }
 }
 

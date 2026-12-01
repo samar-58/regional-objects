@@ -42,6 +42,9 @@ impl Handler for Counter {
             tx.execute("INSERT INTO blobs VALUES (zeroblob(?1))", [b as i64])
                 .map_err(|e| e.to_string())?;
         }
+        if let Some(t) = cmd.get("poison_alarm").and_then(Value::as_i64) {
+            alarms::schedule(tx, "poison", t, &json!({"panic": true}))?;
+        }
         if cmd.get("panic").is_some() {
             panic!("boom");
         }

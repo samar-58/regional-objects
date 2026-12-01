@@ -112,6 +112,8 @@ struct Worker {
     slots: Mutex<HashMap<String, Arc<Slot>>>,
     inflight: AtomicUsize,
     scratch: AtomicU64,
+    /// Last key visited by a truncated tick batch.
+    tick_cursor: Mutex<Option<String>>,
 }
 
 impl Drop for Worker {
@@ -160,6 +162,7 @@ impl Worker {
             slots: Mutex::new(HashMap::new()),
             inflight: AtomicUsize::new(0),
             scratch: AtomicU64::new(0),
+            tick_cursor: Mutex::new(None),
         })
     }
 
@@ -461,12 +464,12 @@ impl Runtime {
     pub fn wake_state(&self, key: &str) -> Result<Option<Value>> {
         let (k, _) = self.resolve(key)?;
         let _admit = self.admit()?;
-        let Some((rev, _, due)) = self.call(|b| b.load(k.as_str()))? else {
+        let Some(head) = self.call(|b| b.load(k.as_str()))? else {
             return Ok(None);
         };
-        let detail = self
-            .read_published(&k, |tx| store::pending_of(tx))?
-            .flatten();
+        let (rev, due) = (head.0, head.2);
+        // Revision, hint and detail all come from this one head.
+        let detail = self.read_head(&k, head, |tx| store::pending_of(tx))?;
         let (_, alarm) = hint::decode(due);
         Ok(Some(
             json!({"revision": rev, "pending": detail, "next_alarm": alarm}),
@@ -525,7 +528,19 @@ impl Runtime {
         }
         let mut seen = HashSet::new();
         candidates.retain(|k| seen.insert(k.clone()));
-        candidates.truncate(self.limits.max_tick_keys);
+        if candidates.len() > self.limits.max_tick_keys {
+            // Rotate through bounded batches so a permanently failing prefix
+            // cannot starve later due keys.
+            let mut cursor = lock(&self.worker.tick_cursor);
+            let start = cursor
+                .as_ref()
+                .and_then(|c| candidates.iter().position(|k| k == c))
+                .map_or(0, |i| i + 1)
+                % candidates.len();
+            candidates.rotate_left(start);
+            candidates.truncate(self.limits.max_tick_keys);
+            *cursor = candidates.last().cloned();
+        }
 
         let mut report = TickReport::default();
         let mut infra: Option<Error> = None;
@@ -570,9 +585,20 @@ impl Runtime {
         k: &ObjectKey,
         f: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<Option<T>> {
-        let Some((rev, bytes, _)) = self.call(|b| b.load(k.as_str()))? else {
-            return Ok(None);
-        };
+        match self.call(|b| b.load(k.as_str()))? {
+            Some(head) => self.read_head(k, head, f).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Read an already-loaded head.
+    fn read_head<T>(
+        &self,
+        k: &ObjectKey,
+        head: crate::backend::Head,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let (rev, bytes, _) = head;
         let scratch = Scratch(self.worker.scratch_path());
         store::restore(&scratch.0, Some(&bytes))?;
         let mut conn = store::open_local(&scratch.0)?;
@@ -580,7 +606,7 @@ impl Runtime {
         store::check_published(&tx, k.as_str(), rev)?;
         let out = f(&tx)?;
         drop(tx);
-        Ok(Some(out))
+        Ok(out)
     }
 
     /// Own `key`, restore its head, stage one turn and publish it. Returns
