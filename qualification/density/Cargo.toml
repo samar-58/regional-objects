@@ -1,0 +1,11 @@
+[package]
+name = "density-drill"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+regional-runtime = { path = "../../crates/runtime" }
+serde_json = "1"
