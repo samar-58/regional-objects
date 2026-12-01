@@ -1,0 +1,589 @@
+use axum::{
+    extract::{DefaultBodyLimit, Extension, Path, Query, Request, State},
+    http::{header::AUTHORIZATION, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use regional_runtime::Runtime;
+use serde::Deserialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashSet,
+    env, io,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
+
+type Api<T> = Result<T, StatusCode>;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    tenant: String,
+    token: String,
+    #[serde(default)]
+    operator: bool,
+    actor: Option<String>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Limits {
+    global_slots: usize,
+    tenant_slots: usize,
+    tenant_rps: u32,
+    tenant_burst: u32,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            global_slots: 8,
+            tenant_slots: 2,
+            tenant_rps: 20,
+            tenant_burst: 40,
+        }
+    }
+}
+impl Limits {
+    fn validate(self) -> io::Result<Self> {
+        if !(2..=128).contains(&self.global_slots)
+            || !(1..self.global_slots).contains(&self.tenant_slots)
+            || !(1..=2000).contains(&self.tenant_rps)
+            || !(1..=4000).contains(&self.tenant_burst)
+        {
+            return Err(io::Error::other("invalid REGIONAL_LIMITS"));
+        }
+        Ok(self)
+    }
+}
+struct Tenant {
+    name: String,
+    slots: Arc<Semaphore>,
+    bucket: Mutex<(f64, Instant)>,
+}
+struct Credential {
+    digest: [u8; 32],
+    tenant: Arc<Tenant>,
+    operator: bool,
+    actor: Option<String>,
+}
+struct App {
+    limits: Limits,
+    runtime: Runtime,
+    credentials: Vec<Credential>,
+    slots: Arc<Semaphore>,
+    draining: AtomicBool,
+    wake_ok: AtomicBool,
+    admitted: AtomicU64,
+    limited: AtomicU64,
+    failures: AtomicU64,
+    ticks: AtomicU64,
+}
+
+fn valid(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+impl App {
+    fn new(runtime: Runtime, entries: Vec<Entry>, limits: Limits) -> io::Result<Arc<Self>> {
+        let limits = limits.validate()?;
+        let invalid = || io::Error::other("invalid REGIONAL_CREDENTIALS");
+        if entries.is_empty() || entries.len() > 512 {
+            return Err(invalid());
+        }
+        let mut seen = HashSet::new();
+        let mut tenants = std::collections::HashMap::new();
+        let mut credentials = Vec::new();
+        for e in entries {
+            if e.actor.as_deref().is_some_and(|v| !valid(v))
+                || e.operator != e.actor.is_some()
+                || !valid(&e.tenant)
+                || !(32..=256).contains(&e.token.len())
+                || !e.token.bytes().all(|b| b.is_ascii_graphic())
+            {
+                return Err(invalid());
+            }
+            let digest: [u8; 32] = Sha256::digest(e.token.as_bytes()).into();
+            if !seen.insert(digest) {
+                return Err(invalid());
+            }
+            let tenant = tenants
+                .entry(e.tenant.clone())
+                .or_insert_with(|| {
+                    Arc::new(Tenant {
+                        name: e.tenant,
+                        slots: Arc::new(Semaphore::new(limits.tenant_slots)),
+                        bucket: Mutex::new((f64::from(limits.tenant_burst), Instant::now())),
+                    })
+                })
+                .clone();
+            credentials.push(Credential {
+                digest,
+                tenant,
+                operator: e.operator,
+                actor: e.actor,
+            });
+        }
+        Ok(Arc::new(Self {
+            runtime,
+            credentials,
+            slots: Arc::new(Semaphore::new(limits.global_slots)),
+            limits,
+            draining: false.into(),
+            wake_ok: false.into(),
+            admitted: 0.into(),
+            limited: 0.into(),
+            failures: 0.into(),
+            ticks: 0.into(),
+        }))
+    }
+}
+#[derive(Clone)]
+struct Access {
+    tenant: Arc<Tenant>,
+    operator: bool,
+    actor: Option<String>,
+}
+
+async fn admit(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Api<Response> {
+    if app.draining.load(Ordering::Acquire) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    if req.uri().path().contains('%') {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut headers = req.headers().get_all(AUTHORIZATION).iter();
+    let token = headers
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .filter(|s| (32..=256).contains(&s.len()))
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    if headers.next().is_some() {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+    let mut found = None;
+    for c in &app.credentials {
+        if bool::from(c.digest.ct_eq(&digest)) {
+            found = Some(c);
+        }
+    }
+    let c = found.ok_or(StatusCode::UNAUTHORIZED)?;
+    if c.operator != req.uri().path().starts_with("/operator/") {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let limited = || {
+        app.limited.fetch_add(1, Ordering::Relaxed);
+        StatusCode::TOO_MANY_REQUESTS
+    };
+    {
+        let mut bucket = c
+            .tenant
+            .bucket
+            .lock()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let now = Instant::now();
+        bucket.0 = (bucket.0
+            + now.duration_since(bucket.1).as_secs_f64() * f64::from(app.limits.tenant_rps))
+        .min(f64::from(app.limits.tenant_burst));
+        bucket.1 = now;
+        if bucket.0 < 1. {
+            return Err(limited());
+        }
+        bucket.0 -= 1.;
+    }
+    let tenant = c
+        .tenant
+        .slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| limited())?;
+    let global = app
+        .slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| limited())?;
+    req.extensions_mut().insert(Arc::new((tenant, global)));
+    req.extensions_mut().insert(Access {
+        tenant: c.tenant.clone(),
+        operator: c.operator,
+        actor: c.actor.clone(),
+    });
+    app.admitted.fetch_add(1, Ordering::Relaxed);
+    tokio::time::timeout(Duration::from_secs(30), next.run(req))
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)
+}
+type Leases = Arc<(
+    tokio::sync::OwnedSemaphorePermit,
+    tokio::sync::OwnedSemaphorePermit,
+)>;
+async fn work<F>(app: Arc<App>, leases: Leases, f: F) -> Api<Json<Value>>
+where
+    F: FnOnce(&Runtime) -> Api<Value> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let _leases = leases;
+        let result = f(&app.runtime);
+        if result.as_ref().is_err_and(|s| s.is_server_error()) {
+            app.failures.fetch_add(1, Ordering::Relaxed);
+        }
+        result.map(Json)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+}
+fn key(a: &Access, kind: &str, name: &str) -> Api<String> {
+    if !matches!(kind, "agent" | "approval") || !valid(name) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(format!("{kind}/{}/{name}", a.tenant.name))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope {
+    event_id: String,
+    command: Value,
+}
+
+async fn send(
+    State(app): State<Arc<App>>,
+    Extension(a): Extension<Access>,
+    Extension(l): Extension<Leases>,
+    Path((kind, name)): Path<(String, String)>,
+    Json(body): Json<Envelope>,
+) -> Api<Json<Value>> {
+    let key = key(&a, &kind, &name)?;
+    if !valid(&body.event_id) || !body.command.is_object() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if kind == "agent" && regional_agent::is_internal(&body.command) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if kind == "approval" && body.command["type"] == "Expire" {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    work(app, l, move |r| {
+        r.send(&key, &format!("public:{}", body.event_id), body.command)
+            .map_err(|e| status(e.status()))
+            .map(external_receipt)
+    })
+    .await
+}
+fn status(code: u16) -> StatusCode {
+    StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+}
+fn external_receipt(mut value: Value) -> Value {
+    if let Some((_, id)) = value["event_id"].as_str().and_then(|v| v.split_once(':')) {
+        value["event_id"] = Value::String(id.to_owned());
+    }
+    value
+}
+async fn inspect(
+    State(app): State<Arc<App>>,
+    Extension(a): Extension<Access>,
+    Extension(l): Extension<Leases>,
+    Path((kind, name)): Path<(String, String)>,
+) -> Api<Json<Value>> {
+    let key = key(&a, &kind, &name)?;
+    work(app, l, move |r| {
+        r.inspect(&key)
+            .map_err(|e| status(e.status()))?
+            .ok_or(StatusCode::NOT_FOUND)
+    })
+    .await
+}
+async fn receipt(
+    State(app): State<Arc<App>>,
+    Extension(a): Extension<Access>,
+    Extension(l): Extension<Leases>,
+    Path((kind, name, id)): Path<(String, String, String)>,
+) -> Api<Json<Value>> {
+    let key = key(&a, &kind, &name)?;
+    if !valid(&id) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    work(app, l, move |r| {
+        r.receipt(&key, &format!("public:{id}"))
+            .map_err(|e| status(e.status()))?
+            .map(external_receipt)
+            .ok_or(StatusCode::NOT_FOUND)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Resolution {
+    exit_code: Option<u8>,
+    event_id: String,
+    call_id: String,
+    reason: String,
+    text: String,
+}
+async fn reconcile(
+    State(app): State<Arc<App>>,
+    Extension(a): Extension<Access>,
+    Extension(l): Extension<Leases>,
+    Path(name): Path<String>,
+    Json(body): Json<Resolution>,
+) -> Api<Json<Value>> {
+    if !a.operator {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let key = key(&a, "agent", &name)?;
+    validate_action(&body.call_id, &body.event_id, &body.reason)?;
+    if body.text.len() > 4096 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let actor = a.actor.ok_or(StatusCode::FORBIDDEN)?;
+    let command = match body.exit_code {
+        Some(code) => serde_json::json!({"op":"resolve_sandbox","call_id":body.call_id,
+            "reason":body.reason,"actor":actor,"text":body.text,"exit_code":code}),
+        None => serde_json::json!({"op":"resolve","call_id":body.call_id,"reason":body.reason,
+            "actor":actor,"text":body.text,"tools":[]}),
+    };
+    work(app, l, move |r| {
+        r.send(&key, &format!("operator:{}", body.event_id), command)
+            .map_err(|e| status(e.status()))
+            .map(external_receipt)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Cursor {
+    after: i64,
+    limit: usize,
+}
+impl Default for Cursor {
+    fn default() -> Self {
+        Self {
+            after: 0,
+            limit: 50,
+        }
+    }
+}
+async fn events(
+    State(app): State<Arc<App>>,
+    Extension(a): Extension<Access>,
+    Extension(l): Extension<Leases>,
+    Path((kind, name)): Path<(String, String)>,
+    Query(cursor): Query<Cursor>,
+) -> Api<Json<Value>> {
+    let key = key(&a, &kind, &name)?;
+    if cursor.after < 0 || !(1..=100).contains(&cursor.limit) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    work(app, l, move |r| {
+        let rows = r
+            .events(&key, cursor.after, cursor.limit)
+            .map_err(|e| status(e.status()))?
+            .ok_or(StatusCode::NOT_FOUND)?;
+        let mut events = Vec::with_capacity(rows.len());
+        let mut next = cursor.after;
+        for row in rows {
+            let rev = row["revision"]
+                .as_i64()
+                .filter(|v| *v > next)
+                .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+            next = rev;
+            let mut item = serde_json::json!({"revision":rev});
+            if let Some(id) = row["event_id"]
+                .as_str()
+                .and_then(|v| v.strip_prefix("public:"))
+            {
+                item["event_id"] = Value::from(id);
+            }
+            events.push(item);
+        }
+        Ok(serde_json::json!({"events":events,"next_after":next}))
+    })
+    .await
+}
+
+fn validate_action(call: &str, event: &str, reason: &str) -> Api<()> {
+    let valid_call = call.rsplit_once(':').is_some_and(|(run, n)| {
+        (1..=64).contains(&run.len())
+            && run
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            && n.parse::<u64>().is_ok_and(|v| v > 0 && v.to_string() == n)
+    });
+    if !valid_call || !valid(event) || reason.trim().is_empty() || reason.len() > 1024 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(())
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MarkUnknown {
+    event_id: String,
+    call_id: String,
+    reason: String,
+}
+async fn mark_unknown(
+    State(app): State<Arc<App>>,
+    Extension(a): Extension<Access>,
+    Extension(l): Extension<Leases>,
+    Path(name): Path<String>,
+    Json(body): Json<MarkUnknown>,
+) -> Api<Json<Value>> {
+    let key = key(&a, "agent", &name)?;
+    let actor = a.actor.ok_or(StatusCode::FORBIDDEN)?;
+    validate_action(&body.call_id, &body.event_id, &body.reason)?;
+    let command = serde_json::json!({"op":"operator_mark_unknown","actor":actor,"reason":body.reason,"call_id":body.call_id});
+    work(app, l, move |r| {
+        r.send(&key, &format!("operator:{}", body.event_id), command)
+            .map_err(|e| status(e.status()))
+            .map(external_receipt)
+    })
+    .await
+}
+
+fn router(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/v1/{kind}/{name}", get(inspect))
+        .route("/v1/{kind}/{name}/events", post(send).get(events))
+        .route("/v1/{kind}/{name}/receipts/{id}", get(receipt))
+        .route("/operator/v1/agent/{name}/resolve", post(reconcile))
+        .route("/operator/v1/agent/{name}/mark-unknown", post(mark_unknown))
+        .route("/operator/metrics", get(metrics))
+        .route_layer(middleware::from_fn_with_state(app.clone(), admit))
+        .layer(DefaultBodyLimit::max(32 * 1024))
+        .route("/health", get(|| async { StatusCode::OK }))
+        .route(
+            "/ready",
+            get(|State(app): State<Arc<App>>| async move {
+                if app.draining.load(Ordering::Acquire) || !app.wake_ok.load(Ordering::Acquire) {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::OK
+                }
+            }),
+        )
+        .with_state(app)
+}
+async fn metrics(State(a): State<Arc<App>>) -> impl IntoResponse {
+    let load = |v: &AtomicU64| v.load(Ordering::Relaxed);
+    format!("regional_admitted_total {}\nregional_limited_total {}\nregional_runtime_errors_total {}\nregional_wake_success_total {}\n",
+        load(&a.admitted),load(&a.limited),load(&a.failures),load(&a.ticks))
+}
+
+async fn wake(app: Arc<App>, mut stop: tokio::sync::watch::Receiver<bool>) {
+    let mut period = tokio::time::interval(Duration::from_secs(1));
+    period.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! { biased;
+            _ = stop.changed() => break,
+            _ = period.tick() => {}
+        }
+        let worker = app.clone();
+        let ok = tokio::task::spawn_blocking(move || {
+            let Ok(time) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+                return false;
+            };
+            worker.runtime.tick(time.as_secs() as i64).is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        app.wake_ok.store(ok, Ordering::Release);
+        if ok {
+            app.ticks.fetch_add(1, Ordering::Relaxed);
+        } else {
+            app.failures.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+async fn signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+        tokio::select! { _=term.recv()=>{}, _=tokio::signal::ctrl_c()=>{} }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c()
+        .await
+        .expect("install shutdown handler");
+}
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let limits = serde_json::from_str::<Limits>(
+        &env::var("REGIONAL_LIMITS").unwrap_or_else(|_| "{}".into()),
+    )?
+    .validate()?;
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .max_blocking_threads(limits.global_slots + 4)
+        .build()?
+        .block_on(run(limits))
+}
+fn open_runtime(limits: Limits) -> io::Result<Runtime> {
+    let mut config = regional_runtime::Config::default();
+    config.limits.max_inflight = limits.global_slots + 1;
+    let backend = env::var("REGIONAL_BACKEND").unwrap_or_else(|_| "sqlite".into());
+    match backend.as_str() {
+        "sqlite" => {
+            let db = PathBuf::from(
+                env::var_os("REGIONAL_DB").unwrap_or_else(|| "authority.sqlite".into()),
+            );
+            Runtime::open_with(&db, config).map_err(io::Error::other)
+        }
+        #[cfg(feature = "s3")]
+        "s3" => {
+            let bucket = env::var("REGIONAL_S3_BUCKET")
+                .map_err(|_| io::Error::other("missing REGIONAL_S3_BUCKET"))?;
+            let prefix = env::var("REGIONAL_S3_PREFIX")
+                .map_err(|_| io::Error::other("missing REGIONAL_S3_PREFIX"))?;
+            let cache = PathBuf::from(
+                env::var_os("REGIONAL_CACHE_DIR").unwrap_or_else(|| "regional-cache".into()),
+            );
+            let store = regional_store::RegionalStore::from_s3_env(&bucket, &prefix)
+                .map_err(|_| io::Error::other("invalid S3 configuration"))?;
+            let backend = regional_runtime::RegionalStoreBackend::new(store, 2, 16)?;
+            Runtime::open_with_backend(Arc::new(backend), &cache, config).map_err(io::Error::other)
+        }
+        _ => Err(io::Error::other("unsupported REGIONAL_BACKEND")),
+    }
+}
+async fn run(limits: Limits) -> Result<(), Box<dyn std::error::Error>> {
+    let addr: SocketAddr = env::var("REGIONAL_BIND")
+        .unwrap_or_else(|_| "127.0.0.1:8080".into())
+        .parse()?;
+
+    let entries = serde_json::from_str(&env::var("REGIONAL_CREDENTIALS")?)
+        .map_err(|_| io::Error::other("invalid REGIONAL_CREDENTIALS JSON"))?;
+    let runtime = tokio::task::spawn_blocking(move || open_runtime(limits)).await??;
+    let app = App::new(runtime, entries, limits)?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let (stop, rx) = tokio::sync::watch::channel(false);
+    let timer = tokio::spawn(wake(app.clone(), rx));
+    let shutdown = app.clone();
+    let stopping = stop.clone();
+    let result = axum::serve(listener, router(app))
+        .with_graceful_shutdown(async move {
+            signal().await;
+            shutdown.draining.store(true, Ordering::Release);
+            stopping.send_replace(true);
+        })
+        .await;
+    stop.send_replace(true);
+    timer.await?;
+    result?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
