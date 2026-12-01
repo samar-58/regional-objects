@@ -1,5 +1,13 @@
 # Regional object runtime
 
+## Implemented contract
+
+An installation serves one home region. The deployed key is `<kind>/<tenant>/<name>`. HTTP authentication supplies the tenant. Each accepted command executes one bounded SQLite transaction and returns its receipt after the authority publishes the new head. Retrying the same event ID returns its original receipt within the retention window of 4,096 events per object by default. Clients can resume reading history from a revision cursor.
+
+The local authority stores the full published database image in SQLite. The regional backend uploads a SHA-256-addressed image and then conditionally publishes its head, owner epoch and wake hint in the shared bucket. A worker may cache or evict its local copy. Every acknowledged change pays the cost of publishing a snapshot. Updates using only changed database pages, automatic geographic routing, and direct cross-object sends are design extensions. The current handler and client contracts are documented in the [runtime guide](../crates/runtime/README.md) and [HTTP API](../crates/server/README.md).
+
+The agent worker claims a persisted effect before contacting a provider. A call with an uncertain outcome can park until reconciliation. The optional sandbox receives bounded workspace inputs. Its durable outputs are the recorded exit code and bounded text. Workspace mutations can be recorded with host file tools.
+
 ## Product and deployment boundary
 
 Each object has a stable address, private durable state, an ordered inbox, durable alarms and a history of committed replies. Independent objects can progress concurrently. An operator can inspect what woke an object, which version ran, which external calls were attempted, and what happened after a restart.
