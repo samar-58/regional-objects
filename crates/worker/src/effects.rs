@@ -151,6 +151,7 @@ impl Remote {
         id: &str,
         e: &Execution,
         call: &Value,
+        cancelled: bool,
         retries: &super::CleanupRetries,
     ) -> Result<()> {
         if e.tenant != self.tenant {
@@ -164,7 +165,7 @@ impl Remote {
                 return Err("allocation outcome unknown; retain identity through TTL".into());
             }
         } else {
-            if call["status"] == "unknown" && call["sandbox_id"].is_string() {
+            if !cancelled && call["status"] == "unknown" && call["sandbox_id"].is_string() {
                 let outcome = self.service.lookup(e).map_err(ioerr)?;
                 let service = self.service.clone();
                 let recovered = self.reconcile(id, call, outcome, |handle| {

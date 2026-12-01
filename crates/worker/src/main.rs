@@ -161,7 +161,12 @@ fn turn(
             }
             let e = serde_json::from_value(c["execution"].clone())
                 .map_err(|_| "invalid execution identity")?;
-            if let Err(err) = remote.cleanup(id, &e, c, retries) {
+            let cancelled = state["runs"]
+                .as_array()
+                .ok_or("missing runs")?
+                .iter()
+                .any(|run| run["run_id"] == c["run_id"] && run["status"] == "cancelled");
+            if let Err(err) = remote.cleanup(id, &e, c, cancelled, retries) {
                 eprintln!("sandbox cleanup pending for {key}: {err}");
             } else {
                 retries
@@ -188,7 +193,7 @@ fn turn(
             .and_then(|calls| calls.iter().find(|c| c["call_id"] == call_id))
             .and_then(|c| c["run_id"].as_str())
         {
-            eprintln!("{key} cancelling run {run}: {reason}; configure REGIONAL_DAYTONA_CONFIG for this tenant");
+            eprintln!("{key} cancelling run {run}: {reason}");
             driver.cancel(run)?;
         }
     }
