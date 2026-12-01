@@ -1,0 +1,48 @@
+# Embedding agent-driver
+
+Construct one driver on a synchronous worker thread for an object. Implement
+`Runtime::inspect(&mut self) -> Result<Value, String>` to read the latest
+committed agent inspection. Implement `Runtime::send(&mut self, event_id:
+&str, command: Value) -> Result<Receipt, String>` to send a single command
+and return the committed reply body as `Receipt::Fresh(body)` only when the
+runtime confirms a new publication. Return `Replayed` for an old receipt and
+an error for an ambiguous publication. Disable transport retries on sends.
+`Local(inspect, send)` adapts closures with the same argument and return types.
+
+Use `Driver::new(runtime, model, max_requests, timeout)` and call `step()`
+once per dispatch opportunity. The budget counts ordered persisted model
+calls per run across driver restarts. Budget exhaustion leaves the pending
+call inspectable. Use deployment-level concurrency limits, quotas, and
+provider spending caps across objects and runs. Scripted models consume a
+bounded response queue in memory. A recreated scripted model needs the
+appropriate remaining script from its caller.
+
+With feature `http-model`, construct `http::ChatModel::new(endpoint, token,
+model, max_tokens)` using a full HTTPS chat-completions endpoint. It submits
+one JSON-mode request with capped input and output, disables retries and
+redirects, and checks cancellation while waiting. Cancelling a submitted
+request can still incur charges. Custom `Model` implementations must poll
+the stop callback and bound their own input/output and spending.
+
+Use `driver.with_sandbox(adapter)` for an isolated execution service.
+Implement `Sandbox::execute(&mut self, call_id, command, stop)` and bind
+the tenant and object identity into the adapter. The adapter enforces its
+own isolation and execution deadline and polls stop. Return at most 4096
+UTF-8 bytes and an i32 exit code. An ambiguous execution error records
+unknown. File tools execute inside the committed claim transaction.
+
+A crash or ambiguous publication can leave a started call. Inspect it and use
+`mark_unknown(call_id)` after confirming the worker is gone. Use
+`resolve(call_id, actor, reason, Reply)` or
+`resolve_sandbox(call_id, actor, reason, text, exit_code)` to record a
+reconciled result. Expose only `start(run_id, prompt)` and `cancel(run_id)`
+to public callers. The runtime must enforce the call-state guard when
+applying results to handle cancellation racing with publication.
+
+ChatModel advertises read_file, write_file and delete_file by default. Set
+`ChatModel::with_sandbox_tools(true)` and attach `Driver::with_sandbox`
+only for tenants with that capability. If a model requests exec while the
+driver has no sandbox, the driver finishes that run with an explanatory
+message and an empty tool batch. A previously committed sandbox call whose
+capability is now disabled returns `Step::Blocked { call_id, reason }`.
+Pause that work until the policy changes or an operator cancels the run.

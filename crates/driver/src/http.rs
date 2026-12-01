@@ -1,0 +1,103 @@
+//! OpenAI-compatible chat completion endpoint with JSON response mode.
+use super::*;
+use reqwest::{Client, Url};
+
+pub struct ChatModel {
+    endpoint: Url,
+    token: String,
+    model: String,
+    max_tokens: u32,
+    client: Client,
+    sandbox_tools: bool,
+}
+
+impl ChatModel {
+    pub fn with_sandbox_tools(mut self, enabled: bool) -> Self {
+        self.sandbox_tools = enabled;
+        self
+    }
+    pub fn new(endpoint: &str, token: String, model: String, max_tokens: u32) -> Result<Self> {
+        let endpoint = Url::parse(endpoint).map_err(|_| "invalid endpoint")?;
+        if endpoint.scheme() != "https" || max_tokens == 0 || max_tokens > 4096 {
+            return Err("HTTPS endpoint and output token cap of 1..=4096 required".into());
+        }
+        let client = Client::builder()
+            .pool_max_idle_per_host(0)
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .map_err(|_| "HTTP client initialization failed")?;
+        Ok(Self {
+            endpoint,
+            token,
+            model,
+            max_tokens,
+            client,
+            sandbox_tools: false,
+        })
+    }
+}
+impl Model for ChatModel {
+    fn complete(&mut self, transcript: &Value, stop: &mut dyn FnMut() -> bool) -> Result<Reply> {
+        let history = serde_json::to_string(transcript).map_err(|_| "invalid transcript")?;
+        if history.len() > 65536 {
+            return Err("input exceeds 64 KiB".into());
+        }
+        let mut instruction=String::from("Continue the supplied conversation transcript. Return a JSON object with text (string) and tools (array). Finish with an empty array. Supported tools: read_file(path), write_file(path,content), delete_file(path), encoded as objects with op and named arguments.");
+        if self.sandbox_tools {
+            instruction.push_str(" You may also request exec(command) in the isolated sandbox.")
+        }
+        let body = json!({"model":self.model,"max_tokens":self.max_tokens,"response_format":{"type":"json_object"},"messages":[
+            {"role":"system","content":instruction},
+            {"role":"user","content":history}]});
+        let work = async {
+            let mut r = self
+                .client
+                .post(self.endpoint.clone())
+                .bearer_auth(&self.token)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|_| "request failed")?
+                .error_for_status()
+                .map_err(|_| "provider rejected request")?;
+            let mut bytes = Vec::new();
+            while let Some(chunk) = r.chunk().await.map_err(|_| "response interrupted")? {
+                if chunk.len() > 65536 - bytes.len() {
+                    return Err("provider response exceeds 64 KiB".into());
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            let v: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid response")?;
+            let content = v["choices"][0]["message"]["content"]
+                .as_str()
+                .ok_or("missing completion")?;
+            let out: Value = serde_json::from_str(content).map_err(|_| "invalid reply JSON")?;
+            let text = out["text"].as_str().ok_or("missing text")?;
+            let tools = out["tools"].as_array().ok_or("missing tools")?;
+            if text.len() > 4096 || tools.len() > 8 {
+                return Err("reply exceeds agent limits".into());
+            }
+            Ok(Reply {
+                text: text.into(),
+                tools: tools.clone(),
+            })
+        };
+        // A synchronous worker thread owns the driver and its cancellation callback.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| "cannot start provider runtime")?;
+        let mut work = Box::pin(work);
+        loop {
+            if stop() {
+                return Err("stopped".into());
+            }
+            if let Ok(result) = rt.block_on(async {
+                tokio::time::timeout(Duration::from_millis(100), work.as_mut()).await
+            }) {
+                return result;
+            }
+        }
+    }
+}
