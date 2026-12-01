@@ -3,6 +3,7 @@ use regional_store::{RegionalStore, SNAPSHOT_LIMIT};
 use std::sync::Arc;
 
 async fn contract(store: RegionalStore) {
+    store.qualify_provider().await.unwrap();
     assert_eq!(store.load("k").await.unwrap(), None);
     let e = store.acquire("k").await.unwrap();
     let (a, b) = tokio::join!(

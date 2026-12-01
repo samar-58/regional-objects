@@ -9,6 +9,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
+    time::Duration,
 };
 
 pub type Head = (i64, Vec<u8>, Option<i64>);
@@ -65,6 +66,23 @@ fn conflict(e: &object_store::Error) -> bool {
     )
 }
 
+fn validate_version(version: &UpdateVersion) -> Result<()> {
+    if [version.e_tag.as_deref(), version.version.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|s| !s.trim().is_empty())
+    {
+        Ok(())
+    } else {
+        Err(Error::Invalid("missing conditional write validator"))
+    }
+}
+
+async fn contention_delay(attempt: usize) {
+    let millis = rand::random_range(1..=(1u64 << attempt.min(6)));
+    tokio::time::sleep(Duration::from_millis(millis)).await;
+}
+
 impl RegionalStore {
     pub fn new(store: Arc<dyn ObjectStore>, prefix: &str) -> Result<Self> {
         let prefix = Path::parse(prefix).map_err(|_| Error::Invalid("invalid prefix"))?;
@@ -83,9 +101,76 @@ impl RegionalStore {
         use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
         let store = AmazonS3Builder::from_env()
             .with_bucket_name(bucket)
+            .with_config(
+                object_store::aws::AmazonS3ConfigKey::Client(
+                    object_store::ClientConfigKey::Timeout,
+                ),
+                "15s",
+            )
+            .with_config(
+                object_store::aws::AmazonS3ConfigKey::Client(
+                    object_store::ClientConfigKey::ConnectTimeout,
+                ),
+                "3s",
+            )
+            .with_retry(object_store::RetryConfig {
+                max_retries: 3,
+                retry_timeout: Duration::from_secs(20),
+                backoff: object_store::BackoffConfig {
+                    init_backoff: Duration::from_millis(50),
+                    max_backoff: Duration::from_secs(1),
+                    base: 2.0,
+                },
+            })
             .with_conditional_put(S3ConditionalPut::ETagMatch)
             .build()?;
         Self::new(Arc::new(store), prefix)
+    }
+    /// Call once during startup before serving authority operations.
+    pub async fn qualify_provider(&self) -> Result<()> {
+        let path = self
+            .prefix
+            .child("cas-probes-v1")
+            .child(format!("{:032x}", rand::random::<u128>()));
+        self.store
+            .put_opts(&path, "first".into(), PutMode::Create.into())
+            .await?;
+        let result = self.check_probe(&path).await;
+        // Only the acknowledged creator cleans up its own randomized path.
+        let cleanup = self.store.delete(&path).await;
+        result?;
+        cleanup?;
+        Ok(())
+    }
+
+    async fn probe_version(&self, path: &Path, expected: &[u8]) -> Result<UpdateVersion> {
+        let (bytes, version) = self.read(path, 128).await?.ok_or(Error::Busy)?;
+        if bytes != expected {
+            return Err(Error::Invalid("CAS probe bytes changed unexpectedly"));
+        }
+        validate_version(&version)?;
+        Ok(version)
+    }
+
+    async fn check_probe(&self, path: &Path) -> Result<()> {
+        let first = self.probe_version(path, b"first").await?;
+        self.store
+            .put_opts(path, "second".into(), PutMode::Update(first.clone()).into())
+            .await?;
+        self.probe_version(path, b"second").await?;
+        for mode in [PutMode::Update(first), PutMode::Create] {
+            match self
+                .store
+                .put_opts(path, "invalid".into(), mode.into())
+                .await
+            {
+                Err(e) if conflict(&e) => (),
+                Err(e) => return Err(e.into()),
+                Ok(_) => return Err(Error::Invalid("provider accepted conflicting CAS probe")),
+            }
+            self.probe_version(path, b"second").await?;
+        }
+        Ok(())
     }
     fn shard_id(key: &str) -> Result<u16> {
         if key.is_empty() || key.len() > 256 {
@@ -128,7 +213,7 @@ impl RegionalStore {
             }
             observed = self.read(&marker, 128).await?;
         }
-        if observed.is_none_or(|(data, _)| data != FORMAT.as_bytes()) {
+        if observed.ok_or(Error::Busy)?.0 != FORMAT.as_bytes() {
             return Err(Error::Invalid("unsupported authority format"));
         }
         self.ready.store(true, Ordering::Release);
@@ -191,6 +276,9 @@ impl RegionalStore {
         Ok((rows, PutMode::Update(version)))
     }
     async fn save(&self, id: u16, rows: &Shard, mode: PutMode) -> Result<bool> {
+        if let PutMode::Update(version) = &mode {
+            validate_version(version)?;
+        }
         let bytes = serde_json::to_vec(rows)?;
         if bytes.len() > META_LIMIT {
             return Err(Error::Invalid("shard byte limit"));
@@ -208,7 +296,10 @@ impl RegionalStore {
     pub async fn acquire(&self, key: &str) -> Result<i64> {
         let id = Self::shard_id(key)?;
         self.check_format(true).await?;
-        for _ in 0..32 {
+        for attempt in 0..32 {
+            if attempt > 0 {
+                contention_delay(attempt - 1).await;
+            }
             let (mut rows, mode) = self.shard(id).await?;
             if rows.len() == RECORDS && !rows.contains_key(key) {
                 return Err(Error::Invalid("shard full"));
@@ -225,11 +316,11 @@ impl RegionalStore {
         }
         Err(Error::Busy)
     }
-    async fn snapshot(&self, hash: &str) -> Result<Vec<u8>> {
+    async fn snapshot(&self, hash: &str, missing: Error) -> Result<Vec<u8>> {
         let (bytes, _) = self
             .read(&self.blob_path(hash), SNAPSHOT_LIMIT)
             .await?
-            .ok_or(Error::Invalid("missing snapshot"))?;
+            .ok_or(missing)?;
         if digest(&bytes) != hash {
             return Err(Error::Invalid("snapshot checksum mismatch"));
         }
@@ -240,7 +331,12 @@ impl RegionalStore {
         self.check_format(false).await?;
         let (rows, _) = self.shard(id).await?;
         match rows.get(key).filter(|r| r.revision > 0) {
-            Some(r) => Ok(Some((r.revision, self.snapshot(&r.digest).await?, r.due))),
+            Some(r) => Ok(Some((
+                r.revision,
+                self.snapshot(&r.digest, Error::Invalid("missing snapshot"))
+                    .await?,
+                r.due,
+            ))),
             None => Ok(None),
         }
     }
@@ -254,6 +350,9 @@ impl RegionalStore {
         operation: &str,
     ) -> Result<bool> {
         let id = Self::shard_id(key)?;
+        if epoch < 1 || previous < 0 {
+            return Err(Error::Invalid("invalid epoch or revision"));
+        }
         if snapshot.len() > SNAPSHOT_LIMIT || operation.is_empty() || operation.len() > 128 {
             return Err(Error::Invalid("invalid snapshot or operation length"));
         }
@@ -263,7 +362,10 @@ impl RegionalStore {
         let hash = digest(snapshot);
         let mut uploaded = false;
         self.check_format(true).await?;
-        for _ in 0..32 {
+        for attempt in 0..32 {
+            if attempt > 0 {
+                contention_delay(attempt - 1).await;
+            }
             let (mut rows, mode) = self.shard(id).await?;
             let Some(r) = rows.get_mut(key) else {
                 return Ok(false);
@@ -290,7 +392,7 @@ impl RegionalStore {
                 {
                     Ok(_) => (),
                     Err(e) if conflict(&e) => {
-                        self.snapshot(&hash).await?;
+                        self.snapshot(&hash, Error::Busy).await?;
                     }
                     Err(e) => return Err(e.into()),
                 }
