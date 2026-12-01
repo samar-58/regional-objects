@@ -586,6 +586,9 @@ fn error(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+const STORAGE_VERSION: i64 = 2;
+const INSPECT_VERSION: i64 = 1;
+
 fn load(tx: &Transaction) -> Result<State, String> {
     let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='regional_agent')",[],|row|row.get(0)).map_err(error)?;
     if !exists {
@@ -600,7 +603,7 @@ fn load(tx: &Transaction) -> Result<State, String> {
         .optional()
         .map_err(error)?;
     match data {
-        Some((1, body)) => serde_json::from_str(&body).map_err(error),
+        Some((1 | STORAGE_VERSION, body)) => serde_json::from_str(&body).map_err(error),
         Some((_, _)) => Err("unsupported regional agent version".into()),
         None => Err("missing regional agent record".into()),
     }
@@ -612,7 +615,13 @@ pub fn apply(tx: &Transaction, cmd: &Value) -> Result<Value, String> {
     let result = state.transition(command)?;
     let body = serde_json::to_string(&state).map_err(error)?;
     tx.execute_batch("CREATE TABLE IF NOT EXISTS regional_agent(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, body TEXT NOT NULL) STRICT").map_err(error)?;
-    tx.execute("INSERT INTO regional_agent VALUES(1,1,?1) ON CONFLICT(id) DO UPDATE SET body=excluded.body",[body]).map_err(error)?;
+    // Publish the format fence with the body, including for declined claims.
+    tx.execute(
+        "INSERT INTO regional_agent VALUES(1,?1,?2)
+         ON CONFLICT(id) DO UPDATE SET version=excluded.version, body=excluded.body",
+        rusqlite::params![STORAGE_VERSION, body],
+    )
+    .map_err(error)?;
     tx.execute_batch("CREATE TABLE IF NOT EXISTS regional_agent_cleanup_ready(id INTEGER PRIMARY KEY CHECK(id=1)) STRICT").map_err(error)?;
     if state.calls.iter().any(Call::cleanup_ready) {
         tx.execute(
@@ -643,7 +652,7 @@ pub fn has_pending_cleanup(tx: &Transaction) -> Result<bool, String> {
 
 pub fn inspect(tx: &Transaction) -> Result<Value, String> {
     let mut state = serde_json::to_value(load(tx)?).map_err(error)?;
-    state["version"] = json!(1);
+    state["version"] = json!(INSPECT_VERSION);
     Ok(state)
 }
 

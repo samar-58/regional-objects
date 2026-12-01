@@ -1,0 +1,95 @@
+{
+  "calls": [
+    {
+      "call_id": "drill:1",
+      "kind": "model",
+      "resolution": null,
+      "result": {
+        "call_id": "drill:1",
+        "role": "assistant",
+        "text": "Run then write",
+        "tools": [
+          {
+            "call_id": "drill:2",
+            "tool": {
+              "command": "fixture-job",
+              "op": "exec"
+            }
+          },
+          {
+            "call_id": "drill:3",
+            "tool": {
+              "content": "recorded",
+              "op": "write_file",
+              "path": "receipt.txt"
+            }
+          }
+        ]
+      },
+      "run_id": "drill",
+      "status": "completed",
+      "tool": null
+    },
+    {
+      "call_id": "drill:2",
+      "kind": "sandbox",
+      "resolution": null,
+      "result": null,
+      "run_id": "drill",
+      "status": "started",
+      "tool": {
+        "command": "fixture-job",
+        "op": "exec"
+      }
+    },
+    {
+      "call_id": "drill:3",
+      "kind": "tool",
+      "resolution": null,
+      "result": null,
+      "run_id": "drill",
+      "status": "pending",
+      "tool": {
+        "content": "recorded",
+        "op": "write_file",
+        "path": "receipt.txt"
+      }
+    }
+  ],
+  "files": {},
+  "runs": [
+    {
+      "run_id": "drill",
+      "status": "active",
+      "transcript": [
+        {
+          "role": "user",
+          "text": "Run upgrade drill"
+        },
+        {
+          "call_id": "drill:1",
+          "role": "assistant",
+          "text": "Run then write",
+          "tools": [
+            {
+              "call_id": "drill:2",
+              "tool": {
+                "command": "fixture-job",
+                "op": "exec"
+              }
+            },
+            {
+              "call_id": "drill:3",
+              "tool": {
+                "content": "recorded",
+                "op": "write_file",
+                "path": "receipt.txt"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "version": 1
+}

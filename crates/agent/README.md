@@ -10,7 +10,7 @@ pub fn inspect(tx: &rusqlite::Transaction) -> Result<serde_json::Value, String>;
 pub fn is_internal(cmd: &serde_json::Value) -> bool;
 ```
 
-Use rusqlite 0.32. The caller supplies a write transaction (prefer BEGIN IMMEDIATE), commits the runtime receipt with the effect record, and publishes the object before acting on the response. Roll back on Err. An empty inspect returns version 1, empty arrays and an empty file map without creating tables. The first successful mutation initializes the record. Both entry points reject unknown stored versions.
+Use rusqlite 0.32. The caller supplies a write transaction (prefer BEGIN IMMEDIATE), commits the runtime receipt with the effect record, and publishes the object before acting on the response. Roll back on Err. Inspect is read-only and returns response schema version 1, including for an empty object. The persisted format has its own version. The current agent reads storage versions 1 and 2 and writes version 2 with the body on the first successful apply, including a declined claim. Both entry points reject unknown stored versions. Older agents that only support storage version 1 reject the upgraded record before rewriting it.
 
 ## Commands and receipts
 

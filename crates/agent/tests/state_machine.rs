@@ -136,7 +136,12 @@ fn strict_validation_isolation_and_versions() {
     assert!(!is_internal(&json!({"op":"start"})));
     start(&mut other);
     assert_eq!(state(&mut other)["calls"][0]["status"], "pending");
-    db.execute("UPDATE regional_agent SET version=2", [])
+    assert_eq!(state(&mut db)["version"], 1);
+    let storage_version: i64 = db
+        .query_row("SELECT version FROM regional_agent", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(storage_version, 2);
+    db.execute("UPDATE regional_agent SET version=3", [])
         .unwrap();
     let tx = db.transaction().unwrap();
     assert!(inspect(&tx).is_err());
