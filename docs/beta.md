@@ -21,6 +21,7 @@ The local lifecycle demo verifies approval, scripted file tools, tenant denial, 
 | Can a second operator recover the data? | [Local backup](../ops/README.md), [regional restore](../ops/regional-backup/README.md), [upgrade and rollback](../ops/upgrade/README.md), and [tenant export](../ops/tenant-data/README.md) have repeatable local drills. Independent design-partner qualification remains open. |
 | How fast is durable ingress? | The [HTTP workload](../qualification/results/README.md) reports first-command latency, follow-up writes, overload, skipped arrivals and recovered receipts. The [SQL comparison](../qualification/storage/README.md) is a separate single-host workload. |
 | What does the endurance test exercise? | The [low-rate endurance fixture](../qualification/endurance/README.md) runs two tenants, stores bounded evidence, kills and restarts the server, and checks retained receipts. A completed timing and receipt report is required to claim a pass. |
+| Can one tenant use another tenant’s model credentials? | The [HTTPS model drill](../ops/model-drill/README.md) runs the worker against a local provider. With both the single-tenant and multi-tenant configurations, an unconfigured tenant’s call remained unclaimed, sent zero requests and left no scheduled wake. |
 | What still needs infrastructure? | Physical zone loss, live model billing, hosted sandbox isolation, provider lifetime and egress limits, and cost per workload need measurements in the deployment region. |
 
 ## Qualification workload
