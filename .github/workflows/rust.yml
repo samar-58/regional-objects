@@ -16,3 +16,9 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
       - run: cargo test --workspace --all-features --locked
+      - name: Test backup and tenant recovery
+        run: |
+          python3 -B -m unittest discover -s ops/regional-backup
+          python3 -B -m unittest discover -s ops/tenant-data
+      - name: Verify the handler upgrade fixture
+        run: python3 ops/upgrade/drill.py
