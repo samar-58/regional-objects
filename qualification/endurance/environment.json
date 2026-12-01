@@ -1,0 +1,13 @@
+{
+  "binary_sha256": "cd68a7194cdba91377c817f82268444e2f58bccdf32e697f67902d7c12f21674",
+  "harness_sha256": "b0f0541c51d9b13113ba21a6c47454d99cd47d6daed632a9aff33a4ea8096a47",
+  "hardware_model": "Mac14,2",
+  "cpu": "Apple M2",
+  "logical_cpus": 8,
+  "memory_bytes": 8589934592,
+  "macos": "26.0.1",
+  "architecture": "arm64",
+  "backend": "SQLite",
+  "disk_reserve_bytes": 21474836480,
+  "fixture_cap_bytes": 2147483648
+}
