@@ -32,3 +32,5 @@ REGIONAL_LIMITS='{"global_slots":64,"tenant_slots":48,"tenant_rps":1000,"tenant_
   --duration 60 --rate 190 --peer-rate 10 --concurrency 48 \
   --hot-keys 100 --cold-keys 900 --hot-percent 10 --samples 16
 ```
+
+Offering 220 openings/s for [two minutes](local-ingress-220-offered.json) used the same concurrency and key distribution with `--duration 120 --rate 210 --peer-rate 10`. The runtime accepted 24,834 openings (206.7/s) and all 24,834 closes. The client skipped 1,484 arrivals, and 82 openings received 422 because an approval was pending. Both tenants continued to receive successful replies, and all 32 sampled receipts matched after restart. At this load the per-tenant p99 upper bounds rose to 321.4 ms and 292.2 ms, above the proposed 250 ms target.
