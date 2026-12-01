@@ -1,3 +1,4 @@
+mod grants;
 use axum::{
     extract::{DefaultBodyLimit, Extension, Path, Query, Request, State},
     http::{header::AUTHORIZATION, StatusCode},
@@ -66,6 +67,7 @@ impl Limits {
     }
 }
 struct Tenant {
+    objects: Option<HashSet<grants::Object>>,
     name: String,
     slots: Arc<Semaphore>,
     bucket: Mutex<(f64, Instant)>,
@@ -95,7 +97,12 @@ fn valid(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 impl App {
-    fn new(runtime: Runtime, entries: Vec<Entry>, limits: Limits) -> io::Result<Arc<Self>> {
+    fn new(
+        runtime: Runtime,
+        entries: Vec<Entry>,
+        limits: Limits,
+        mut grants: Option<grants::Grants>,
+    ) -> io::Result<Arc<Self>> {
         let limits = limits.validate()?;
         let invalid = || io::Error::other("invalid REGIONAL_CREDENTIALS");
         if entries.is_empty() || entries.len() > 512 {
@@ -121,6 +128,9 @@ impl App {
                 .entry(e.tenant.clone())
                 .or_insert_with(|| {
                     Arc::new(Tenant {
+                        objects: grants
+                            .as_mut()
+                            .map(|g| g.remove(&e.tenant).expect("validated tenant grants")),
                         name: e.tenant,
                         slots: Arc::new(Semaphore::new(limits.tenant_slots)),
                         bucket: Mutex::new((f64::from(limits.tenant_burst), Instant::now())),
@@ -247,6 +257,14 @@ where
 fn key(a: &Access, kind: &str, name: &str) -> Api<String> {
     if !matches!(kind, "agent" | "approval") || !valid(name) {
         return Err(StatusCode::BAD_REQUEST);
+    }
+    if a.tenant.objects.as_ref().is_some_and(|objects| {
+        !objects.contains(&grants::Object {
+            kind: kind.to_owned(),
+            name: name.to_owned(),
+        })
+    }) {
+        return Err(StatusCode::FORBIDDEN);
     }
     Ok(format!("{kind}/{}/{name}", a.tenant.name))
 }
@@ -563,10 +581,11 @@ async fn run(limits: Limits) -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|_| "127.0.0.1:8080".into())
         .parse()?;
 
-    let entries = serde_json::from_str(&env::var("REGIONAL_CREDENTIALS")?)
+    let entries: Vec<Entry> = serde_json::from_str(&env::var("REGIONAL_CREDENTIALS")?)
         .map_err(|_| io::Error::other("invalid REGIONAL_CREDENTIALS JSON"))?;
+    let grants = grants::load(&entries)?;
     let runtime = tokio::task::spawn_blocking(move || open_runtime(limits)).await??;
-    let app = App::new(runtime, entries, limits)?;
+    let app = App::new(runtime, entries, limits, grants)?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let (stop, rx) = tokio::sync::watch::channel(false);
     let timer = tokio::spawn(wake(app.clone(), rx));

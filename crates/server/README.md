@@ -49,3 +49,17 @@ Override per-process admission with `REGIONAL_LIMITS`, a JSON object with option
 ## Storage backends
 
 `REGIONAL_BACKEND=sqlite` is the default. `REGIONAL_DB` selects the authority database file and defaults to `authority.sqlite`. For staging, use the default-feature binary with `REGIONAL_BACKEND=s3`, `REGIONAL_S3_BUCKET`, and a nonempty `REGIONAL_S3_PREFIX` shared with the worker. `REGIONAL_CACHE_DIR` selects local disposable storage and defaults to `regional-cache`. Supply the object store's AWS region, credentials and optional endpoint through its environment configuration. The S3 endpoint must support conditional writes. Readiness performs a scheduled storage scan before admitting the process into a ready endpoint pool.
+
+## Shared-tenant qualification
+
+The historical development default leaves object names unbounded when `REGIONAL_OBJECT_GRANTS` is unset. For invite-only qualification, deploy the same fixed JSON policy to every HTTP server that serves the authority, including replacements after restart.
+
+```sh
+export REGIONAL_OBJECT_GRANTS='[{"tenant":"demo","objects":[{"kind":"agent","name":"session"},{"kind":"approval","name":"review"}]}]'
+```
+
+List every credentialed tenant exactly once. Each list contains 0–1,024 distinct, case-sensitive kind/name pairs. An empty list denies all object access for that tenant. The daemon rejects malformed policies, missing or extra tenants, duplicate grants, unsupported kinds and invalid names at startup. Every credential for a tenant shares its list, including operators. An authenticated request for a valid, unlisted object receives 403 before object dispatch on commands, inspection, history, receipts and operator actions.
+
+With a fresh authority and identical fixed grants on all ingress servers, each tenant can address at most the number of pairs on its list across replicas and restarts. This guarantee covers HTTP ingress. Direct runtime or storage writers require separate controls. Servers validate their own copy of the policy. Pin the same configuration revision across the deployment and drain servers with obsolete grants before enabling traffic. Removing or rotating grants leaves earlier objects and scheduled work in storage. Over time the cumulative set can include every previously granted pair.
+
+The allowance counts object identities. Repeated commands on one identity can accumulate revisions, receipts, snapshots and old blob versions. Byte usage and retention require separate storage controls.

@@ -5,27 +5,43 @@ use axum::{
 };
 use tower::ServiceExt;
 const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const A2: &str = "22222222222222222222222222222222";
 const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const O: &str = "oooooooooooooooooooooooooooooooo";
 
 fn setup() -> (tempfile::TempDir, Arc<App>, Router) {
     let d = tempfile::tempdir().unwrap();
-    let entries = [("a", A, false), ("b", B, false), ("a", O, true)]
-        .into_iter()
-        .map(|(t, k, o)| Entry {
-            tenant: t.into(),
-            token: k.into(),
-            operator: o,
-            actor: o.then(|| "support".to_owned()),
-        })
-        .collect();
-    let app = App::new(
-        Runtime::open(&d.path().join("store")).unwrap(),
+    let app = open_app(d.path(), None);
+    (d, app.clone(), router(app))
+}
+
+fn entries() -> Vec<Entry> {
+    [
+        ("a", A, false),
+        ("b", B, false),
+        ("a", O, true),
+        ("a", A2, false),
+    ]
+    .into_iter()
+    .map(|(t, k, o)| Entry {
+        tenant: t.into(),
+        token: k.into(),
+        operator: o,
+        actor: o.then(|| "support".to_owned()),
+    })
+    .collect()
+}
+
+fn open_app(path: &std::path::Path, policy: Option<&str>) -> Arc<App> {
+    let entries = entries();
+    let grants = policy.map(|json| grants::parse(json, &entries).unwrap());
+    App::new(
+        Runtime::open_worker(&path.join("store"), regional_runtime::Config::default()).unwrap(),
         entries,
         Limits::default(),
+        grants,
     )
-    .unwrap();
-    (d, app.clone(), router(app))
+    .unwrap()
 }
 async fn call(api: &Router, method: Method, url: &str, token: &str, body: &str) -> Response {
     api.clone()
@@ -296,4 +312,102 @@ async fn scheduler_dispatches_due_approval_without_user_commands() {
     let state: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
     assert_eq!(state["status"], "expired");
+}
+
+#[test]
+fn object_policy_requires_exact_tenant_coverage_and_valid_unique_grants() {
+    for json in [
+        "",
+        "null",
+        "[]",
+        r#"[{"tenant":"a","objects":[]}]"#,
+        r#"[{"tenant":"a","objects":[]},{"tenant":"c","objects":[]}]"#,
+        r#"[{"tenant":"a","objects":[]},{"tenant":"b","objects":[]},{"tenant":"a","objects":[]}]"#,
+    ] {
+        assert!(grants::parse(json, &entries()).is_err());
+    }
+    for objects in [
+        serde_json::json!([{"kind":"agent","name":"*"}]),
+        serde_json::json!([{"kind":"other","name":"job"}]),
+        serde_json::json!([{"kind":"agent","name":"job"},{"kind":"agent","name":"job"}]),
+    ] {
+        let json =
+            serde_json::json!([{"tenant":"a","objects":objects},{"tenant":"b","objects":[]}]);
+        assert!(grants::parse(&json.to_string(), &entries()).is_err());
+    }
+    let objects: Vec<_> = (0..1025)
+        .map(|i| serde_json::json!({"kind":"agent","name":i.to_string()}))
+        .collect();
+    let json = serde_json::json!([{"tenant":"a","objects":objects},{"tenant":"b","objects":[]}]);
+    assert!(grants::parse(&json.to_string(), &entries()).is_err());
+}
+
+#[tokio::test]
+async fn fixed_grants_cover_every_route_across_credentials_replicas_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = Some(
+        r#"[{"tenant":"a","objects":[{"kind":"agent","name":"job"}]},{"tenant":"b","objects":[]}]"#,
+    );
+    let first = open_app(dir.path(), policy);
+    let second = open_app(dir.path(), policy);
+    let start = r#"{"event_id":"first","command":{"op":"start","run_id":"run","prompt":"test"}}"#;
+    assert_eq!(
+        call(
+            &router(first.clone()),
+            Method::POST,
+            "/v1/agent/job/events",
+            A,
+            start
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    for app in [first, second] {
+        let api = router(app);
+        assert_eq!(
+            call(&api, Method::GET, "/v1/agent/job/receipts/first", A2, "")
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        for (method, path, token, body) in [
+            (Method::POST, "/v1/agent/new/events", A, start),
+            (Method::GET, "/v1/agent/new", A2, ""),
+            (Method::GET, "/v1/agent/new/events", A, ""),
+            (Method::GET, "/v1/agent/new/receipts/first", A, ""),
+            (Method::GET, "/v1/approval/job", A, ""),
+            (Method::POST, "/v1/agent/job/events", B, start),
+            (
+                Method::POST,
+                "/operator/v1/agent/new/resolve",
+                O,
+                r#"{"event_id":"e","call_id":"run:1","reason":"test","text":"ok"}"#,
+            ),
+            (
+                Method::POST,
+                "/operator/v1/agent/new/mark-unknown",
+                O,
+                r#"{"event_id":"e","call_id":"run:1","reason":"test"}"#,
+            ),
+        ] {
+            assert_eq!(
+                call(&api, method, path, token, body).await.status(),
+                StatusCode::FORBIDDEN,
+                "{path}"
+            );
+        }
+    }
+    let restarted = open_app(dir.path(), policy);
+    let api = router(restarted.clone());
+    assert_eq!(
+        call(&api, Method::POST, "/v1/agent/new/events", A2, start)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(restarted.runtime.inspect("agent/a/job").unwrap().is_some());
+    for key in ["agent/a/new", "approval/a/job", "agent/b/job"] {
+        assert!(restarted.runtime.inspect(key).unwrap().is_none());
+    }
 }
