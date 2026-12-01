@@ -89,6 +89,8 @@ struct App {
     limited: AtomicU64,
     failures: AtomicU64,
     ticks: AtomicU64,
+    alarms_fired: AtomicU64,
+    alarm_failures: AtomicU64,
 }
 
 fn valid(s: &str) -> bool {
@@ -155,6 +157,8 @@ impl App {
             limited: 0.into(),
             failures: 0.into(),
             ticks: 0.into(),
+            alarms_fired: 0.into(),
+            alarm_failures: 0.into(),
         }))
     }
 }
@@ -496,8 +500,8 @@ fn router(app: Arc<App>) -> Router {
 }
 async fn metrics(State(a): State<Arc<App>>) -> impl IntoResponse {
     let load = |v: &AtomicU64| v.load(Ordering::Relaxed);
-    format!("regional_admitted_total {}\nregional_limited_total {}\nregional_runtime_errors_total {}\nregional_wake_success_total {}\n",
-        load(&a.admitted),load(&a.limited),load(&a.failures),load(&a.ticks))
+    format!("regional_admitted_total {}\nregional_limited_total {}\nregional_runtime_errors_total {}\nregional_wake_success_total {}\nregional_alarms_fired_total {}\nregional_alarm_failures_total {}\n",
+        load(&a.admitted),load(&a.limited),load(&a.failures),load(&a.ticks),load(&a.alarms_fired),load(&a.alarm_failures))
 }
 
 async fn wake(app: Arc<App>, mut stop: tokio::sync::watch::Receiver<bool>) {
@@ -513,7 +517,16 @@ async fn wake(app: Arc<App>, mut stop: tokio::sync::watch::Receiver<bool>) {
             let Ok(time) = SystemTime::now().duration_since(UNIX_EPOCH) else {
                 return false;
             };
-            worker.runtime.tick(time.as_secs() as i64).is_ok()
+            let Ok(report) = worker.runtime.tick_report(time.as_secs() as i64) else {
+                return false;
+            };
+            worker
+                .alarms_fired
+                .fetch_add(report.fired as u64, Ordering::Relaxed);
+            worker
+                .alarm_failures
+                .fetch_add(report.failures.len() as u64, Ordering::Relaxed);
+            true
         })
         .await
         .unwrap_or(false);

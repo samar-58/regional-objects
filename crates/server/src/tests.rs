@@ -312,6 +312,8 @@ async fn scheduler_dispatches_due_approval_without_user_commands() {
     let state: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
     assert_eq!(state["status"], "expired");
+    assert_eq!(app.alarms_fired.load(Ordering::Relaxed), 1);
+    assert_eq!(app.alarm_failures.load(Ordering::Relaxed), 0);
 }
 
 #[test]

@@ -39,7 +39,7 @@ Provision a separate credential with `"operator":true` and a stable `"actor":"su
 
 This resolves an unknown model call with a text response. Include an integer `exit_code` (0–255) to resolve a sandbox call using its recovered output. The endpoint constructs one of these two handler commands. Operator credentials also have access to process-wide aggregate counters at `GET /operator/metrics`.
 
-`GET /health` checks process liveness. `GET /ready` returns 503 during drain or after a failed scheduler pass. The scheduler runs once per second on its own blocking task. SIGTERM and Ctrl-C close admission, finish active work and stop the scheduler.
+`GET /health` checks process liveness. `GET /ready` returns 503 during drain or after a failed scheduler pass. The scheduler runs once per second on its own blocking task. Operator metrics include the number of alarms fired and the count of individual key failures reported by successful scans. Failed scans increment the runtime error counter. SIGTERM and Ctrl-C close admission, finish active work and stop the scheduler.
 
 Each tenant shares a burst of 40 requests, replenished at 20 requests per second, across its credentials. Two requests per tenant and eight requests process-wide can hold admission slots concurrently. Excess demand receives 429 immediately. JSON bodies are capped at 32 KiB. A 30-second request timeout includes body reading. A blocking SQLite operation keeps its slots until it finishes even if the client disconnects. Limits and metrics apply to one daemon process.
 

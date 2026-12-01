@@ -16,9 +16,14 @@ fn approval_and_alarm_over_regional_store() {
     let backend = Arc::new(RegionalStoreBackend::new(store.clone(), 2, 16).unwrap());
     let key = "approval/acme/x";
     {
-        let rt = Runtime::open_with_backend(backend.clone(), dir.path(), Config::default()).unwrap();
+        let rt =
+            Runtime::open_with_backend(backend.clone(), dir.path(), Config::default()).unwrap();
         let (fresh, r) = rt
-            .send_fresh(key, "e1", json!({"type": "Request", "request_id": "r", "expires_at": 10}))
+            .send_fresh(
+                key,
+                "e1",
+                json!({"type": "Request", "request_id": "r", "expires_at": 10}),
+            )
             .unwrap();
         assert!(fresh);
         assert_eq!(r["revision"], 1);
@@ -29,7 +34,11 @@ fn approval_and_alarm_over_regional_store() {
     assert_eq!(rt.tick(10).unwrap(), 1);
     assert_eq!(rt.inspect(key).unwrap().unwrap()["status"], "expired");
     let (fresh, _) = rt
-        .send_fresh(key, "e1", json!({"type": "Request", "request_id": "r", "expires_at": 10}))
+        .send_fresh(
+            key,
+            "e1",
+            json!({"type": "Request", "request_id": "r", "expires_at": 10}),
+        )
         .unwrap();
     assert!(!fresh);
 }
