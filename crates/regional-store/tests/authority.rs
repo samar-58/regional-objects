@@ -85,3 +85,43 @@ async fn configured_s3() {
     )
     .await
 }
+
+#[tokio::test]
+async fn legacy_and_unknown_formats_fail_closed() {
+    for path in ["a/heads-v1/00", "a/authority-format"] {
+        let memory = Arc::new(InMemory::new());
+        memory
+            .put(&Path::from(path), "unknown".into())
+            .await
+            .unwrap();
+        let store = RegionalStore::new(memory, "a").unwrap();
+        assert!(store.due_keys(0).await.is_err());
+        assert!(store.acquire("k").await.is_err());
+        assert!(store.load("k").await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn sorted_hints_require_recheck_after_takeover() {
+    let store = RegionalStore::new(Arc::new(InMemory::new()), "test").unwrap();
+    for (key, time) in [("z", 1), ("b", 2), ("a", 2), ("future", 4)] {
+        let epoch = store.acquire(key).await.unwrap();
+        assert!(store
+            .publish(key, epoch, 0, b"value", Some(time), "set")
+            .await
+            .unwrap());
+    }
+    let hints = store.due_keys(2).await.unwrap();
+    assert_eq!(hints, ["z", "a", "b"]);
+    let key = &hints[0];
+    assert!(store
+        .publish(key, 1, 1, b"value", None, "clear")
+        .await
+        .unwrap());
+    let epoch = store.acquire(key).await.unwrap();
+    assert_eq!(store.load(key).await.unwrap().unwrap().2, None);
+    assert!(!store
+        .publish(key, epoch, 1, b"stale", None, "fire")
+        .await
+        .unwrap());
+}

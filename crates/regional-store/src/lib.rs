@@ -1,9 +1,15 @@
 //! Conditional regional authority. See README.md for retry and capacity semantics.
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use object_store::{path::Path, ObjectStore, PutMode, UpdateVersion};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
 pub type Head = (i64, Vec<u8>, Option<i64>);
 pub type Result<T> = std::result::Result<T, Error>;
@@ -19,7 +25,9 @@ pub enum Error {
     Busy,
 }
 
-const SHARDS: u8 = 64;
+const FORMAT: &str = "heads-v2-sha256-high12-json128";
+const SHARDS: u16 = 4096;
+const SCAN_CONCURRENCY: usize = 16;
 const RECORDS: usize = 128;
 const META_LIMIT: usize = 512 * 1024;
 pub const SNAPSHOT_LIMIT: usize = 16 * 1024 * 1024;
@@ -39,6 +47,7 @@ type Shard = BTreeMap<String, Record>;
 pub struct RegionalStore {
     store: Arc<dyn ObjectStore>,
     prefix: Path,
+    ready: Arc<AtomicBool>,
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -58,7 +67,11 @@ impl RegionalStore {
         if prefix.as_ref().is_empty() {
             return Err(Error::Invalid("empty prefix"));
         }
-        Ok(Self { store, prefix })
+        Ok(Self {
+            store,
+            prefix,
+            ready: Arc::default(),
+        })
     }
     #[cfg(feature = "s3")]
     pub fn from_s3_env(bucket: &str, prefix: &str) -> Result<Self> {
@@ -69,19 +82,52 @@ impl RegionalStore {
             .build()?;
         Self::new(Arc::new(store), prefix)
     }
-    fn shard_id(key: &str) -> Result<u8> {
+    fn shard_id(key: &str) -> Result<u16> {
         if key.is_empty() || key.len() > 256 {
             return Err(Error::Invalid("invalid key length"));
         }
-        Ok(Sha256::digest(key.as_bytes())[0] % SHARDS)
+        let hash = Sha256::digest(key.as_bytes());
+        Ok(u16::from_be_bytes([hash[0], hash[1]]) >> 4)
     }
-    fn shard_path(&self, id: u8) -> Path {
-        self.prefix.child("heads-v1").child(format!("{id:02x}"))
+    fn shard_path(&self, id: u16) -> Path {
+        self.prefix.child(FORMAT).child(format!("{id:03x}"))
     }
     fn blob_path(&self, hash: &str) -> Path {
         self.prefix.child("snapshots-v1").child(hash)
     }
 
+    async fn check_format(&self) -> Result<()> {
+        if self.ready.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let legacy = self.prefix.child("heads-v1");
+        if self.store.list(Some(&legacy)).try_next().await?.is_some() {
+            return Err(Error::Invalid(
+                "legacy v1 authority requires offline migration",
+            ));
+        }
+        let marker = self.prefix.child("authority-format");
+        if self.read(&marker, 128).await?.is_none() {
+            match self
+                .store
+                .put_opts(&marker, FORMAT.into(), PutMode::Create.into())
+                .await
+            {
+                Ok(_) => (),
+                Err(e) if conflict(&e) => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if !self
+            .read(&marker, 128)
+            .await?
+            .is_some_and(|(data, _)| data == FORMAT.as_bytes())
+        {
+            return Err(Error::Invalid("unsupported authority format"));
+        }
+        self.ready.store(true, Ordering::Release);
+        Ok(())
+    }
     async fn read(&self, path: &Path, limit: usize) -> Result<Option<(Vec<u8>, UpdateVersion)>> {
         let get = match self.store.get(path).await {
             Ok(get) => get,
@@ -105,7 +151,8 @@ impl RegionalStore {
         }
         Ok(Some((bytes, version)))
     }
-    async fn shard(&self, id: u8) -> Result<(Shard, PutMode)> {
+    async fn shard(&self, id: u16) -> Result<(Shard, PutMode)> {
+        self.check_format().await?;
         let Some((bytes, version)) = self.read(&self.shard_path(id), META_LIMIT).await? else {
             return Ok((Shard::new(), PutMode::Create));
         };
@@ -138,7 +185,7 @@ impl RegionalStore {
         }
         Ok((rows, PutMode::Update(version)))
     }
-    async fn save(&self, id: u8, rows: &Shard, mode: PutMode) -> Result<bool> {
+    async fn save(&self, id: u16, rows: &Shard, mode: PutMode) -> Result<bool> {
         let bytes = serde_json::to_vec(rows)?;
         if bytes.len() > META_LIMIT {
             return Err(Error::Invalid("shard byte limit"));
@@ -253,8 +300,23 @@ impl RegionalStore {
     }
     pub async fn due_keys(&self, now: i64) -> Result<Vec<String>> {
         let mut due = Vec::new();
-        for id in 0..SHARDS {
-            for (key, r) in self.shard(id).await?.0 {
+        self.check_format().await?;
+        let prefix = self.prefix.child(FORMAT);
+        let mut shards = self
+            .store
+            .list(Some(&prefix))
+            .map(|item| async move {
+                let path = item?.location;
+                let id = path
+                    .filename()
+                    .and_then(|name| u16::from_str_radix(name, 16).ok())
+                    .filter(|&id| id < SHARDS && self.shard_path(id) == path)
+                    .ok_or(Error::Invalid("invalid shard path"))?;
+                self.shard(id).await
+            })
+            .buffer_unordered(SCAN_CONCURRENCY);
+        while let Some((rows, _)) = shards.try_next().await? {
+            for (key, r) in rows {
                 if let Some(time) = r.due.filter(|t| *t <= now) {
                     due.push((time, key));
                 }
@@ -262,5 +324,44 @@ impl RegionalStore {
         }
         due.sort_unstable();
         Ok(due.into_iter().map(|(_, key)| key).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn representative_capacity() {
+        let mut shards = BTreeMap::<u16, Shard>::new();
+        let record = Record {
+            epoch: 2,
+            revision: 1,
+            digest: "a".repeat(64),
+            due: Some(1700000000),
+            operation: "publish-00000001".into(),
+            writer: 2,
+        };
+        for n in 0..100_000 {
+            let key = format!("tenant-{:03}/object-{n:08}", n % 100);
+            shards
+                .entry(RegionalStore::shard_id(&key).unwrap())
+                .or_default()
+                .insert(key, record.clone());
+        }
+        let mut bytes = 0;
+        let mut max_bytes = 0;
+        let mut max_rows = 0;
+        for shard in shards.values() {
+            let size = serde_json::to_vec(shard).unwrap().len();
+            assert!(size <= META_LIMIT && shard.len() <= RECORDS);
+            bytes += size;
+            max_bytes = max_bytes.max(size);
+            max_rows = max_rows.max(shard.len());
+        }
+        println!(
+            "occupied={} bytes={bytes} max_bytes={max_bytes} max_rows={max_rows}",
+            shards.len()
+        );
     }
 }
