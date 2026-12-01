@@ -80,7 +80,7 @@ How a handler interacts with the turn:
 
 `tests/common/mod.rs` contains a complete custom type (`Counter`).
 
-Agent registration: `AgentHandler::new(regional_agent::apply, regional_agent::inspect, cleanup)`. An agent is ready when an active run has a `pending` call, or when `cleanup(tx)` returns true. Calls that are `started` or `unknown` never make an agent ready, so the runtime never re-dispatches them.
+Agent registration: `AgentHandler::new(regional_agent::apply, regional_agent::inspect, cleanup)`. An agent is ready when the first unfinished call in an active run is pending, or when `cleanup(tx)` returns true. A later pending tool waits for an earlier uncertain effect to be resolved. Calls that are `started` or `unknown` never make an agent ready, so the runtime never re-dispatches them.
 
 ## Wake index
 
@@ -88,7 +88,8 @@ Every head is published with one `i64` hint that combines the next alarm time wi
 
 | Object state | Hint |
 | --- | --- |
-| idle | alarm `t` |
+| idle without alarm | no hint |
+| idle with alarm | alarm `t` |
 | pending, no alarm | `-1` |
 | pending with alarm `t` | `-2 - t` |
 
@@ -100,5 +101,5 @@ Because of this encoding, `due_keys(-1)` returns exactly the objects awaiting a 
 - **Ambiguous publication:** retried with the identical op ID, then confirmed by comparing the exact snapshot. If a publication is confirmed only after an uncertain attempt, `send_fresh` returns `false`.
 - **Retention:** receipts are retained for the last `receipt_retention` events (default 4096). An older event ID resent after it ages out executes again.
 - **Approval:** `Expire` is accepted only from its alarm; `send` refuses it. An `Approve` that commits before the alarm fires wins.
-- **Scans:** `tick` scans `due_keys` up to four times. With the object-store backend, each scan reads 64 shards.
+- **Scans:** `tick` scans `due_keys` up to four times. The regional backend lists populated shards out of 4,096 possible shards. Each process verifies shard metadata on cold start and reuses wake hints when listing validators match the previous read. A changed or unverifiable shard needs another read.
 - **Snapshots:** the whole object file is the snapshot, bounded by `max_state_bytes` (default 8 MiB). There are no delta checkpoints yet.
