@@ -25,7 +25,7 @@ APP = "/v1/approval/probe"
 AGENT = "/v1/agent/probe"
 
 
-def drill(tmp, stack):
+def drill(tmp, stack, binaries):
     start = time.monotonic()
     endpoint = f"http://127.0.0.1:{loopback_port()}"
     host, port = endpoint.removeprefix("http://").split(":")
@@ -85,7 +85,7 @@ def drill(tmp, stack):
         bind = loopback_port()
         proc = stack.enter_context(
             child(
-                [ROOT / "target/debug" / ("regional-" + role)],
+                [binaries / ("regional-" + role)],
                 tmp,
                 env={
                     **env,
@@ -235,4 +235,4 @@ def drill(tmp, stack):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
-        drill(Path(directory), stack)
+        drill(Path(directory), stack, Path(sys.argv[1]).resolve())
