@@ -1,0 +1,18 @@
+start
+pilot projected bytes/seconds 13036925000 83
+goal 100000
+count seconds bytes cached rss_KiB 128 0.11 16687264 128 7968
+count seconds bytes cached rss_KiB 10368 7.58 631566496 1024 9248
+count seconds bytes cached rss_KiB 20608 18.06 1168437408 1024 8944
+count seconds bytes cached rss_KiB 30848 34.1 1722085536 1024 8912
+count seconds bytes cached rss_KiB 41088 50.24 2275733664 1024 8816
+count seconds bytes cached rss_KiB 51328 68.07 2830430368 1024 8880
+count seconds bytes cached rss_KiB 61568 84.86 3384078496 1024 8864
+count seconds bytes cached rss_KiB 71808 101.98 3937726624 1024 8736
+count seconds bytes cached rss_KiB 82048 110.36 4491374752 1024 8800
+count seconds bytes cached rss_KiB 92288 118.01 5028245664 1024 8784
+count seconds bytes cached rss_KiB 100000 125.44 5442561184 928 8896
+closed 100000 (5387837504, 0) authority_bytes 5382578176
+fresh process passed; recovery seconds 0.261
+authority heads rev1 due snapshots snapshot_bytes 100000 100000 100000 100000 5324800000
+done
