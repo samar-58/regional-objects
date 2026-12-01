@@ -1,0 +1,271 @@
+//! Authority abstraction. The runtime only needs conditional head publication,
+//! consistent head reads and a due-hint scan, so the same turn logic runs on
+//! the local SQLite [`Authority`] and on the regional object-store authority.
+
+use std::fmt;
+use std::path::Path;
+use std::sync::Mutex;
+
+use regional_objects::authority::Authority;
+
+/// Committed head: `(revision, snapshot bytes, due hint)`. Revision 0 never
+/// appears in a head; an acquired-but-unpublished key loads as `None`.
+pub type Head = (i64, Vec<u8>, Option<i64>);
+
+#[derive(Debug, Clone)]
+pub enum BackendError {
+    /// Transient contention. The same call may be retried with identical arguments.
+    Busy(String),
+    /// Authority unreachable or I/O failed. For `publish` the outcome is
+    /// unknown; retry with identical arguments (including `op_id`).
+    Unavailable(String),
+    /// Request refused as invalid (size limits, capacity, operation reuse).
+    Invalid(String),
+}
+
+impl fmt::Display for BackendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BackendError::Busy(m) => write!(f, "busy: {m}"),
+            BackendError::Unavailable(m) => write!(f, "unavailable: {m}"),
+            BackendError::Invalid(m) => write!(f, "invalid: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for BackendError {}
+
+pub type BackendResult<T> = Result<T, BackendError>;
+
+/// Synchronous authority contract. Implementations must be linearizable per
+/// key. `publish` succeeds only if `epoch` is the key's current epoch and
+/// `previous` its committed revision, and then sets revision `previous + 1`,
+/// snapshot and due hint atomically. Retrying an uncertain publish with the
+/// identical `op_id` and arguments must confirm an earlier success while that
+/// revision is still the head.
+///
+/// `due_keys(now)` returns every key whose published hint is `<= now`, ordered
+/// by `(due, key)`. Hints may be negative (see [`crate::hint`]).
+pub trait Backend: Send + Sync + 'static {
+    fn acquire(&self, key: &str) -> BackendResult<i64>;
+    fn load(&self, key: &str) -> BackendResult<Option<Head>>;
+    fn publish(
+        &self,
+        key: &str,
+        epoch: i64,
+        previous: i64,
+        snapshot: &[u8],
+        due: Option<i64>,
+        op_id: &str,
+    ) -> BackendResult<bool>;
+    fn due_keys(&self, now: i64) -> BackendResult<Vec<String>>;
+}
+
+/// The root crate's single-file SQLite authority. A small pool of connections
+/// lets independent keys proceed concurrently; SQLite serializes writers.
+pub struct SqliteAuthority {
+    pool: Vec<Mutex<Authority>>,
+}
+
+impl SqliteAuthority {
+    pub fn open(path: &Path, connections: usize) -> BackendResult<Self> {
+        let pool = (0..connections.max(1))
+            .map(|_| Authority::open(path).map(Mutex::new).map_err(sql))
+            .collect::<BackendResult<Vec<_>>>()?;
+        Ok(Self { pool })
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut Authority) -> rusqlite::Result<T>) -> BackendResult<T> {
+        for slot in &self.pool {
+            if let Ok(mut a) = slot.try_lock() {
+                return f(&mut a).map_err(sql);
+            }
+        }
+        let mut a = self.pool[0].lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut a).map_err(sql)
+    }
+}
+
+fn sql(e: rusqlite::Error) -> BackendError {
+    match e.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::DatabaseBusy) | Some(rusqlite::ErrorCode::DatabaseLocked) => {
+            BackendError::Busy(e.to_string())
+        }
+        _ => BackendError::Unavailable(e.to_string()),
+    }
+}
+
+impl Backend for SqliteAuthority {
+    fn acquire(&self, key: &str) -> BackendResult<i64> {
+        self.with(|a| a.acquire(key))
+    }
+    fn load(&self, key: &str) -> BackendResult<Option<Head>> {
+        self.with(|a| a.load(key))
+    }
+    fn publish(
+        &self,
+        key: &str,
+        epoch: i64,
+        previous: i64,
+        snapshot: &[u8],
+        due: Option<i64>,
+        _op_id: &str,
+    ) -> BackendResult<bool> {
+        // A local commit either returns or errors; an error before COMMIT
+        // returned leaves the head unchanged or advanced, and the caller's
+        // receipt lookup resolves which.
+        self.with(|a| a.publish(key, epoch, previous, snapshot, due))
+    }
+    fn due_keys(&self, now: i64) -> BackendResult<Vec<String>> {
+        self.with(|a| a.due_keys(now))
+    }
+}
+
+#[cfg(feature = "regional-store")]
+pub use store_adapter::RegionalStoreBackend;
+
+#[cfg(feature = "regional-store")]
+mod store_adapter {
+    use super::*;
+    use regional_store::{Error as StoreError, RegionalStore};
+    use std::future::Future;
+    use std::sync::{mpsc, Condvar};
+
+    /// Drives the async [`RegionalStore`] from synchronous runtime threads.
+    /// `new` runs `qualify_provider` once and fails if CAS semantics are not met.
+    ///
+    /// A dedicated OS thread builds and owns a multi-thread Tokio runtime and
+    /// is the only place it is dropped, so this type can be created and
+    /// dropped anywhere. Calls spawn onto that runtime and block the caller
+    /// on a channel; at most `max_concurrent` operations are in flight and
+    /// further callers wait. Call from `spawn_blocking` or plain threads,
+    /// never directly from async code.
+    pub struct RegionalStoreBackend {
+        store: RegionalStore,
+        handle: tokio::runtime::Handle,
+        permits: Arc<(Mutex<usize>, Condvar)>,
+        _shutdown: mpsc::Sender<()>,
+    }
+
+    use std::sync::Arc;
+
+    impl RegionalStoreBackend {
+        pub fn new(
+            store: RegionalStore,
+            worker_threads: usize,
+            max_concurrent: usize,
+        ) -> std::io::Result<Self> {
+            let (handle_tx, handle_rx) = mpsc::channel();
+            let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
+            let threads = worker_threads.max(1);
+            std::thread::Builder::new()
+                .name("regional-store".into())
+                .spawn(move || {
+                    let rt = tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(threads)
+                        .thread_name("regional-store-io")
+                        .enable_all()
+                        .build();
+                    match rt {
+                        Ok(rt) => {
+                            let _ = handle_tx.send(Ok(rt.handle().clone()));
+                            // Park until the backend is dropped, then drop the
+                            // runtime here, outside any async context.
+                            let _ = shutdown_rx.recv();
+                            rt.shutdown_timeout(std::time::Duration::from_secs(5));
+                        }
+                        Err(e) => {
+                            let _ = handle_tx.send(Err(e));
+                        }
+                    }
+                })?;
+            let handle = handle_rx
+                .recv()
+                .map_err(|_| std::io::Error::other("store thread exited"))??;
+            // Verify the provider's conditional-write semantics before use.
+            let probe = store.clone();
+            let (tx, rx) = mpsc::sync_channel(1);
+            handle.spawn(async move {
+                let _ = tx.send(probe.qualify_provider().await);
+            });
+            rx.recv()
+                .map_err(|_| std::io::Error::other("store qualification dropped"))?
+                .map_err(|e| {
+                    std::io::Error::other(format!("store failed CAS qualification: {e}"))
+                })?;
+            Ok(Self {
+                store,
+                handle,
+                permits: Arc::new((Mutex::new(max_concurrent.max(1)), Condvar::new())),
+                _shutdown: shutdown_tx,
+            })
+        }
+
+        fn run<T, F>(&self, op: impl FnOnce(RegionalStore) -> F) -> BackendResult<T>
+        where
+            T: Send + 'static,
+            F: Future<Output = regional_store::Result<T>> + Send + 'static,
+        {
+            let (lock, cv) = &*self.permits;
+            {
+                let mut free = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while *free == 0 {
+                    free = cv.wait(free).unwrap_or_else(|e| e.into_inner());
+                }
+                *free -= 1;
+            }
+            struct Permit<'a>(&'a (Mutex<usize>, Condvar));
+            impl Drop for Permit<'_> {
+                fn drop(&mut self) {
+                    *self.0 .0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+                    self.0 .1.notify_one();
+                }
+            }
+            let _permit = Permit(&self.permits);
+            let (tx, rx) = mpsc::sync_channel(1);
+            let fut = op(self.store.clone());
+            self.handle.spawn(async move {
+                let _ = tx.send(fut.await);
+            });
+            rx.recv()
+                .map_err(|_| BackendError::Unavailable("store runtime dropped request".into()))?
+                .map_err(map)
+        }
+    }
+
+    fn map(e: StoreError) -> BackendError {
+        match e {
+            StoreError::Busy => BackendError::Busy("shard busy".into()),
+            StoreError::Invalid(m) => BackendError::Invalid(m.into()),
+            other => BackendError::Unavailable(other.to_string()),
+        }
+    }
+
+    impl Backend for RegionalStoreBackend {
+        fn acquire(&self, key: &str) -> BackendResult<i64> {
+            let key = key.to_owned();
+            self.run(move |s| async move { s.acquire(&key).await })
+        }
+        fn load(&self, key: &str) -> BackendResult<Option<Head>> {
+            let key = key.to_owned();
+            self.run(move |s| async move { s.load(&key).await })
+        }
+        fn publish(
+            &self,
+            key: &str,
+            epoch: i64,
+            previous: i64,
+            snapshot: &[u8],
+            due: Option<i64>,
+            op_id: &str,
+        ) -> BackendResult<bool> {
+            let (key, snapshot, op) = (key.to_owned(), snapshot.to_vec(), op_id.to_owned());
+            self.run(
+                move |s| async move { s.publish(&key, epoch, previous, &snapshot, due, &op).await },
+            )
+        }
+        fn due_keys(&self, now: i64) -> BackendResult<Vec<String>> {
+            self.run(move |s| async move { s.due_keys(now).await })
+        }
+    }
+}

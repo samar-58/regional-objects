@@ -1,0 +1,214 @@
+//! Trusted handler SDK and type registry.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use rusqlite::Transaction;
+use serde_json::{json, Value};
+
+use crate::error::{Error, Result};
+
+/// A trusted, deterministic, synchronous object type.
+///
+/// Each call runs inside the object's private SQLite write transaction. The
+/// runtime owns tables prefixed `rt_`; a handler owns every other table and
+/// creates its schema lazily (`CREATE TABLE IF NOT EXISTS`). Handlers must not
+/// read clocks, randomness, network or files: time and identifiers arrive in
+/// the command. Schedule future work with [`crate::alarms`].
+///
+/// - `apply` returning `Ok(reply)` commits all writes with an `applied`
+///   receipt. `Err(message)` rolls them back and commits a `rejected` receipt
+///   carrying `message`. A panic commits nothing.
+/// - `inspect` produces the read view returned by `Runtime::inspect`. Its
+///   transaction is rolled back.
+/// - `pending` reports whether the object awaits an external driver. `Some`
+///   puts the key in the published wake index (see [`crate::hint`]); the value
+///   is stored with the object for diagnostics.
+pub trait Handler: Send + Sync + 'static {
+    fn apply(&self, tx: &Transaction<'_>, command: &Value) -> Result<Value, String>;
+    fn inspect(&self, tx: &Transaction<'_>) -> Result<Value, String>;
+    fn pending(&self, _tx: &Transaction<'_>) -> Result<Option<Value>, String> {
+        Ok(None)
+    }
+    /// Gate for commands arriving through `send` (not alarm deliveries).
+    /// `Err` refuses the command with `InvalidCommand` before anything is
+    /// recorded. Use it to keep alarm-only commands internal.
+    fn admit_external(&self, _command: &Value) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+pub type ApplyFn = fn(&Transaction<'_>, &Value) -> Result<Value, String>;
+pub type InspectFn = fn(&Transaction<'_>) -> Result<Value, String>;
+pub type PendingFn = fn(&Transaction<'_>) -> Result<Option<Value>, String>;
+
+/// Adapts free functions such as `regional_agent::apply` / `inspect`.
+#[derive(Clone, Copy)]
+pub struct FnHandler {
+    pub apply: ApplyFn,
+    pub inspect: InspectFn,
+    pub pending: Option<PendingFn>,
+}
+
+impl FnHandler {
+    pub fn new(apply: ApplyFn, inspect: InspectFn) -> Self {
+        Self {
+            apply,
+            inspect,
+            pending: None,
+        }
+    }
+    pub fn with_pending(mut self, pending: PendingFn) -> Self {
+        self.pending = Some(pending);
+        self
+    }
+}
+
+impl Handler for FnHandler {
+    fn apply(&self, tx: &Transaction<'_>, command: &Value) -> Result<Value, String> {
+        (self.apply)(tx, command)
+    }
+    fn inspect(&self, tx: &Transaction<'_>) -> Result<Value, String> {
+        (self.inspect)(tx)
+    }
+    fn pending(&self, tx: &Transaction<'_>) -> Result<Option<Value>, String> {
+        match self.pending {
+            Some(f) => f(tx),
+            None => Ok(None),
+        }
+    }
+}
+
+/// Maps the `<type>` segment of a key to its handler.
+#[derive(Clone, Default)]
+pub struct Registry {
+    types: BTreeMap<String, Arc<dyn Handler>>,
+}
+
+impl Registry {
+    /// No types registered.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// `approval`, and `agent` when the `agent` feature is enabled.
+    pub fn builtin() -> Self {
+        let mut r = Self::empty();
+        r.register("approval", crate::approval::Approval)
+            .expect("valid builtin");
+        #[cfg(feature = "agent")]
+        r.register("agent", AgentHandler::regional())
+            .expect("valid builtin");
+        r
+    }
+
+    /// Register or replace a type. Names follow key segment rules.
+    pub fn register(&mut self, type_name: &str, handler: impl Handler) -> Result<&mut Self> {
+        crate::key::ObjectKey::parse(&format!("{type_name}/t/n"))?;
+        self.types.insert(type_name.to_owned(), Arc::new(handler));
+        Ok(self)
+    }
+
+    pub fn register_fns(
+        &mut self,
+        type_name: &str,
+        apply: ApplyFn,
+        inspect: InspectFn,
+    ) -> Result<&mut Self> {
+        self.register(type_name, FnHandler::new(apply, inspect))
+    }
+
+    pub fn get(&self, type_name: &str) -> Option<&Arc<dyn Handler>> {
+        self.types.get(type_name)
+    }
+
+    pub fn types(&self) -> impl Iterator<Item = &str> {
+        self.types.keys().map(String::as_str)
+    }
+}
+
+pub type CleanupFn = fn(&Transaction<'_>) -> Result<bool, String>;
+
+/// Agent adapter: wraps agent `apply`/`inspect` functions and derives the
+/// wake hint from the inspect view (`{"runs":[..], "calls":[..]}`).
+///
+/// An agent is *ready* when an active run has a `pending` call (claimable by
+/// a driver) or the optional `cleanup` predicate reports outstanding sandbox
+/// cleanup. `started` and `unknown` calls never make an agent ready: the
+/// runtime does not re-dispatch in-flight work; they are listed in the hint
+/// for operators.
+#[derive(Clone, Copy)]
+pub struct AgentHandler {
+    pub apply: ApplyFn,
+    pub inspect: InspectFn,
+    pub cleanup: Option<CleanupFn>,
+}
+
+impl AgentHandler {
+    pub fn new(apply: ApplyFn, inspect: InspectFn, cleanup: Option<CleanupFn>) -> Self {
+        Self {
+            apply,
+            inspect,
+            cleanup,
+        }
+    }
+
+    #[cfg(feature = "agent")]
+    pub fn regional() -> Self {
+        // When regional_agent exports `has_pending_cleanup`, pass it here.
+        Self::new(regional_agent::apply, regional_agent::inspect, None)
+    }
+}
+
+/// Readiness summary from an agent inspect view; `None` when nothing is
+/// claimable.
+pub fn agent_readiness(view: &Value, cleanup: bool) -> Option<Value> {
+    let active: Vec<&str> = view["runs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["status"] == "active")
+        .filter_map(|r| r["run_id"].as_str())
+        .collect();
+    let mut claimable = Vec::new();
+    let mut started = Vec::new();
+    let mut unknown = Vec::new();
+    for c in view["calls"].as_array().into_iter().flatten() {
+        let id = c["call_id"].clone();
+        match c["status"].as_str() {
+            Some("pending") if c["run_id"].as_str().is_some_and(|r| active.contains(&r)) => {
+                claimable.push(id)
+            }
+            Some("started") => started.push(id),
+            Some("unknown") => unknown.push(id),
+            _ => {}
+        }
+    }
+    if claimable.is_empty() && !cleanup {
+        return None;
+    }
+    Some(
+        json!({"claimable": claimable, "cleanup": cleanup, "started": started, "unknown": unknown}),
+    )
+}
+
+impl Handler for AgentHandler {
+    fn apply(&self, tx: &Transaction<'_>, command: &Value) -> Result<Value, String> {
+        (self.apply)(tx, command)
+    }
+    fn inspect(&self, tx: &Transaction<'_>) -> Result<Value, String> {
+        (self.inspect)(tx)
+    }
+    fn pending(&self, tx: &Transaction<'_>) -> Result<Option<Value>, String> {
+        let cleanup = match self.cleanup {
+            Some(f) => f(tx)?,
+            None => false,
+        };
+        let view = (self.inspect)(tx)?;
+        Ok(agent_readiness(&view, cleanup))
+    }
+}
+
+pub(crate) fn unknown_type(kind: &str) -> Error {
+    Error::UnknownType(kind.to_owned())
+}

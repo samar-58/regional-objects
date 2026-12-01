@@ -1,0 +1,727 @@
+//! Ingress API, ownership cache, publication and the alarm scheduler.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rusqlite::Transaction;
+use serde_json::{json, Value};
+
+use crate::backend::{Backend, BackendError, SqliteAuthority};
+use crate::error::{Error, Result};
+use crate::handler::{unknown_type, Handler, Registry};
+use crate::hint;
+use crate::key::{event_id_ok, validate_event_id, ObjectKey};
+use crate::store::{self, Staged, Stored, Turn};
+
+/// Resource bounds. Defaults suit the beta qualification envelope.
+#[derive(Debug, Clone)]
+pub struct Limits {
+    /// Serialized command size.
+    pub max_command_bytes: usize,
+    /// Serialized reply size; larger replies become rejections.
+    pub max_reply_bytes: usize,
+    /// Object database size; larger turns become rejections.
+    pub max_state_bytes: usize,
+    /// Concurrent API calls per worker (shared by all `Runtime`s on one worker).
+    pub max_inflight: usize,
+    /// Callers queued on one key, including the active one.
+    pub max_waiters_per_key: usize,
+    pub max_alarms_per_object: usize,
+    /// Most recent receipts kept per object. Older event IDs may re-execute.
+    pub receipt_retention: usize,
+    /// Keys visited per tick.
+    pub max_tick_keys: usize,
+    /// Alarm deliveries per key per tick.
+    pub max_alarms_per_key_per_tick: usize,
+    /// Fresh ownership/publication attempts per turn before `Contended`.
+    pub max_publish_attempts: usize,
+    /// Warm local object copies kept per worker.
+    pub max_cached_objects: usize,
+    /// Cap on `events` page size.
+    pub max_events_page: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_command_bytes: 64 * 1024,
+            max_reply_bytes: 256 * 1024,
+            max_state_bytes: 8 * 1024 * 1024,
+            max_inflight: 64,
+            max_waiters_per_key: 32,
+            max_alarms_per_object: 256,
+            receipt_retention: 4096,
+            max_tick_keys: 256,
+            max_alarms_per_key_per_tick: 16,
+            max_publish_attempts: 6,
+            max_cached_objects: 1024,
+            max_events_page: 100,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Config {
+    pub registry: Registry,
+    pub limits: Limits,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            registry: Registry::builtin(),
+            limits: Limits::default(),
+        }
+    }
+}
+
+/// Outcome of one scheduler pass.
+#[derive(Debug, Clone, Default)]
+pub struct TickReport {
+    /// Alarm deliveries published (applied or rejected).
+    pub fired: usize,
+    /// Keys visited.
+    pub visited: usize,
+    /// `(key, error)` for keys that could not make progress.
+    pub failures: Vec<(String, String)>,
+}
+
+#[derive(Default)]
+struct SlotState {
+    /// Epoch this worker believes it owns.
+    epoch: Option<i64>,
+    /// Revision of the local copy, if it is a verified published head.
+    rev: Option<i64>,
+}
+
+struct Slot {
+    state: Mutex<SlotState>,
+    waiters: AtomicUsize,
+}
+
+/// Ownership cache and local object copies shared by every `Runtime` handle
+/// on one worker.
+struct Worker {
+    backend: Arc<dyn Backend>,
+    dir: PathBuf,
+    owns_dir: bool,
+    slots: Mutex<HashMap<String, Arc<Slot>>>,
+    inflight: AtomicUsize,
+    scratch: AtomicU64,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if self.owns_dir {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn unique() -> String {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!(
+        "{}-{}-{nanos}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn backoff(attempt: usize) {
+    let jitter = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos())
+        % 1000;
+    let ms = (1u64 << attempt.min(6)).min(50);
+    std::thread::sleep(Duration::from_millis(ms) + Duration::from_micros(jitter as u64));
+}
+
+impl Worker {
+    fn new(backend: Arc<dyn Backend>, dir: PathBuf, owns_dir: bool) -> Result<Self> {
+        if owns_dir {
+            let _ = fs::remove_dir_all(&dir);
+        }
+        fs::create_dir_all(&dir)?;
+        Ok(Self {
+            backend,
+            dir,
+            owns_dir,
+            slots: Mutex::new(HashMap::new()),
+            inflight: AtomicUsize::new(0),
+            scratch: AtomicU64::new(0),
+        })
+    }
+
+    fn local_path(&self, key: &str) -> PathBuf {
+        self.dir
+            .join(format!("{}.sqlite", &store::hex(key.as_bytes())[..40]))
+    }
+
+    fn scratch_path(&self) -> PathBuf {
+        self.dir.join(format!(
+            "scratch-{}.sqlite",
+            self.scratch.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    fn slot(&self, key: &str, limits: &Limits) -> Result<Arc<Slot>> {
+        let mut slots = lock(&self.slots);
+        if let Some(s) = slots.get(key) {
+            return Ok(s.clone());
+        }
+        if slots.len() >= limits.max_cached_objects {
+            let idle: Vec<String> = slots
+                .iter()
+                .filter(|(_, s)| Arc::strong_count(s) == 1)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in idle {
+                slots.remove(&k);
+                store::remove(&self.local_path(&k));
+            }
+            if slots.len() >= limits.max_cached_objects {
+                return Err(Error::Overloaded("active object limit"));
+            }
+        }
+        let s = Arc::new(Slot {
+            state: Mutex::new(SlotState::default()),
+            waiters: AtomicUsize::new(0),
+        });
+        slots.insert(key.to_owned(), s.clone());
+        Ok(s)
+    }
+}
+
+static SHARED: OnceLock<Mutex<HashMap<PathBuf, Arc<Worker>>>> = OnceLock::new();
+
+struct Admit<'a>(&'a AtomicUsize);
+impl Drop for Admit<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct Scratch(PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        store::remove(&self.0);
+    }
+}
+
+enum Published {
+    Clean,
+    AfterUncertainty,
+    Fenced,
+    Unknown(String),
+}
+
+enum TurnOut {
+    Existing(Stored),
+    Fresh(Stored),
+    Idle,
+}
+
+/// Handle to the durable object engine. Cheap to open repeatedly: handles
+/// opened on the same authority path in one process share a worker (warm
+/// object copies, owned epochs, in-flight limit). `Send + Sync`.
+pub struct Runtime {
+    worker: Arc<Worker>,
+    registry: Registry,
+    limits: Limits,
+}
+
+fn objects_dir(authority: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.objects", authority.display()))
+}
+
+fn backend_err(e: BackendError) -> Error {
+    match e {
+        BackendError::Busy(d) | BackendError::Unavailable(d) => Error::Backend {
+            retryable: true,
+            detail: d,
+        },
+        BackendError::Invalid(d) => Error::Backend {
+            retryable: false,
+            detail: d,
+        },
+    }
+}
+
+impl Runtime {
+    /// Open the process-shared worker on the SQLite authority file at `path`
+    /// with builtin types (`approval`, `agent`). Local object copies live in
+    /// `<path>.objects/`.
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with(path, Config::default())
+    }
+
+    /// As [`Runtime::open`] with a custom registry and limits.
+    pub fn open_with(path: &Path, config: Config) -> Result<Self> {
+        let mut map = lock(SHARED.get_or_init(Default::default));
+        if let Ok(canonical) = path.canonicalize() {
+            if let Some(w) = map.get(&canonical) {
+                return Ok(Self {
+                    worker: w.clone(),
+                    registry: config.registry,
+                    limits: config.limits,
+                });
+            }
+        }
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        let backend = SqliteAuthority::open(path, 4).map_err(backend_err)?;
+        let canonical = path.canonicalize()?;
+        let dir = objects_dir(&canonical).join(format!("p{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let worker = Arc::new(Worker::new(Arc::new(backend), dir, false)?);
+        map.insert(canonical, worker.clone());
+        Ok(Self {
+            worker,
+            registry: config.registry,
+            limits: config.limits,
+        })
+    }
+
+    /// An independent worker on the SQLite authority at `path`: its own
+    /// connections, ownership cache and local directory (removed on drop).
+    /// Use it to model a separate process.
+    pub fn open_worker(path: &Path, config: Config) -> Result<Self> {
+        let backend = SqliteAuthority::open(path, 4).map_err(backend_err)?;
+        let dir = objects_dir(path).join(format!("w{}", unique()));
+        let worker = Arc::new(Worker::new(Arc::new(backend), dir, true)?);
+        Ok(Self {
+            worker,
+            registry: config.registry,
+            limits: config.limits,
+        })
+    }
+
+    /// An independent worker on any [`Backend`] (e.g. the regional object
+    /// store). Local copies go in a fresh subdirectory of `local_dir`.
+    pub fn open_with_backend(
+        backend: Arc<dyn Backend>,
+        local_dir: &Path,
+        config: Config,
+    ) -> Result<Self> {
+        let dir = local_dir.join(format!("w{}", unique()));
+        let worker = Arc::new(Worker::new(backend, dir, true)?);
+        Ok(Self {
+            worker,
+            registry: config.registry,
+            limits: config.limits,
+        })
+    }
+
+    pub fn limits(&self) -> &Limits {
+        &self.limits
+    }
+
+    pub fn registry(&self) -> &Registry {
+        &self.registry
+    }
+
+    fn admit(&self) -> Result<Admit<'_>> {
+        let n = self.worker.inflight.fetch_add(1, Ordering::AcqRel) + 1;
+        let guard = Admit(&self.worker.inflight);
+        if n > self.limits.max_inflight {
+            return Err(Error::Overloaded("in-flight request limit"));
+        }
+        Ok(guard)
+    }
+
+    fn resolve(&self, key: &str) -> Result<(ObjectKey, Arc<dyn Handler>)> {
+        let k = ObjectKey::parse(key)?;
+        let h = self
+            .registry
+            .get(k.kind())
+            .cloned()
+            .ok_or_else(|| unknown_type(k.kind()))?;
+        Ok((k, h))
+    }
+
+    fn call<T>(
+        &self,
+        f: impl Fn(&dyn Backend) -> std::result::Result<T, BackendError>,
+    ) -> Result<T> {
+        let mut attempt = 0;
+        loop {
+            match f(self.worker.backend.as_ref()) {
+                Err(BackendError::Busy(_)) if attempt < 5 => {
+                    attempt += 1;
+                    backoff(attempt);
+                }
+                other => return other.map_err(backend_err),
+            }
+        }
+    }
+
+    // ----- ingress -------------------------------------------------------
+
+    /// Submit `command` as `event_id` to `key` and wait for publication.
+    /// Returns the receipt (see README). Idempotent per `(key, event_id)`.
+    pub fn send(&self, key: &str, event_id: &str, command: Value) -> Result<Value> {
+        self.send_fresh(key, event_id, command).map(|(_, r)| r)
+    }
+
+    /// As [`Runtime::send`], also reporting whether *this call* published the
+    /// receipt on its first, observed publication attempt (`true`) or not
+    /// (`false`: replayed, or confirmed only after an uncertain attempt).
+    /// Drive external effects only from `true`; a claim confirmed after
+    /// uncertainty stays `started` for reconciliation and is never dispatched.
+    pub fn send_fresh(&self, key: &str, event_id: &str, command: Value) -> Result<(bool, Value)> {
+        let (k, handler) = self.resolve(key)?;
+        validate_event_id(event_id)?;
+        if !command.is_object() {
+            return Err(Error::InvalidCommand(
+                "command must be a JSON object".into(),
+            ));
+        }
+        let size = command.to_string().len();
+        if size > self.limits.max_command_bytes {
+            return Err(Error::TooLarge {
+                what: "command",
+                limit: self.limits.max_command_bytes,
+                actual: size,
+            });
+        }
+        handler
+            .admit_external(&command)
+            .map_err(Error::InvalidCommand)?;
+        let digest = store::digest(&command);
+        let _admit = self.admit()?;
+        let out = self.run_turn(&k, handler.as_ref(), event_id, &mut |conn, turn| {
+            store::stage_event(conn, turn, event_id, &command, &digest, None)
+        })?;
+        match out {
+            TurnOut::Fresh(s) => s.into_result(key).map(|v| (true, v)),
+            TurnOut::Existing(s) => s.into_result(key).map(|v| (false, v)),
+            TurnOut::Idle => Err(Error::Local("event turn produced no receipt".into())),
+        }
+    }
+
+    /// Handler view of the published head, unwrapped. `None` if the object
+    /// was never published. Never creates storage or takes ownership.
+    pub fn inspect(&self, key: &str) -> Result<Option<Value>> {
+        let (k, handler) = self.resolve(key)?;
+        let _admit = self.admit()?;
+        self.read_published(&k, |tx| handler.inspect(tx).map_err(Error::Handler))
+    }
+
+    /// Published receipt for `event_id` (including `rt:alarm:*` deliveries).
+    pub fn receipt(&self, key: &str, event_id: &str) -> Result<Option<Value>> {
+        let (k, _) = self.resolve(key)?;
+        if !event_id_ok(event_id) {
+            return Err(Error::InvalidEventId("malformed".into()));
+        }
+        let _admit = self.admit()?;
+        Ok(self
+            .read_published(&k, |tx| store::find_receipt(tx, event_id))?
+            .flatten()
+            .map(|s| s.to_json(key)))
+    }
+
+    /// Published history after `after_revision`, ascending, at most
+    /// `min(limit, max_events_page)` entries of
+    /// `{"revision","event_id","status","reply"|"error"}`. `None` if the
+    /// object does not exist. Bounded by receipt retention.
+    pub fn events(
+        &self,
+        key: &str,
+        after_revision: i64,
+        limit: usize,
+    ) -> Result<Option<Vec<Value>>> {
+        let (k, _) = self.resolve(key)?;
+        let limit = limit.min(self.limits.max_events_page);
+        let _admit = self.admit()?;
+        self.read_published(&k, |tx| {
+            Ok(store::receipts_after(tx, after_revision, limit)?
+                .into_iter()
+                .map(|s| {
+                    let mut v = s.to_json(key);
+                    let outcome = if s.status == "applied" { "reply" } else { "error" };
+                    json!({"revision": v["revision"], "event_id": v["event_id"], "status": v["status"], outcome: v[outcome].take()})
+                })
+                .collect())
+        })
+    }
+
+    /// Published wake-index entry: `{"revision","pending","next_alarm"}`.
+    pub fn wake_state(&self, key: &str) -> Result<Option<Value>> {
+        let (k, _) = self.resolve(key)?;
+        let _admit = self.admit()?;
+        let Some((rev, _, due)) = self.call(|b| b.load(k.as_str()))? else {
+            return Ok(None);
+        };
+        let detail = self
+            .read_published(&k, |tx| store::pending_of(tx))?
+            .flatten();
+        let (_, alarm) = hint::decode(due);
+        Ok(Some(
+            json!({"revision": rev, "pending": detail, "next_alarm": alarm}),
+        ))
+    }
+
+    /// Keys of `type_name` objects whose published head says they await an
+    /// external driver, sorted. Found by authority scan alone.
+    pub fn ready(&self, type_name: &str) -> Result<Vec<String>> {
+        let prefix = format!("{type_name}/");
+        let mut keys: Vec<String> = self
+            .call(|b| b.due_keys(-1))?
+            .into_iter()
+            .filter(|k| k.starts_with(&prefix))
+            .collect();
+        keys.sort();
+        keys.dedup();
+        Ok(keys)
+    }
+
+    /// Ready `agent/` keys (claimable calls or pending cleanup), sorted.
+    /// Readiness is immediate, so `now` is only validated.
+    pub fn ready_agents(&self, now: i64) -> Result<Vec<String>> {
+        if now < 0 {
+            return Err(Error::InvalidCommand("now must be >= 0".into()));
+        }
+        self.ready("agent")
+    }
+
+    /// Deliver due alarms. Returns the number delivered.
+    pub fn tick(&self, now: i64) -> Result<usize> {
+        self.tick_report(now).map(|r| r.fired)
+    }
+
+    /// As [`Runtime::tick`] with per-key failures. Errors only when the
+    /// authority scan fails, or nothing was delivered and a key hit a storage
+    /// failure; a failing handler never blocks other keys.
+    pub fn tick_report(&self, now: i64) -> Result<TickReport> {
+        if !(0..=hint::MAX_TIME).contains(&now) {
+            return Err(Error::InvalidCommand(format!("now {now} out of range")));
+        }
+        let all = self.call(|b| b.due_keys(now))?;
+        let mut candidates: Vec<String> = Vec::new();
+        if !all.is_empty() {
+            let pending: HashSet<String> = self.call(|b| b.due_keys(-1))?.into_iter().collect();
+            candidates.extend(all.into_iter().filter(|k| !pending.contains(k)));
+            if !pending.is_empty() {
+                let later: HashSet<String> =
+                    self.call(|b| b.due_keys(-3 - now))?.into_iter().collect();
+                candidates.extend(
+                    self.call(|b| b.due_keys(-2))?
+                        .into_iter()
+                        .filter(|k| !later.contains(k)),
+                );
+            }
+        }
+        let mut seen = HashSet::new();
+        candidates.retain(|k| seen.insert(k.clone()));
+        candidates.truncate(self.limits.max_tick_keys);
+
+        let mut report = TickReport::default();
+        let mut infra: Option<Error> = None;
+        for key in candidates {
+            report.visited += 1;
+            let (k, handler) = match self.resolve(&key) {
+                Ok(x) => x,
+                Err(e) => {
+                    report.failures.push((key, e.to_string()));
+                    continue;
+                }
+            };
+            for _ in 0..self.limits.max_alarms_per_key_per_tick {
+                let turn = self.admit().and_then(|_admit| {
+                    self.run_turn(&k, handler.as_ref(), "rt:alarm", &mut |conn, t| {
+                        store::stage_alarm(conn, t, now)
+                    })
+                });
+                match turn {
+                    Ok(TurnOut::Fresh(_)) => report.fired += 1,
+                    Ok(_) => break,
+                    Err(e) => {
+                        report.failures.push((key.clone(), e.to_string()));
+                        if matches!(e, Error::Backend { .. } | Error::Local(_)) && infra.is_none() {
+                            infra = Some(e);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        match infra {
+            Some(e) if report.fired == 0 => Err(e),
+            _ => Ok(report),
+        }
+    }
+
+    // ----- turn machinery ------------------------------------------------
+
+    fn read_published<T>(
+        &self,
+        k: &ObjectKey,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let Some((rev, bytes, _)) = self.call(|b| b.load(k.as_str()))? else {
+            return Ok(None);
+        };
+        let scratch = Scratch(self.worker.scratch_path());
+        store::restore(&scratch.0, Some(&bytes))?;
+        let mut conn = store::open_local(&scratch.0)?;
+        let tx = conn.transaction()?;
+        store::check_published(&tx, k.as_str(), rev)?;
+        let out = f(&tx)?;
+        drop(tx);
+        Ok(Some(out))
+    }
+
+    /// Own `key`, restore its head, stage one turn and publish it. Returns
+    /// only after publication (or with nothing to publish).
+    fn run_turn(
+        &self,
+        k: &ObjectKey,
+        handler: &dyn Handler,
+        event_id: &str,
+        stage: &mut dyn FnMut(&mut rusqlite::Connection, &Turn<'_>) -> Result<Staged>,
+    ) -> Result<TurnOut> {
+        let key = k.as_str();
+        let slot = self.worker.slot(key, &self.limits)?;
+        struct Waiter<'a>(&'a AtomicUsize);
+        impl Drop for Waiter<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let queued = slot.waiters.fetch_add(1, Ordering::AcqRel) + 1;
+        let _waiter = Waiter(&slot.waiters);
+        if queued > self.limits.max_waiters_per_key {
+            return Err(Error::Overloaded("per-object queue limit"));
+        }
+        let mut st = lock(&slot.state);
+        let path = self.worker.local_path(key);
+
+        for attempt in 0..self.limits.max_publish_attempts.max(1) {
+            if attempt > 0 {
+                backoff(attempt);
+            }
+            let epoch = match st.epoch {
+                Some(e) => e,
+                None => {
+                    let e = self.call(|b| b.acquire(key))?;
+                    st.epoch = Some(e);
+                    e
+                }
+            };
+            let head = self.call(|b| b.load(key))?;
+            let prev = head.as_ref().map_or(0, |h| h.0);
+            if st.rev != Some(prev) || !path.exists() {
+                st.rev = None;
+                store::restore(&path, head.as_ref().map(|h| h.1.as_slice()))?;
+                st.rev = Some(prev);
+            }
+            let turn = Turn {
+                key,
+                prev,
+                handler,
+                limits: &self.limits,
+            };
+            let staged = {
+                let mut conn = store::open_local(&path)?;
+                stage(&mut conn, &turn)
+            };
+            let (receipt, due) = match staged {
+                Err(e) => {
+                    st.rev = None;
+                    return Err(e);
+                }
+                Ok(Staged::Idle) => return Ok(TurnOut::Idle),
+                Ok(Staged::Existing(s)) => return Ok(TurnOut::Existing(s)),
+                Ok(Staged::Committed { receipt, hint }) => (receipt, hint),
+            };
+            st.rev = None; // local copy is now ahead of the head until published
+            let bytes = fs::read(&path)?;
+            if bytes.len() > self.limits.max_state_bytes {
+                return Err(Error::TooLarge {
+                    what: "object state",
+                    limit: self.limits.max_state_bytes,
+                    actual: bytes.len(),
+                });
+            }
+            let op = format!("{epoch}-{prev}-{}", &store::hex(&bytes)[..32]);
+            match self.publish(key, epoch, prev, &bytes, due, &op) {
+                Published::Clean => {
+                    st.rev = Some(prev + 1);
+                    return Ok(TurnOut::Fresh(receipt));
+                }
+                Published::AfterUncertainty => {
+                    // Committed, but not observed on first try: never report
+                    // fresh, so effects are not dispatched on this path.
+                    st.rev = Some(prev + 1);
+                    return Ok(TurnOut::Existing(receipt));
+                }
+                Published::Fenced => {
+                    // Fenced: another owner took over or advanced the head.
+                    // Re-acquire and replay against the new head; a receipt
+                    // committed meanwhile is returned as Existing.
+                    st.epoch = None;
+                }
+                Published::Unknown(detail) => {
+                    st.epoch = None;
+                    return Err(Error::Unconfirmed {
+                        key: key.into(),
+                        event_id: event_id.into(),
+                        detail,
+                    });
+                }
+            }
+        }
+        Err(Error::Contended { key: key.into() })
+    }
+
+    /// Publish with retries on identical arguments.
+    fn publish(
+        &self,
+        key: &str,
+        epoch: i64,
+        prev: i64,
+        bytes: &[u8],
+        due: Option<i64>,
+        op: &str,
+    ) -> Published {
+        let backend = self.worker.backend.as_ref();
+        let mut last = String::new();
+        for attempt in 0..4 {
+            if attempt > 0 {
+                backoff(attempt + 1);
+            }
+            match backend.publish(key, epoch, prev, bytes, due, op) {
+                Ok(true) if attempt == 0 => return Published::Clean,
+                // Accepted only on a replay of an attempt whose outcome we did
+                // not observe: some other reader may already have acted on it.
+                Ok(true) => return Published::AfterUncertainty,
+                Ok(false) if attempt > 0 && self.landed(key, prev, bytes) => {
+                    return Published::AfterUncertainty
+                }
+                Ok(false) => return Published::Fenced,
+                Err(BackendError::Invalid(m)) => return Published::Unknown(m),
+                Err(BackendError::Busy(m)) | Err(BackendError::Unavailable(m)) => last = m,
+            }
+        }
+        if self.landed(key, prev, bytes) {
+            return Published::AfterUncertainty;
+        }
+        Published::Unknown(last)
+    }
+
+    fn landed(&self, key: &str, prev: i64, bytes: &[u8]) -> bool {
+        matches!(self.worker.backend.load(key), Ok(Some((rev, snap, _))) if rev == prev + 1 && snap == bytes)
+    }
+}
