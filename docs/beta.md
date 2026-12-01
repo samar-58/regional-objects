@@ -13,6 +13,16 @@ The local lifecycle demo verifies approval, scripted file tools, tenant denial, 
 | 5. External sandbox | Connect one provider behind a per-tenant capability flag. Test against a disposable tenant with capped spend. Export durable workspace manifests and clean up leaked sessions. | Kill the dispatcher after a provider accepts a command. Recover its outcome or show unknown with a supported reconciliation path. Verify quotas, isolation, credential scope and deletion. |
 | 6. Partner beta | Run one non-agent workload and one intermittently tool-using agent with design partners. Publish deployment envelope, measured SLOs, costs, limits and escalation path. | Partners can locate a stuck object, determine the last confirmed effect and recover without a database edit. Meet the agreed failure and capacity targets under partner traces. |
 
+## Reading the local qualification results
+
+| Question | Evidence and scope |
+| --- | --- |
+| Will an acknowledged turn survive loss of its worker? | The [regional process drill](../ops/regional-drill/README.md) uses independent processes, empty replacement caches, and an S3-compatible emulator on one host. |
+| Can a second operator recover the data? | [Local backup](../ops/README.md), [regional restore](../ops/regional-backup/README.md), [upgrade and rollback](../ops/upgrade/README.md), and [tenant export](../ops/tenant-data/README.md) have repeatable local drills. Independent design-partner qualification remains open. |
+| How fast is durable ingress? | The [HTTP workload](../qualification/results/README.md) reports first-command latency, follow-up writes, overload, skipped arrivals and recovered receipts. The [SQL comparison](../qualification/storage/README.md) is a separate single-host workload. |
+| What does the endurance test exercise? | The [low-rate endurance fixture](../qualification/endurance/README.md) runs two tenants, stores bounded evidence, kills and restarts the server, and checks retained receipts. A completed timing and receipt report is required to claim a pass. |
+| What still needs infrastructure? | Physical zone loss, live model billing, hosted sandbox isolation, provider lifetime and egress limits, and cost per workload need measurements in the deployment region. |
+
 ## Qualification workload
 
 Proposed starting envelope for a reproducible test is 100,000 named objects, 1,000 active keys, 200 admitted one-KiB commands per second, 4 KiB of state per key, and a 24-hour soak. Report hardware, regions, standby placement, retention and payload distribution. Measure same-region p99 admission and admission-to-committed-reply separately. Initial targets are below 100 ms and 250 ms respectively on bounded local handlers. Vary hot-key skew and tenant mix. Report queue age and latency histograms as the system saturates. Slow external providers have their own service-time and waiting-time distributions.
