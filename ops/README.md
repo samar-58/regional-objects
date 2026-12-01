@@ -13,3 +13,5 @@ python3 ops/local_snapshot.py /backups/authority-001.db /restore/authority.db
 ```
 
 Both commands require an unused destination. The copy includes committed local heads, object snapshots and alarm hints. Provision host credentials separately and preserve any external artifacts referenced by the restored revision. This command covers the local SQLite authority. Regional bucket deployments require independent snapshot retention and recovery of shard heads.
+
+See the [offline regional restore drill](regional-backup/README.md) for S3-compatible deployments and the [tenant data guide](tenant-data/README.md) for exporting one tenant or rebuilding a backup after offboarding.
