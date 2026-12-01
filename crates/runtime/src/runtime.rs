@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::Transaction;
 use serde_json::{json, Value};
 
-use crate::backend::{Backend, BackendError, SqliteAuthority};
+use crate::backend::{Backend, BackendError, Head, HeadCheck, SqliteAuthority};
 use crate::error::{Error, Result};
 use crate::handler::{unknown_type, Handler, Registry};
 use crate::hint;
@@ -269,6 +269,16 @@ fn file_identity(path: &Path) -> Option<(u64, u64)> {
 #[cfg(not(unix))]
 fn file_identity(_path: &Path) -> Option<(u64, u64)> {
     None
+}
+
+/// Replace the local copy with `head` and record its revision, which is
+/// returned. The copy is untrusted (`rev = None`) until restore completes.
+fn restore_head(st: &mut SlotState, path: &Path, head: Option<Head>) -> Result<i64> {
+    st.rev = None;
+    store::restore(path, head.as_ref().map(|h| h.1.as_slice()))?;
+    let rev = head.map_or(0, |h| h.0);
+    st.rev = Some(rev);
+    Ok(rev)
 }
 
 struct Admit<'a>(&'a AtomicUsize);
@@ -674,7 +684,7 @@ impl Runtime {
     fn read_head<T>(
         &self,
         k: &ObjectKey,
-        head: crate::backend::Head,
+        head: Head,
         f: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
         let (rev, bytes, _) = head;
@@ -725,13 +735,15 @@ impl Runtime {
                     e
                 }
             };
-            let head = self.call(|b| b.load(key))?;
-            let prev = head.as_ref().map_or(0, |h| h.0);
-            if st.rev != Some(prev) || !path.exists() {
-                st.rev = None;
-                store::restore(&path, head.as_ref().map(|h| h.1.as_slice()))?;
-                st.rev = Some(prev);
-            }
+            // `st.rev` is only ever a confirmed published revision, so a
+            // present copy at that revision needs no snapshot transfer.
+            let prev = match st.rev.filter(|_| path.exists()) {
+                Some(rev) => match self.call(|b| b.load_changed(key, rev))? {
+                    HeadCheck::Unchanged => rev,
+                    HeadCheck::Changed(head) => restore_head(&mut st, &path, head)?,
+                },
+                None => restore_head(&mut st, &path, self.call(|b| b.load(key))?)?,
+            };
             let turn = Turn {
                 key,
                 prev,

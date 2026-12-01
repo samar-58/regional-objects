@@ -13,6 +13,30 @@ use regional_objects::authority::Authority;
 /// appears in a head; an acquired-but-unpublished key loads as `None`.
 pub type Head = (i64, Vec<u8>, Option<i64>);
 
+/// Result of [`Backend::load_changed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeadCheck {
+    /// The committed revision is still the caller's cached revision.
+    Unchanged,
+    /// The committed head differs; this is it (`None`: never published).
+    Changed(Option<Head>),
+}
+
+impl HeadCheck {
+    /// Classify a full head against `cached` (revision 0 = never published).
+    pub fn compare(head: Option<Head>, cached: i64) -> Self {
+        if head.as_ref().map_or(0, |h| h.0) == cached {
+            HeadCheck::Unchanged
+        } else {
+            HeadCheck::Changed(head)
+        }
+    }
+
+    fn from_changed(changed: Option<Option<Head>>) -> Self {
+        changed.map_or(HeadCheck::Unchanged, HeadCheck::Changed)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum BackendError {
     /// Transient contention. The same call may be retried with identical arguments.
@@ -50,6 +74,13 @@ pub type BackendResult<T> = Result<T, BackendError>;
 pub trait Backend: Send + Sync + 'static {
     fn acquire(&self, key: &str) -> BackendResult<i64>;
     fn load(&self, key: &str) -> BackendResult<Option<Head>>;
+    /// Consistent head read for a caller that already holds a verified copy
+    /// of revision `cached`. Must be as linearizable as `load`; may skip
+    /// transferring the snapshot when the head is unchanged. The default is
+    /// a full `load`.
+    fn load_changed(&self, key: &str, cached: i64) -> BackendResult<HeadCheck> {
+        Ok(HeadCheck::compare(self.load(key)?, cached))
+    }
     fn publish(
         &self,
         key: &str,
@@ -128,6 +159,10 @@ impl Backend for SqliteAuthority {
     }
     fn load(&self, key: &str) -> BackendResult<Option<Head>> {
         self.read(|a| a.load(key))
+    }
+    fn load_changed(&self, key: &str, cached: i64) -> BackendResult<HeadCheck> {
+        self.read(|a| a.load_changed(key, cached))
+            .map(HeadCheck::from_changed)
     }
     fn publish(
         &self,
@@ -276,6 +311,11 @@ mod store_adapter {
         fn load(&self, key: &str) -> BackendResult<Option<Head>> {
             let key = key.to_owned();
             self.run(move |s| async move { s.load(&key).await })
+        }
+        fn load_changed(&self, key: &str, cached: i64) -> BackendResult<HeadCheck> {
+            let key = key.to_owned();
+            self.run(move |s| async move { s.load_changed(&key, cached).await })
+                .map(HeadCheck::from_changed)
         }
         fn publish(
             &self,

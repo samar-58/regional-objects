@@ -260,3 +260,47 @@ async fn missing_validators_and_invalid_counters_fail_closed() {
     meter.hide_validator.store(false, Relaxed);
     assert_eq!(store.acquire("k").await.unwrap(), 2);
 }
+
+#[tokio::test]
+async fn load_changed_reads_only_the_shard_for_a_cached_revision() {
+    let meter = Arc::new(Meter::default());
+    let store = RegionalStore::new(meter.clone(), "test").unwrap();
+    let epoch = store.acquire("key").await.unwrap();
+    store.load("key").await.unwrap(); // Validate format before measuring.
+    meter.gets.store(0, Relaxed);
+    assert_eq!(store.load_changed("key", 0).await.unwrap(), None);
+    assert_eq!(store.load_changed("missing", 0).await.unwrap(), None);
+    assert_eq!(store.load_changed("missing", 3).await.unwrap(), Some(None));
+    assert_eq!(meter.gets.swap(0, Relaxed), 3, "shard GETs only");
+    assert!(store
+        .publish("key", epoch, 0, b"one", Some(5), "a")
+        .await
+        .unwrap());
+    let reads = store.snapshot_reads();
+    meter.gets.store(0, Relaxed);
+    assert_eq!(store.load_changed("key", 1).await.unwrap(), None);
+    assert_eq!(
+        (meter.gets.load(Relaxed), store.snapshot_reads()),
+        (1, reads)
+    );
+    assert_eq!(
+        store.load_changed("key", 0).await.unwrap(),
+        Some(Some((1, b"one".to_vec(), Some(5))))
+    );
+    assert_eq!(
+        (meter.gets.load(Relaxed), store.snapshot_reads()),
+        (3, reads + 1)
+    );
+    // A newer head is returned from the same shard read, never the stale one.
+    assert!(store
+        .publish("key", epoch, 1, b"two", None, "b")
+        .await
+        .unwrap());
+    assert_eq!(
+        store.load_changed("key", 1).await.unwrap(),
+        Some(Some((2, b"two".to_vec(), None)))
+    );
+    // A changed head whose blob is unreadable fails rather than going stale.
+    meter.hide_blob_once.store(true, Relaxed);
+    assert!(store.load_changed("key", 1).await.is_err());
+}

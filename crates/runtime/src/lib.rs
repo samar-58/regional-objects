@@ -23,7 +23,7 @@ mod store;
 pub use approval::Approval;
 #[cfg(feature = "regional-store")]
 pub use backend::RegionalStoreBackend;
-pub use backend::{Backend, BackendError, BackendResult, Head, SqliteAuthority};
+pub use backend::{Backend, BackendError, BackendResult, Head, HeadCheck, SqliteAuthority};
 pub use error::{Error, Result};
 pub use handler::{
     agent_readiness, AgentHandler, ApplyFn, CleanupFn, FnHandler, Handler, InspectFn, PendingFn,

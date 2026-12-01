@@ -1,0 +1,244 @@
+//! Warm turns validate the cached revision instead of transferring the head.
+
+mod common;
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::Arc;
+
+use common::{config, worker};
+use regional_runtime::{
+    Backend, BackendError, BackendResult, Error, Head, HeadCheck, Runtime, SqliteAuthority,
+};
+use serde_json::json;
+use tempfile::tempdir;
+
+/// SQLite authority that counts full loads and revision checks and can fail
+/// publication before commit, or lose the reply of one committed publish.
+struct Counting {
+    inner: SqliteAuthority,
+    loads: AtomicUsize,
+    checks: AtomicUsize,
+    drop_publish: AtomicBool,
+    lose_reply: AtomicBool,
+}
+
+impl Counting {
+    fn open(path: &Path) -> Arc<Self> {
+        Arc::new(Self {
+            inner: SqliteAuthority::open(path, 2).unwrap(),
+            loads: AtomicUsize::new(0),
+            checks: AtomicUsize::new(0),
+            drop_publish: AtomicBool::new(false),
+            lose_reply: AtomicBool::new(false),
+        })
+    }
+    /// `(full loads, revision checks)` since the last call.
+    fn take(&self) -> (usize, usize) {
+        (self.loads.swap(0, Relaxed), self.checks.swap(0, Relaxed))
+    }
+}
+
+impl Backend for Counting {
+    fn acquire(&self, key: &str) -> BackendResult<i64> {
+        self.inner.acquire(key)
+    }
+    fn load(&self, key: &str) -> BackendResult<Option<Head>> {
+        self.loads.fetch_add(1, Relaxed);
+        self.inner.load(key)
+    }
+    fn load_changed(&self, key: &str, cached: i64) -> BackendResult<HeadCheck> {
+        self.checks.fetch_add(1, Relaxed);
+        self.inner.load_changed(key, cached)
+    }
+    fn publish(
+        &self,
+        key: &str,
+        epoch: i64,
+        prev: i64,
+        snap: &[u8],
+        due: Option<i64>,
+        op: &str,
+    ) -> BackendResult<bool> {
+        if self.drop_publish.load(Relaxed) {
+            return Err(BackendError::Unavailable("injected: before commit".into()));
+        }
+        let ok = self.inner.publish(key, epoch, prev, snap, due, op)?;
+        if self.lose_reply.swap(false, Relaxed) {
+            return Err(BackendError::Unavailable("injected: reply lost".into()));
+        }
+        Ok(ok)
+    }
+    fn due_keys(&self, now: i64) -> BackendResult<Vec<String>> {
+        self.inner.due_keys(now)
+    }
+}
+
+const KEY: &str = "counter/acme/c";
+
+fn setup() -> (tempfile::TempDir, Arc<Counting>, Runtime) {
+    let dir = tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("authority")).unwrap();
+    let backend = Counting::open(&dir.path().join("authority/a.sqlite"));
+    let local = dir.path().join("local");
+    let rt = Runtime::open_with_backend(backend.clone(), &local, config()).unwrap();
+    (dir, backend, rt)
+}
+
+#[test]
+fn warm_turns_check_the_revision_without_loading_the_head() {
+    let (_dir, backend, rt) = setup();
+    let r = rt.send(KEY, "e1", json!({"add": 1})).unwrap();
+    assert_eq!(r["revision"], 1);
+    assert_eq!(backend.take(), (1, 0), "cold turn loads the head");
+    for (i, event) in ["e2", "e3"].iter().enumerate() {
+        let (fresh, r) = rt.send_fresh(KEY, event, json!({"add": 1})).unwrap();
+        assert!(fresh);
+        assert_eq!(r["revision"], i + 2);
+        assert_eq!(r["reply"]["n"], i + 2);
+    }
+    assert_eq!(backend.take(), (0, 2), "warm turns only check");
+    // Replay and the missing-key path are unchanged on the warm path.
+    let (fresh, r) = rt.send_fresh(KEY, "e2", json!({"add": 1})).unwrap();
+    assert!(!fresh);
+    assert_eq!(r["revision"], 2);
+    assert_eq!(backend.take(), (0, 1));
+    // Linearizable reads still load the published head.
+    assert_eq!(rt.inspect(KEY).unwrap().unwrap()["n"], 3);
+    assert_eq!(rt.inspect("counter/acme/none").unwrap(), None);
+    assert_eq!(backend.take(), (2, 0));
+}
+
+#[test]
+fn stale_copy_after_takeover_is_replaced_by_the_new_head() {
+    let (dir, backend, a) = setup();
+    let b = worker(&dir.path().join("authority/a.sqlite"));
+    a.send(KEY, "a1", json!({"add": 1})).unwrap();
+    b.send(KEY, "b1", json!({"add": 10})).unwrap(); // takes over, advances to 2
+    backend.take();
+    let r = a.send(KEY, "a2", json!({"add": 1})).unwrap();
+    assert_eq!(
+        (r["revision"].as_i64(), r["reply"]["n"].as_i64()),
+        (Some(3), Some(12))
+    );
+    // The check returns B's head; publishing on the old epoch is then fenced,
+    // so the staged copy is discarded and the retry reloads in full.
+    assert_eq!(backend.take(), (1, 1));
+    // Owner again: warm.
+    a.send(KEY, "a3", json!({"add": 1})).unwrap();
+    assert_eq!(backend.take(), (0, 1));
+    let (fresh, r) = a.send_fresh(KEY, "b1", json!({"add": 10})).unwrap();
+    assert!(!fresh, "B's receipt is visible to the former owner");
+    assert_eq!(r["revision"], 2);
+    assert_eq!(b.inspect(KEY).unwrap().unwrap()["n"], 13);
+}
+
+#[test]
+fn missing_local_copy_forces_a_full_load() {
+    let (dir, backend, rt) = setup();
+    rt.send(KEY, "e1", json!({"add": 1})).unwrap();
+    backend.take();
+    let mut removed = 0;
+    for w in std::fs::read_dir(dir.path().join("local"))
+        .unwrap()
+        .flatten()
+    {
+        for f in std::fs::read_dir(w.path()).unwrap().flatten() {
+            std::fs::remove_file(f.path()).unwrap();
+            removed += 1;
+        }
+    }
+    assert!(removed > 0);
+    let r = rt.send(KEY, "e2", json!({"add": 1})).unwrap();
+    assert_eq!(
+        (r["revision"].as_i64(), r["reply"]["n"].as_i64()),
+        (Some(2), Some(2))
+    );
+    assert_eq!(backend.take(), (1, 0));
+}
+
+#[test]
+fn unconfirmed_local_turn_is_never_trusted() {
+    let (_dir, backend, rt) = setup();
+    rt.send(KEY, "e1", json!({"add": 1})).unwrap();
+    backend.drop_publish.store(true, Relaxed);
+    let e = rt.send(KEY, "e2", json!({"add": 10})).unwrap_err();
+    assert!(matches!(e, Error::Unconfirmed { .. }), "{e}");
+    backend.drop_publish.store(false, Relaxed);
+    backend.take();
+    let (fresh, r) = rt.send_fresh(KEY, "e3", json!({"add": 100})).unwrap();
+    assert!(fresh);
+    assert_eq!(r["reply"]["n"], 101, "staged e2 discarded");
+    assert_eq!(r["revision"], 2);
+    assert_eq!(backend.take(), (1, 0), "restored from the authority");
+}
+
+#[test]
+fn copy_confirmed_after_a_lost_reply_stays_warm() {
+    let (_dir, backend, rt) = setup();
+    rt.send(KEY, "e1", json!({"add": 1})).unwrap();
+    backend.lose_reply.store(true, Relaxed);
+    let (fresh, r) = rt.send_fresh(KEY, "e2", json!({"add": 1})).unwrap();
+    assert!(!fresh, "confirmed only after uncertainty");
+    assert_eq!(r["revision"], 2);
+    backend.take();
+    let (fresh, r) = rt.send_fresh(KEY, "e3", json!({"add": 1})).unwrap();
+    assert!(fresh);
+    assert_eq!(
+        (r["revision"].as_i64(), r["reply"]["n"].as_i64()),
+        (Some(3), Some(3))
+    );
+    assert_eq!(backend.take(), (0, 1));
+}
+
+#[test]
+fn default_load_changed_compares_the_full_head() {
+    let head = Some((2, b"s".to_vec(), None));
+    assert_eq!(HeadCheck::compare(None, 0), HeadCheck::Unchanged);
+    assert_eq!(HeadCheck::compare(head.clone(), 2), HeadCheck::Unchanged);
+    assert_eq!(
+        HeadCheck::compare(head.clone(), 1),
+        HeadCheck::Changed(head)
+    );
+    assert_eq!(HeadCheck::compare(None, 1), HeadCheck::Changed(None));
+}
+
+#[cfg(feature = "regional-store")]
+#[test]
+fn regional_warm_turns_skip_snapshot_gets() {
+    use object_store::memory::InMemory;
+    use regional_runtime::RegionalStoreBackend;
+    use regional_store::RegionalStore;
+
+    let dir = tempdir().unwrap();
+    let store = RegionalStore::new(Arc::new(InMemory::new()), "beta").unwrap();
+    let backend = Arc::new(RegionalStoreBackend::new(store.clone(), 2, 16).unwrap());
+    let a = Runtime::open_with_backend(backend.clone(), dir.path(), config()).unwrap();
+    let b = Runtime::open_with_backend(backend, dir.path(), config()).unwrap();
+    a.send(KEY, "e1", json!({"add": 1})).unwrap();
+    let reads = store.snapshot_reads();
+    for (i, event) in ["e2", "e3", "e4"].iter().enumerate() {
+        let (fresh, r) = a.send_fresh(KEY, event, json!({"add": 1})).unwrap();
+        assert!(fresh);
+        assert_eq!(r["revision"], i + 2);
+    }
+    assert!(!a.send_fresh(KEY, "e2", json!({"add": 1})).unwrap().0);
+    assert_eq!(
+        store.snapshot_reads(),
+        reads,
+        "warm turns read shard metadata only"
+    );
+    // Takeover: B restores once; A's stale copy is replaced with B's head.
+    b.send(KEY, "b1", json!({"add": 10})).unwrap();
+    assert_eq!(store.snapshot_reads(), reads + 1);
+    let r = a.send(KEY, "a5", json!({"add": 1})).unwrap();
+    assert_eq!(
+        (r["revision"].as_i64(), r["reply"]["n"].as_i64()),
+        (Some(6), Some(15))
+    );
+    // Changed check (B's head), then the full reload after A is fenced.
+    assert_eq!(store.snapshot_reads(), reads + 3);
+    a.send(KEY, "a6", json!({"add": 1})).unwrap();
+    assert_eq!(store.snapshot_reads(), reads + 3, "owner again: warm");
+    assert_eq!(b.inspect(KEY).unwrap().unwrap()["n"], 16);
+}

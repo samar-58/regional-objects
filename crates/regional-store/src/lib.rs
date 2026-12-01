@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -53,6 +53,7 @@ pub struct RegionalStore {
     prefix: Path,
     ready: Arc<AtomicBool>,
     alarms: Arc<Mutex<AlarmCache>>,
+    snapshot_reads: Arc<AtomicU64>,
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -94,6 +95,7 @@ impl RegionalStore {
             prefix,
             ready: Arc::default(),
             alarms: Arc::default(),
+            snapshot_reads: Arc::default(),
         })
     }
     #[cfg(feature = "s3")]
@@ -316,7 +318,12 @@ impl RegionalStore {
         }
         Err(Error::Busy)
     }
+    /// Snapshot blob GETs issued by this store and its clones.
+    pub fn snapshot_reads(&self) -> u64 {
+        self.snapshot_reads.load(Ordering::Relaxed)
+    }
     async fn snapshot(&self, hash: &str, missing: Error) -> Result<Vec<u8>> {
+        self.snapshot_reads.fetch_add(1, Ordering::Relaxed);
         let (bytes, _) = self
             .read(&self.blob_path(hash), SNAPSHOT_LIMIT)
             .await?
@@ -327,18 +334,30 @@ impl RegionalStore {
         Ok(bytes)
     }
     pub async fn load(&self, key: &str) -> Result<Option<Head>> {
+        // No head has revision -1, so this always returns the head.
+        Ok(self.load_changed(key, -1).await?.flatten())
+    }
+    /// As [`RegionalStore::load`], but `Ok(None)` when the committed revision
+    /// is still `cached` (an unpublished key counts as revision 0). That case
+    /// reads only the authoritative shard; otherwise the snapshot named by
+    /// that same shard read is fetched and returned as `Ok(Some(head))`.
+    pub async fn load_changed(&self, key: &str, cached: i64) -> Result<Option<Option<Head>>> {
         let id = Self::shard_id(key)?;
         self.check_format(false).await?;
         let (rows, _) = self.shard(id).await?;
-        match rows.get(key).filter(|r| r.revision > 0) {
-            Some(r) => Ok(Some((
+        let record = rows.get(key).filter(|r| r.revision > 0);
+        if record.map_or(0, |r| r.revision) == cached {
+            return Ok(None);
+        }
+        Ok(Some(match record {
+            Some(r) => Some((
                 r.revision,
                 self.snapshot(&r.digest, Error::Invalid("missing snapshot"))
                     .await?,
                 r.due,
-            ))),
-            None => Ok(None),
-        }
+            )),
+            None => None,
+        }))
     }
     pub async fn publish(
         &self,

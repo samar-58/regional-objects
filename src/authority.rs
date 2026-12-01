@@ -134,6 +134,42 @@ impl Authority {
             .optional()
     }
 
+    /// As [`Authority::load`], but `Ok(None)` when the committed revision is
+    /// still `cached` (an unpublished key counts as revision 0). That case
+    /// reads only the revision column, never the snapshot. Otherwise
+    /// `Ok(Some(head))` with the head read in the same statement.
+    pub fn load_changed(&self, key: &str, cached: i64) -> rusqlite::Result<Option<Option<Head>>> {
+        // `rev` precedes `snapshot` in the row, so the unchanged branch never
+        // touches the snapshot's (possibly overflow) pages.
+        let row: Option<(i64, Option<Vec<u8>>, Option<i64>)> = self
+            .conn
+            .prepare_cached(
+                "SELECT rev,
+                        CASE WHEN rev = ?2 THEN NULL ELSE snapshot END,
+                        CASE WHEN rev = ?2 THEN NULL ELSE due END
+                 FROM heads WHERE key = ?1 AND rev > 0",
+            )?
+            .query_row(params![key, cached], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?;
+        Ok(match row {
+            None if cached == 0 => None,
+            None => Some(None),
+            Some((rev, _, _)) if rev == cached => None,
+            Some((rev, snapshot, due)) => {
+                let snapshot = snapshot.ok_or_else(|| {
+                    rusqlite::Error::InvalidColumnType(
+                        1,
+                        "snapshot".into(),
+                        rusqlite::types::Type::Null,
+                    )
+                })?;
+                Some(Some((rev, snapshot, due)))
+            }
+        })
+    }
+
     /// Keys whose published alarm hint is at or before `now`, earliest first.
     pub fn due_keys(&self, now: i64) -> rusqlite::Result<Vec<String>> {
         let mut stmt = self.conn.prepare_cached(
@@ -199,6 +235,35 @@ mod tests {
             .query_row("SELECT count(*) FROM heads", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn load_changed_skips_snapshot_only_for_the_cached_revision() {
+        let db = TempDb::new();
+        let mut a = Authority::open(&db.0).unwrap();
+        assert_eq!(
+            a.load_changed("k", 0).unwrap(),
+            None,
+            "absent is revision 0"
+        );
+        assert_eq!(a.load_changed("k", 1).unwrap(), Some(None));
+        let e = a.acquire("k").unwrap();
+        assert_eq!(
+            a.load_changed("k", 0).unwrap(),
+            None,
+            "acquired is revision 0"
+        );
+        assert!(a.publish("k", e, 0, b"s1", Some(7)).unwrap());
+        assert_eq!(a.load_changed("k", 1).unwrap(), None);
+        assert_eq!(
+            a.load_changed("k", 0).unwrap(),
+            Some(Some((1, b"s1".to_vec(), Some(7))))
+        );
+        assert!(a.publish("k", e, 1, b"s2", None).unwrap());
+        assert_eq!(
+            a.load_changed("k", 1).unwrap(),
+            Some(Some((2, b"s2".to_vec(), None)))
+        );
     }
 
     #[test]
