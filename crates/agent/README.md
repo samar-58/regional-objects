@@ -10,15 +10,16 @@ pub fn inspect(tx: &rusqlite::Transaction) -> Result<serde_json::Value, String>;
 pub fn is_internal(cmd: &serde_json::Value) -> bool;
 ```
 
-Use rusqlite 0.32. The caller supplies a write transaction (prefer BEGIN IMMEDIATE), commits the runtime receipt with the effect record, and publishes the object before acting on the response. Roll back on Err. Inspect is read-only and returns response schema version 1, including for an empty object. The persisted format has its own version. The current agent reads storage versions 1 and 2 and writes version 2 with the body on the first successful apply, including a declined claim. Both entry points reject unknown stored versions. Older agents that only support storage version 1 reject the upgraded record before rewriting it.
+Use rusqlite 0.32. The caller supplies a write transaction (prefer BEGIN IMMEDIATE), commits the runtime receipt with the effect record, and publishes the object before acting on the response. Roll back on Err. Inspect is read-only and returns response schema version 1, including for an empty object. The persisted format has its own version. The current agent reads storage versions 1, 2 and 3. It writes the body on every successful apply, including a declined claim, with version 3 once the ledger holds an approval call and version 2 otherwise. Agents that never request approval therefore stay readable by version 2 binaries. Both entry points reject unknown stored versions, so older agents reject an upgraded record before rewriting it.
 
 ## Commands and receipts
 
-Each JSON line below is a complete command. All listed fields are required. Unexpected fields, unknown operations and type mismatches return Err. The HTTP host should bound request bodies before parsing. Public ingress authenticates and selects the object, then rejects commands for which is_internal returns true. Only start and cancel pass this gate. For operator operations the service must derive actor from authenticated operator credentials or disable the route.
+Each JSON line below is a complete command. All listed fields are required. Unexpected fields, unknown operations and type mismatches return Err. The HTTP host should bound request bodies before parsing. Public ingress authenticates and selects the object, then rejects commands for which is_internal returns true. Only start, cancel and decide_approval pass this gate. For operator operations the service must derive actor from authenticated operator credentials or disable the route.
 
 ```jsonl
 {"op":"start","run_id":"r","prompt":"Read the report"}
 {"op":"cancel","run_id":"r"}
+{"op":"decide_approval","call_id":"r:2","approved":true}
 {"op":"claim","call_id":"r:1"}
 {"op":"model_result","call_id":"r:1","text":"Checking","tools":[{"op":"write_file","path":"docs/a","content":"hello"},{"op":"read_file","path":"docs/a"},{"op":"delete_file","path":"docs/a"},{"op":"exec","command":"job"}]}
 {"op":"sandbox_result","call_id":"r:5","text":"finished","exit_code":0}
@@ -28,6 +29,12 @@ Each JSON line below is a complete command. All listed fields are required. Unex
 ```
 
 Start admits one active run per object and enqueues the first model request. Start and cancel return `{"run_id":"r","status":"active"}` with the actual run status (active, completed or cancelled). Repeating start with an existing ID and identical prompt reports its current status. A changed prompt conflicts. Cancel changes pending calls to cancelled and started calls to unknown. The cancelled run stays terminal even after operator reconciliation.
+
+## Human approval
+
+A model or resolution batch may end with `{"op":"request_approval","prompt":"Deploy v2?"}`. Earlier intents in the batch run first. An approval intent followed by any other intent, or a blank prompt, rejects the whole batch. The ledger records an `approval` call with status `awaiting`. It is never claimable, so the run produces no wake hint and dispatches no model or sandbox while parked.
+
+Decide_approval applies once all earlier calls of the run have completed. The first decision returns `{"accepted":true,"status":"completed","approved":true}` and records `{"approved":true}` as the call result and as a tool transcript entry. Approval enqueues the next model request. Decline completes the run with no further calls. Repeating the same decision returns accepted false. The opposite decision, a decision before the call is parked, an unknown call or a non-approval call returns Err. Cancel changes an awaiting call to cancelled, and a later decision returns `{"accepted":false,"status":"cancelled"}`.
 
 Call IDs consist of the run ID, a colon and a decimal ordinal starting at 1. They are unique within this object for its lifetime. Include the tenant and object identity when mapping them to provider idempotency keys. Claim the earliest pending call on the active run. The response is one of the following shapes.
 
@@ -55,9 +62,9 @@ Successful result and resolution receipts are `{"accepted":true,"status":"comple
 }
 ```
 
-Arrays are in admission order. Call kind is model, tool or sandbox. Call status is pending, started, completed, unknown or cancelled. Tool contains the typed tool arguments on file and sandbox calls. Result contains the accepted assistant message or tool result. For a model reconciled after cancellation it contains only the confirmed text. Resolution contains actor and reason after adjudication. Assistant transcript entries have role, call_id, text and tools (an array of objects with call_id and tool). Tool transcript entries have role, call_id and result.
+Arrays are in admission order. Call kind is model, tool, sandbox or approval. Call status is pending, awaiting, started, completed, unknown or cancelled. Tool contains the typed tool arguments on file, sandbox and approval calls. Result contains the accepted assistant message or tool result. For a model reconciled after cancellation it contains only the confirmed text. Resolution contains actor and reason after adjudication. Assistant transcript entries have role, call_id, text and tools (an array of objects with call_id and tool). Tool transcript entries have role, call_id and result.
 
-Limits per object are 32 lifetime runs and 64 files. Each run admits at most 64 calls, including follow-up model requests. Each model result admits at most 8 tool intents. Prompts, model text, file content, sandbox commands and sandbox output are capped at 4096 UTF-8 bytes each. Operator reasons are capped at 1024 bytes. Exit codes are unsigned integers from 0 to 255. Run IDs, actor IDs and individual path segments accept 1 to 64 ASCII letters, digits, dots, underscores or hyphens. Relative file keys have at most 240 bytes with slash-separated segments. Empty segments and the path components dot and double dot are rejected. Workspace keys are flat strings with logical prefixes.
+Limits per object are 32 lifetime runs and 64 files. Each run admits at most 64 calls, including follow-up model requests. Each model result admits at most 8 tool intents. Prompts, approval prompts, model text, file content, sandbox commands and sandbox output are capped at 4096 UTF-8 bytes each. Operator reasons are capped at 1024 bytes. Exit codes are unsigned integers from 0 to 255. Run IDs, actor IDs and individual path segments accept 1 to 64 ASCII letters, digits, dots, underscores or hyphens. Relative file keys have at most 240 bytes with slash-separated segments. Empty segments and the path components dot and double dot are rejected. Workspace keys are flat strings with logical prefixes.
 
 Run the standalone suite with `cargo test --manifest-path crates/agent/Cargo.toml` from the repository root.
 

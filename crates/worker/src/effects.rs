@@ -66,6 +66,9 @@ impl Mode {
                                 Some("demo:sandbox") => {
                                     vec![json!({"op":"exec","command":"echo hello"})]
                                 }
+                                Some("demo:approval") => vec![
+                                    json!({"op":"request_approval","prompt":"Approve the demo deploy?"}),
+                                ],
                                 _ => vec![],
                             }
                         } else {

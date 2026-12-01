@@ -26,7 +26,7 @@ not require the historical commit.
 ## Downgrade barrier
 
 The published handler accepts storage version 1 and silently ignores newer call
-fields in that format. The current handler reads storage versions 1 and 2. Its
+fields in that format. The current handler reads storage versions 1, 2 and 3. It writes version 3 only for an agent whose ledger holds an approval call, which version 2 handlers reject before rewriting. Other agents keep version 2. Its
 first successful apply, including a declined claim, writes the body and storage
 version 2 in the same transaction. The published handler rejects version 2
 before rewriting it. Inspection leaves the stored version untouched and

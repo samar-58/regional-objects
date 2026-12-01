@@ -141,7 +141,7 @@ fn strict_validation_isolation_and_versions() {
         .query_row("SELECT version FROM regional_agent", [], |row| row.get(0))
         .unwrap();
     assert_eq!(storage_version, 2);
-    db.execute("UPDATE regional_agent SET version=3", [])
+    db.execute("UPDATE regional_agent SET version=4", [])
         .unwrap();
     let tx = db.transaction().unwrap();
     assert!(inspect(&tx).is_err());

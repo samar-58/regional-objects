@@ -55,7 +55,7 @@ impl Model for ChatModel {
         if history.len() > 65536 {
             return Err("input exceeds 64 KiB".into());
         }
-        let mut instruction=String::from("Continue the supplied conversation transcript. Return a JSON object with text (string) and tools (array). Finish with an empty array. Supported tools: read_file(path), write_file(path,content), delete_file(path), encoded as objects with op and named arguments.");
+        let mut instruction=String::from("Continue the supplied conversation transcript. Return a JSON object with text (string) and tools (array). Finish with an empty array. Supported tools: read_file(path), write_file(path,content), delete_file(path), encoded as objects with op and named arguments. To pause for a human decision, put request_approval(prompt) last in tools; the transcript then records a tool result with approved true or false.");
         if self.sandbox_tools {
             instruction.push_str(" You may also request exec(command) in the isolated sandbox.")
         }

@@ -69,6 +69,10 @@ pub enum Command {
         text: String,
         tools: Vec<Tool>,
     },
+    DecideApproval {
+        call_id: String,
+        approved: bool,
+    },
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -78,6 +82,7 @@ pub enum Tool {
     WriteFile { path: String, content: String },
     ReadFile { path: String },
     DeleteFile { path: String },
+    RequestApproval { prompt: String }, // Parks the run; must be the last intent.
 }
 
 impl Tool {
@@ -88,6 +93,12 @@ impl Tool {
                     return Err("empty sandbox command".into());
                 }
                 return bounded(command, MAX_TEXT);
+            }
+            Self::RequestApproval { prompt } => {
+                if prompt.trim().is_empty() {
+                    return Err("empty approval prompt".into());
+                }
+                return bounded(prompt, MAX_TEXT);
             }
             Self::WriteFile { path, content } => {
                 bounded(content, MAX_TEXT)?;
@@ -108,6 +119,7 @@ impl Tool {
     fn execute(&self, files: &mut BTreeMap<String, String>) -> Result<Value, String> {
         Ok(match self {
             Self::Exec { .. } => return Err("sandbox requires external dispatch".into()),
+            Self::RequestApproval { .. } => return Err("approval requires a decision".into()),
             Self::WriteFile { path, content }
                 if files.len() < MAX_FILES || files.contains_key(path) =>
             {
@@ -143,7 +155,7 @@ fn valid_name(s: &str, max: usize) -> bool {
 pub fn is_internal(cmd: &Value) -> bool {
     !matches!(
         cmd.get("op").and_then(Value::as_str),
-        Some("start" | "cancel")
+        Some("start" | "cancel" | "decide_approval")
     )
 }
 
@@ -152,6 +164,8 @@ pub fn is_internal(cmd: &Value) -> bool {
 enum Status {
     Active,
     Pending,
+    /// An approval call parked until a decision. Never claimable.
+    Awaiting,
     Started,
     Unknown,
     Completed,
@@ -218,16 +232,18 @@ impl State {
     fn enqueue(&mut self, run: usize, tool: Option<Tool>) {
         let id = &self.runs[run].run_id;
         let ordinal = self.calls.iter().filter(|c| c.run_id == *id).count() + 1;
+        let approval = matches!(tool, Some(Tool::RequestApproval { .. }));
         self.calls.push(Call {
             call_id: format!("{id}:{ordinal}"),
             run_id: id.clone(),
             kind: match &tool {
                 Some(Tool::Exec { .. }) => "sandbox",
+                Some(Tool::RequestApproval { .. }) => "approval",
                 Some(_) => "tool",
                 None => "model",
             }
             .into(),
-            status: Pending,
+            status: if approval { Awaiting } else { Pending },
             tool,
             result: None,
             resolution: None,
@@ -321,7 +337,7 @@ impl State {
         if !self
             .calls
             .iter()
-            .any(|x| x.run_id == self.runs[r].run_id && x.status == Pending)
+            .any(|x| x.run_id == self.runs[r].run_id && matches!(x.status, Pending | Awaiting))
         {
             self.enqueue(r, None);
         }
@@ -375,8 +391,11 @@ impl State {
         if tools.len() > 8 {
             return Err("tool batch limit exceeded".into());
         }
-        for t in &tools {
+        for (i, t) in tools.iter().enumerate() {
             t.validate()?;
+            if matches!(t, Tool::RequestApproval { .. }) && i + 1 != tools.len() {
+                return Err("request_approval must be the last tool".into());
+            }
         }
         let run_id = &self.runs[r].run_id;
         let count = self.calls.iter().filter(|x| x.run_id == *run_id).count();
@@ -402,6 +421,43 @@ impl State {
         Ok(json!({"accepted":true,"status":"completed"}))
     }
 
+    fn decide(&mut self, id: String, approved: bool) -> Result<Value, String> {
+        let (r, c) = self.call(&id)?;
+        if self.calls[c].kind != "approval" {
+            return Err("expected approval call".into());
+        }
+        match self.calls[c].status {
+            Completed => {
+                return if self.calls[c].result == Some(json!({"approved":approved})) {
+                    Ok(json!({"accepted":false,"status":"completed","approved":approved}))
+                } else {
+                    Err("approval decision conflict".into())
+                };
+            }
+            Awaiting if self.runs[r].status == Active => {}
+            status => return Ok(json!({"accepted":false,"status":status})),
+        }
+        let run_id = &self.runs[r].run_id;
+        if self.calls[..c]
+            .iter()
+            .any(|x| x.run_id == *run_id && x.status != Completed)
+        {
+            return Err("approval is not parked yet".into());
+        }
+        let result = json!({"approved":approved});
+        self.calls[c].status = Completed;
+        self.calls[c].result = Some(result.clone());
+        self.runs[r]
+            .transcript
+            .push(json!({"role":"tool","call_id":id,"result":result}));
+        if approved {
+            self.enqueue(r, None);
+        } else {
+            self.runs[r].status = Completed;
+        }
+        Ok(json!({"accepted":true,"status":"completed","approved":approved}))
+    }
+
     fn transition(&mut self, cmd: Command) -> Result<Value, String> {
         match cmd {
             Command::Start { run_id, prompt } => self.start(run_id, prompt),
@@ -410,7 +466,7 @@ impl State {
                 if self.runs[r].status == Active {
                     self.runs[r].status = Cancelled;
                     for c in self.calls.iter_mut().filter(|c| c.run_id == run_id) {
-                        if c.status == Pending {
+                        if matches!(c.status, Pending | Awaiting) {
                             c.status = Cancelled
                         }
                         if c.status == Started {
@@ -421,6 +477,7 @@ impl State {
                 Ok(json!({"run_id":run_id,"status":self.runs[r].status}))
             }
             Command::Claim { call_id } => self.claim(call_id),
+            Command::DecideApproval { call_id, approved } => self.decide(call_id, approved),
             Command::ModelResult {
                 call_id,
                 text,
@@ -586,7 +643,10 @@ fn error(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// Version 3 marks a ledger with approval calls, which version 2 readers cannot
+/// deserialize. Objects that never request approval keep writing version 2.
 const STORAGE_VERSION: i64 = 2;
+const APPROVAL_STORAGE_VERSION: i64 = 3;
 const INSPECT_VERSION: i64 = 1;
 
 fn load(tx: &Transaction) -> Result<State, String> {
@@ -603,9 +663,19 @@ fn load(tx: &Transaction) -> Result<State, String> {
         .optional()
         .map_err(error)?;
     match data {
-        Some((1 | STORAGE_VERSION, body)) => serde_json::from_str(&body).map_err(error),
+        Some((1 | STORAGE_VERSION | APPROVAL_STORAGE_VERSION, body)) => {
+            serde_json::from_str(&body).map_err(error)
+        }
         Some((_, _)) => Err("unsupported regional agent version".into()),
         None => Err("missing regional agent record".into()),
+    }
+}
+
+fn storage_version(state: &State) -> i64 {
+    if state.calls.iter().any(|c| c.kind == "approval") {
+        APPROVAL_STORAGE_VERSION
+    } else {
+        STORAGE_VERSION
     }
 }
 
@@ -619,7 +689,7 @@ pub fn apply(tx: &Transaction, cmd: &Value) -> Result<Value, String> {
     tx.execute(
         "INSERT INTO regional_agent VALUES(1,?1,?2)
          ON CONFLICT(id) DO UPDATE SET version=excluded.version, body=excluded.body",
-        rusqlite::params![STORAGE_VERSION, body],
+        rusqlite::params![storage_version(&state), body],
     )
     .map_err(error)?;
     tx.execute_batch("CREATE TABLE IF NOT EXISTS regional_agent_cleanup_ready(id INTEGER PRIMARY KEY CHECK(id=1)) STRICT").map_err(error)?;
