@@ -10,3 +10,14 @@ REGIONAL_LIMITS='{"global_slots":64,"tenant_slots":32,"tenant_rps":1000,"tenant_
   --duration 10 --rate 95 --peer-rate 5 --concurrency 16 \
   --hot-keys 100 --cold-keys 900 --hot-percent 10
 ```
+
+## One minute at 200 offered requests per second
+
+The [release run](local-ingress-release-60s.json) used loopback HTTP, a local SQLite authority, 1 KiB opening payloads, 100 hot keys, 900 cold keys, and at most 48 outstanding requests. Tenant A offered 190 opening requests per second and tenant B offered 10. Each accepted opening prompted a separate closing command.
+
+| Tenant | Accepted opens | Pending-object conflicts (422) | Client-skipped arrivals | Successful closes | Open p99 upper bound |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A | 10,520 | 78 | 802 | 10,520 | 471 ms |
+| B | 448 | 0 | 152 | 448 | 428 ms |
+
+Together the tenants achieved 182.3 accepted openings/s over 60.153 s. All 32 sampled receipts matched after a forced restart. Both tenants continued to make progress. This run missed the proposed targets of 200 admitted openings/s and a 250 ms committed-reply p99. Closing commands add a second durable write per accepted opening. The load generator records end-to-end reply latency and does not time admission separately.
