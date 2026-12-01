@@ -50,7 +50,7 @@ Successful result and resolution receipts are `{"accepted":true,"status":"comple
 {
   "version":1,
   "runs":[{"run_id":"r","status":"active","transcript":[{"role":"user","text":"Read the report"}]}],
-  "calls":[{"call_id":"r:1","run_id":"r","kind":"model","status":"pending","tool":null,"result":null,"resolution":null}],
+  "calls":[{"call_id":"r:1","run_id":"r","kind":"model","status":"pending","tool":null,"result":null,"resolution":null,"cleanup_pending":false}],
   "files":{}
 }
 ```
@@ -60,3 +60,20 @@ Arrays are in admission order. Call kind is model, tool or sandbox. Call status 
 Limits per object are 32 lifetime runs and 64 files. Each run admits at most 64 calls, including follow-up model requests. Each model result admits at most 8 tool intents. Prompts, model text, file content, sandbox commands and sandbox output are capped at 4096 UTF-8 bytes each. Operator reasons are capped at 1024 bytes. Exit codes are unsigned integers from 0 to 255. Run IDs, actor IDs and individual path segments accept 1 to 64 ASCII letters, digits, dots, underscores or hyphens. Relative file keys have at most 240 bytes with slash-separated segments. Empty segments and the path components dot and double dot are rejected. Workspace keys are flat strings with logical prefixes.
 
 Run the standalone suite with `cargo test --manifest-path crates/agent/Cargo.toml` from the repository root.
+
+## Durable sandbox dispatch
+
+Each internal operation below takes a call_id. Only a fresh accepted plan authorizes allocation, and only a fresh accepted submit attempt authorizes submission. The worker must also have a fresh outer transaction receipt. An identical retry returns `{"accepted":false,"replayed":true}`. Replacing a recorded identity fails. An out-of-order operation returns `{"accepted":false}`.
+
+| Operation | Additional fields | Effect |
+| --- | --- | --- |
+| sandbox_plan | execution containing tenant and name | Records immutable ownership and sets cleanup_pending on a started sandbox claim. |
+| sandbox_submit_attempt | sandbox_id | Records the provider sandbox before submission on an active claim. |
+| sandbox_handle | command_id | Records the command after an attempt. A late handle may be recorded on an unknown call before cleanup. |
+| sandbox_cleaned | none | Clears cleanup_pending after the worker confirms absence for a completed, cancelled or unknown call. |
+
+Inspect returns the recorded fields on each call. Provider identity segments allow 1–128 ASCII letters, digits, underscores or hyphens. The host binds tenant to the object's trusted tenant and generates the execution name. Provider credentials stay in deployment configuration.
+
+Cleanup remains due even when allocation was ambiguous and no sandbox ID was recorded. The worker uses the plan to reconcile absence. A live started call holds its cleanup obligation while executing. The scheduler can probe `has_pending_cleanup(tx)` for terminal or unknown calls through the transactionally maintained readiness table. On provider failures the scheduler owns retry backoff. Version 1 objects without lifecycle fields load with no recorded obligations.
+
+The internal `operator_mark_unknown` command takes call_id, actor and reason. The first transition from started to unknown stores immutable evidence in unknown_audit. A later operator resolution stores its own evidence in resolution.

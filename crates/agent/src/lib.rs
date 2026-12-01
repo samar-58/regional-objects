@@ -27,6 +27,21 @@ pub enum Command {
         text: String,
         tools: Vec<Tool>,
     },
+    SandboxPlan {
+        call_id: String,
+        execution: Execution,
+    },
+    SandboxSubmitAttempt {
+        call_id: String,
+        sandbox_id: String,
+    },
+    SandboxHandle {
+        call_id: String,
+        command_id: String,
+    },
+    SandboxCleaned {
+        call_id: String,
+    },
     SandboxResult {
         call_id: String,
         text: String,
@@ -38,6 +53,11 @@ pub enum Command {
         reason: String,
         text: String,
         exit_code: u8,
+    },
+    OperatorMarkUnknown {
+        call_id: String,
+        actor: String,
+        reason: String,
     },
     MarkUnknown {
         call_id: String,
@@ -145,6 +165,21 @@ struct Run {
     status: Status,
     transcript: Vec<Value>,
 }
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Execution {
+    tenant: String,
+    name: String,
+}
+
+fn provider_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 #[derive(Serialize, Deserialize)]
 struct Call {
     call_id: String,
@@ -154,6 +189,22 @@ struct Call {
     tool: Option<Tool>,
     result: Option<Value>,
     resolution: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    execution: Option<Execution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sandbox_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    command_id: Option<String>,
+    #[serde(default)]
+    cleanup_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unknown_audit: Option<Value>,
+}
+
+impl Call {
+    fn cleanup_ready(&self) -> bool {
+        self.cleanup_pending && matches!(self.status, Unknown | Cancelled | Completed)
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -180,6 +231,11 @@ impl State {
             tool,
             result: None,
             resolution: None,
+            execution: None,
+            sandbox_id: None,
+            command_id: None,
+            cleanup_pending: false,
+            unknown_audit: None,
         });
     }
 
@@ -370,6 +426,84 @@ impl State {
                 text,
                 tools,
             } => self.finish(call_id, text, tools, None),
+            Command::SandboxPlan { call_id, execution } => {
+                if !provider_id(&execution.tenant) || !provider_id(&execution.name) {
+                    return Err("invalid execution identity".into());
+                }
+                let (r, c) = self.call(&call_id)?;
+                let call = &self.calls[c];
+                if let Some(old) = &call.execution {
+                    return replay(old == &execution);
+                }
+                if call.kind != "sandbox" || call.status != Started || self.runs[r].status != Active
+                {
+                    return Ok(json!({"accepted":false}));
+                }
+                if self
+                    .calls
+                    .iter()
+                    .any(|other| other.execution.as_ref() == Some(&execution))
+                {
+                    return Err("execution identity already in use".into());
+                }
+                self.calls[c].execution = Some(execution);
+                self.calls[c].cleanup_pending = true;
+                Ok(json!({"accepted":true}))
+            }
+            Command::SandboxSubmitAttempt {
+                call_id,
+                sandbox_id,
+            } => {
+                if !provider_id(&sandbox_id) {
+                    return Err("invalid sandbox_id".into());
+                }
+                let (r, c) = self.call(&call_id)?;
+                let call = &mut self.calls[c];
+                if let Some(old) = &call.sandbox_id {
+                    return replay(old == &sandbox_id);
+                }
+                if call.execution.is_none()
+                    || call.status != Started
+                    || self.runs[r].status != Active
+                {
+                    return Ok(json!({"accepted":false}));
+                }
+                call.sandbox_id = Some(sandbox_id);
+                Ok(json!({"accepted":true}))
+            }
+            Command::SandboxHandle {
+                call_id,
+                command_id,
+            } => {
+                if !provider_id(&command_id) {
+                    return Err("invalid command_id".into());
+                }
+                let (_, c) = self.call(&call_id)?;
+                let call = &mut self.calls[c];
+                if let Some(old) = &call.command_id {
+                    return replay(old == &command_id);
+                }
+                if call.sandbox_id.is_none()
+                    || !call.cleanup_pending
+                    || !matches!(call.status, Started | Unknown)
+                {
+                    return Ok(json!({"accepted":false}));
+                }
+                call.command_id = Some(command_id);
+                Ok(json!({"accepted":true}))
+            }
+            Command::SandboxCleaned { call_id } => {
+                let (_, c) = self.call(&call_id)?;
+                let call = &mut self.calls[c];
+                if call.execution.is_some() && !call.cleanup_pending {
+                    return replay(true);
+                }
+                if !call.cleanup_ready() {
+                    return Ok(json!({"accepted":false}));
+                }
+                call.cleanup_pending = false;
+                Ok(json!({"accepted":true}))
+            }
             Command::SandboxResult {
                 call_id,
                 text,
@@ -382,6 +516,21 @@ impl State {
                 text,
                 exit_code,
             } => self.finish_sandbox(call_id, text, exit_code, Some(audit(actor, reason)?)),
+            Command::OperatorMarkUnknown {
+                call_id,
+                actor,
+                reason,
+            } => {
+                let evidence = audit(actor, reason)?;
+                let (_, c) = self.call(&call_id)?;
+                let call = &mut self.calls[c];
+                if call.status != Started {
+                    return Ok(json!({"accepted":false,"status":call.status}));
+                }
+                call.status = Unknown;
+                call.unknown_audit = Some(evidence);
+                Ok(json!({"accepted":true,"status":"unknown"}))
+            }
             Command::MarkUnknown { call_id } => {
                 let (_, c) = self.call(&call_id)?;
                 if self.calls[c].status == Started {
@@ -414,6 +563,14 @@ impl State {
                 self.finish(call_id, text, tools, Some(audit))
             }
         }
+    }
+}
+
+fn replay(matches: bool) -> Result<Value, String> {
+    if matches {
+        Ok(json!({"accepted":false,"replayed":true}))
+    } else {
+        Err("sandbox identity conflict".into())
     }
 }
 
@@ -456,7 +613,32 @@ pub fn apply(tx: &Transaction, cmd: &Value) -> Result<Value, String> {
     let body = serde_json::to_string(&state).map_err(error)?;
     tx.execute_batch("CREATE TABLE IF NOT EXISTS regional_agent(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, body TEXT NOT NULL) STRICT").map_err(error)?;
     tx.execute("INSERT INTO regional_agent VALUES(1,1,?1) ON CONFLICT(id) DO UPDATE SET body=excluded.body",[body]).map_err(error)?;
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS regional_agent_cleanup_ready(id INTEGER PRIMARY KEY CHECK(id=1)) STRICT").map_err(error)?;
+    if state.calls.iter().any(Call::cleanup_ready) {
+        tx.execute(
+            "INSERT OR IGNORE INTO regional_agent_cleanup_ready VALUES(1)",
+            [],
+        )
+        .map_err(error)?;
+    } else {
+        tx.execute("DELETE FROM regional_agent_cleanup_ready WHERE id=1", [])
+            .map_err(error)?;
+    }
     Ok(result)
+}
+
+/// Indexed readiness probe for the host scheduler. Legacy objects have no obligations.
+pub fn has_pending_cleanup(tx: &Transaction) -> Result<bool, String> {
+    let exists:bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='regional_agent_cleanup_ready' AND type='table')",[],|r|r.get(0)).map_err(error)?;
+    if !exists {
+        return Ok(false);
+    }
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM regional_agent_cleanup_ready WHERE id=1)",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(error)
 }
 
 pub fn inspect(tx: &Transaction) -> Result<Value, String> {

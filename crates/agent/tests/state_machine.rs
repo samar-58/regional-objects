@@ -219,3 +219,110 @@ fn sandbox_completion_then_cancellation_of_a_second_sandbox() {
     assert_eq!(s["calls"].as_array().unwrap().len(), 3);
     assert_eq!(s["calls"][2]["resolution"]["actor"], "operator");
 }
+
+fn cleanup_ready(db: &mut Connection) -> bool {
+    regional_agent::has_pending_cleanup(&db.transaction().unwrap()).unwrap()
+}
+
+#[test]
+fn sandbox_lifecycle_is_conditional_and_cleanup_survives_reopen() {
+    for terminal in ["sandbox_result", "cancel", "operator_mark_unknown"] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("agent.db");
+        let mut db = Connection::open(&path).unwrap();
+        start(&mut db);
+        send(&mut db, claim("r:1"));
+        send(&mut db, answer(json!([{"op":"exec","command":"work"}])));
+        let plan = json!({"op":"sandbox_plan","call_id":"r:2","execution":{"tenant":"t","name":"ro-0123456789abcdef0123456789abcdef"}});
+        let attempt = json!({"op":"sandbox_submit_attempt","call_id":"r:2","sandbox_id":"s"});
+        let handle = json!({"op":"sandbox_handle","call_id":"r:2","command_id":"c"});
+        let cleaned = json!({"op":"sandbox_cleaned","call_id":"r:2"});
+        assert_eq!(send(&mut db, plan.clone())["accepted"], false);
+        send(&mut db, claim("r:2"));
+        assert_eq!(send(&mut db, attempt.clone())["accepted"], false);
+        assert_eq!(send(&mut db, plan.clone())["accepted"], true);
+        assert_eq!(send(&mut db, plan)["replayed"], true);
+        assert_eq!(send(&mut db, handle.clone())["accepted"], false);
+        assert_eq!(send(&mut db, attempt.clone())["accepted"], true);
+        assert_eq!(send(&mut db, attempt)["replayed"], true);
+        assert_eq!(send(&mut db, cleaned.clone())["accepted"], false);
+        assert!(!cleanup_ready(&mut db));
+        if terminal == "sandbox_result" {
+            send(&mut db, handle.clone());
+            send(
+                &mut db,
+                json!({"op":terminal,"call_id":"r:2","text":"done","exit_code":0}),
+            );
+        } else {
+            if terminal == "cancel" {
+                send(&mut db, json!({"op":terminal,"run_id":"r"}));
+            } else {
+                send(
+                    &mut db,
+                    json!({"op":terminal,"call_id":"r:2","actor":"a","reason":"timeout"}),
+                );
+                assert_eq!(
+                    send(
+                        &mut db,
+                        json!({"op":terminal,"call_id":"r:2","actor":"b","reason":"override"})
+                    )["accepted"],
+                    false
+                );
+            }
+            assert_eq!(send(&mut db, handle.clone())["accepted"], true);
+            assert_eq!(state(&mut db)["calls"][1]["status"], "unknown");
+            if terminal == "operator_mark_unknown" {
+                send(
+                    &mut db,
+                    json!({"op":"resolve_sandbox","call_id":"r:2","actor":"b","reason":"receipt","text":"done","exit_code":0}),
+                );
+                let call = &state(&mut db)["calls"][1];
+                assert_eq!(
+                    call["unknown_audit"],
+                    json!({"actor":"a","reason":"timeout"})
+                );
+                assert_eq!(call["resolution"], json!({"actor":"b","reason":"receipt"}));
+            }
+        }
+        drop(db);
+        let mut db = Connection::open(&path).unwrap();
+        assert!(cleanup_ready(&mut db));
+        assert_eq!(send(&mut db, handle)["replayed"], true);
+        assert!(apply(
+            &db.transaction().unwrap(),
+            &json!({"op":"sandbox_handle","call_id":"r:2","command_id":"different"})
+        )
+        .is_err());
+        assert_eq!(send(&mut db, cleaned.clone())["accepted"], true);
+        assert_eq!(send(&mut db, cleaned)["replayed"], true);
+        assert!(!cleanup_ready(&mut db));
+    }
+}
+
+#[test]
+fn legacy_claim_can_plan_and_cancel_before_submission() {
+    let mut db = Connection::open_in_memory().unwrap();
+    start(&mut db);
+    send(&mut db, claim("r:1"));
+    send(&mut db, answer(json!([{"op":"exec","command":"work"}])));
+    send(&mut db, claim("r:2"));
+    db.execute_batch("DROP TABLE regional_agent_cleanup_ready; UPDATE regional_agent SET body=json_remove(body,'$.calls[0].cleanup_pending','$.calls[1].cleanup_pending')").unwrap();
+    assert!(!cleanup_ready(&mut db));
+    let mut plan = json!({"op":"sandbox_plan","call_id":"r:2","execution":{"tenant":"t","name":"ro-0123456789abcdef0123456789abcdef"}});
+    plan["execution"]["token"] = json!("sensitive");
+    assert!(apply(&db.transaction().unwrap(), &plan).is_err());
+    plan["execution"].as_object_mut().unwrap().remove("token");
+    send(&mut db, plan);
+    send(&mut db, json!({"op":"cancel","run_id":"r"}));
+    assert!(cleanup_ready(&mut db));
+    assert_eq!(
+        send(
+            &mut db,
+            json!({"op":"sandbox_submit_attempt","call_id":"r:2","sandbox_id":"s"})
+        )["accepted"],
+        false
+    );
+    send(&mut db, json!({"op":"sandbox_cleaned","call_id":"r:2"}));
+    assert!(!cleanup_ready(&mut db));
+    assert_eq!(state(&mut db)["runs"][0]["status"], "cancelled");
+}
