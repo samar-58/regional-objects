@@ -1,0 +1,9 @@
+# HTTP model drill
+
+From the repository root run `python3 ops/model-drill/drill.py`. It requires Python 3, OpenSSL with `req -addext`, Rust and the locked Cargo dependencies in the local cache. It builds the production server and worker offline into `target/model-drill` with `regional-worker/http-model` enabled.
+
+The worker runs with `REGIONAL_MODEL=http` against a loopback HTTPS chat-completions fixture. The fixture reuses the sandbox drill's temporary CA and a certificate for 127.0.0.1. Only the worker process receives `SSL_CERT_FILE`. Manifests, product transport and machine trust settings are untouched. No external provider or real secret is used.
+
+The fixture asserts the following on every request: the pinned host and path, the bearer token, the request shape (model, 1024 max_tokens, JSON mode, system and user messages) and the advertised tools. Only the file tools and request_approval are advertised, with no exec for a tenant without the sandbox capability. One run goes model, then write_file and read_file, then the final model. The drill checks the committed file, the call sequence and that the second request carried the committed transcript. Three runs receive a 500, a malformed completion and a 307 to a second TLS origin. Each becomes a driver-audited unknown after exactly one request. The decoy origin receives no connection. The drill then restarts the worker and confirms that no unknown call is re-sent. Last, it checks that the token is absent from ledger state and that the token and a transcript canary are absent from server and worker output.
+
+The ledger records `model request failed` for every provider failure, so the specific cause is not distinguishable after the fact. Live provider behaviour, streaming, provider charging after cancellation and production TLS roots need separate evidence.

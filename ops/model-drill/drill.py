@@ -1,0 +1,204 @@
+"""Drive the real worker's HTTP ChatModel against a loopback TLS completions fixture."""
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import importlib.util
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import tempfile
+from threading import Thread
+import time
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT / "ops/demo"))
+import smoke
+
+spec = importlib.util.spec_from_file_location("sandbox_drill", ROOT / "ops/sandbox-drill/drill.py")
+sandbox_drill = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(sandbox_drill)
+
+PATH = "/v1/chat/completions"
+MODEL = "drill-model"
+NOTE = "notes.txt"
+
+
+class Fixture(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def respond(self, code, value, headers=()):
+        body = value if isinstance(value, bytes) else json.dumps(value).encode()
+        self.send_response(code)
+        for header in headers:
+            self.send_header(*header)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def completion(self, text, tools):
+        content = json.dumps({"text": text, "tools": tools})
+        self.respond(200, {"choices": [{"message": {"role": "assistant", "content": content}}]})
+
+    def do_POST(self):
+        f = self.server
+        try:
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            f.requests.append(dict(auth=self.headers.get("Authorization"), host=self.headers.get("Host"),
+                                   path=self.path, body=body))
+            check = smoke.require
+            check(self.path == PATH and self.headers.get("Host") == f.origin, "pinned endpoint")
+            check(self.headers.get("Authorization") == "Bearer " + f.token, "bearer credential")
+            check(set(body) == {"model", "max_tokens", "response_format", "messages"} and
+                  body["model"] == MODEL and body["max_tokens"] == 1024 and
+                  body["response_format"] == {"type": "json_object"}, "request shape")
+            system, user = body["messages"]
+            check(system["role"] == "system" and user["role"] == "user", "message roles")
+            advertised = system["content"]
+            check(all(t in advertised for t in ("read_file", "write_file", "delete_file", "request_approval"))
+                  and "exec" not in advertised, "advertised tools")
+            transcript = json.loads(user["content"])
+            prompt = transcript[0]["text"]
+            scenario = prompt.split()[0]
+            f.seen.setdefault(scenario, []).append(transcript)
+        except Exception as exc:
+            f.failure = f"{type(exc).__name__}: {exc}"
+            return self.respond(400, {})
+        if scenario == "drill:files" and len(transcript) == 1:
+            return self.completion("Writing the note", [
+                {"op": "write_file", "path": NOTE, "content": f.canary},
+                {"op": "read_file", "path": NOTE}])
+        if scenario == "drill:files":
+            return self.completion("Note verified", [])
+        if scenario == "drill:reject":
+            return self.respond(500, {"error": "fixture"})
+        if scenario == "drill:malformed":
+            return self.respond(200, {"choices": [{"message": {"content": "not json"}}]})
+        if scenario == "drill:redirect":
+            return self.respond(307, b"", [("Location", f"https://{f.decoy}{PATH}")])
+        f.failure = "unexpected scenario"
+        self.respond(400, {})
+
+
+class Decoy(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def handle_one_request(self):
+        self.server.hits += 1
+        self.close_connection = True
+
+
+def serve(stack, handler, ctx):
+    server = HTTPServer(("127.0.0.1", 0), handler)
+    stack.callback(server.server_close)
+    server.socket = ctx.wrap_socket(server.socket, server_side=True)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    stack.callback(thread.join)
+    stack.callback(server.shutdown)
+    return server
+
+
+def drill(d, target):
+    with ExitStack() as stack:
+        ctx = sandbox_drill.certs(d)
+        fixture, decoy = serve(stack, Fixture, ctx), serve(stack, Decoy, ctx)
+        decoy.hits = 0
+        fixture.origin = f"127.0.0.1:{fixture.server_port}"
+        fixture.decoy = f"127.0.0.1:{decoy.server_port}"
+        fixture.token, fixture.canary = "sk-drill-" + secrets.token_hex(24), "canary-" + secrets.token_hex(16)
+        fixture.requests, fixture.seen, fixture.failure = [], {}, None
+        tenant, other = secrets.token_hex(32), secrets.token_hex(32)
+        creds = json.dumps([dict(tenant="demo", token=tenant), dict(tenant="other", token=other)])
+        db = d / "authority.sqlite"
+        logs = d / "logs"
+        logs.mkdir()
+        port = smoke.loopback_port()
+        server_log = stack.enter_context(open(logs / "server.log", "wb"))
+        server = stack.enter_context(smoke.child([target / "regional-server"], d, output=server_log, env={
+            "REGIONAL_BIND": f"127.0.0.1:{port}", "REGIONAL_DB": str(db), "REGIONAL_CREDENTIALS": creds}))
+        smoke.wait_for("server readiness", lambda: smoke.request(port, "/ready") or True, [("server", server)])
+        env = dict(REGIONAL_DB=str(db), REGIONAL_MODEL="http", REGIONAL_MODEL_NAME=MODEL,
+                   REGIONAL_MODEL_ENDPOINT=f"https://{fixture.origin}{PATH}",
+                   REGIONAL_MODEL_TOKEN=fixture.token, SSL_CERT_FILE=str(d / "ca.pem"))
+        workers = []
+
+        def worker():
+            out = stack.enter_context(open(logs / f"worker{len(workers)}.log", "wb"))
+            workers.append(stack.enter_context(smoke.child([target / "regional-worker"], d, env=env, output=out)))
+
+        def state(name):
+            smoke.require(not fixture.failure, f"fixture assertion failed: {fixture.failure}")
+            return smoke.request(port, f"/v1/agent/{name}", tenant)
+
+        def wait(label, probe):
+            smoke.wait_for(label, probe, [("server", server), ("worker", workers[-1])])
+
+        worker()
+        scenarios = ["files", "reject", "malformed", "redirect"]
+        for name in scenarios:
+            smoke.send(port, tenant, f"/v1/agent/{name}", "start",
+                       dict(op="start", run_id=name, prompt=f"drill:{name} {fixture.canary}"))
+
+        wait("model -> file tools -> final model", lambda: state("files")["runs"][0]["status"] == "completed")
+        files = state("files")
+        smoke.require(files["files"] == {NOTE: fixture.canary}, "durable file effect")
+        smoke.require([c["kind"] for c in files["calls"]] == ["model", "tool", "tool", "model"] and
+                      all(c["status"] == "completed" for c in files["calls"]), "call sequence")
+        final = files["runs"][0]["transcript"]
+        smoke.require(final[-1]["text"] == "Note verified", "final completion recorded")
+        first, second = fixture.seen["drill:files"]
+        smoke.require(len(first) == 1 and second == final[:-1], "second request carried the committed transcript")
+        smoke.require({"ok": True, "content": fixture.canary} in [e.get("result") for e in second],
+                      "read_file result in transcript")
+
+        def unknown(name):
+            calls = state(name)["calls"]
+            return calls if [(c["kind"], c["status"]) for c in calls] == [("model", "unknown")] else None
+        for name in scenarios[1:]:
+            wait(f"{name} becomes unknown", lambda: unknown(name))
+
+        # A fresh worker must not re-dispatch any unknown call.
+        workers[-1].terminate()
+        smoke.require(workers[-1].wait(timeout=15) == 0, "worker failed to drain")
+        worker()
+        time.sleep(3)
+        smoke.require(workers[-1].poll() is None, "restarted worker exited")
+        for name in scenarios[1:]:
+            [call] = unknown(name)
+            smoke.require(len(fixture.seen[f"drill:{name}"]) == 1, f"{name} replayed")
+            smoke.require(call["unknown_audit"] == {"actor": "driver", "reason": "model request failed"},
+                          f"{name} unknown audit")
+        for name in scenarios:
+            smoke.require(fixture.token not in json.dumps(state(name)), f"credential stored in {name} state")
+        smoke.require(len(fixture.requests) == 5, "unexpected provider request count")
+        smoke.require(decoy.hits == 0, "credential followed redirect off the pinned origin")
+        smoke.require(not fixture.failure, f"fixture assertion failed: {fixture.failure}")
+        workers[-1].terminate()
+        workers[-1].wait(timeout=15)
+        server.terminate()
+        server.wait(timeout=15)
+        for log in sorted(logs.iterdir()):
+            data = log.read_bytes()
+            smoke.require(fixture.token.encode() not in data and fixture.canary.encode() not in data,
+                          f"credential or transcript leaked into {log.name}")
+        print("PASS: real worker ChatModel over TLS; bearer only to pinned origin (307 not followed, decoy 0 hits); "
+              "file-only tools advertised; model -> write/read -> final model committed; "
+              "500, malformed and redirect completions durable unknown with one request each and no replay "
+              "after worker restart; driver-audited reasons; token absent from ledger, token and transcript absent "
+              "from server/worker logs.")
+
+
+if __name__ == "__main__":
+    target = ROOT / "target/model-drill"
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("REGIONAL_", "SSL_CERT"))}
+    subprocess.run(["cargo", "build", "--locked", "--offline", "--target-dir", target, "-p", "regional-server",
+                    "-p", "regional-worker", "--features", "regional-worker/http-model"],
+                   cwd=ROOT, env=env, check=True)
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory(prefix="model-drill-") as directory:
+        drill(Path(directory), target / "debug")
