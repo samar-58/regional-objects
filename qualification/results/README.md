@@ -21,3 +21,14 @@ The [release run](local-ingress-release-60s.json) used loopback HTTP, a local SQ
 | B | 448 | 0 | 152 | 448 | 428 ms |
 
 Together the tenants achieved 182.3 accepted openings/s over 60.153 s. All 32 sampled receipts matched after a forced restart. Both tenants continued to make progress. This run missed the proposed targets of 200 admitted openings/s and a 250 ms committed-reply p99. Closing commands add a second durable write per accepted opening. The load generator records end-to-end reply latency and does not time admission separately.
+
+After the runtime began serializing writes on one local authority connection and evicting a bounded batch of cached objects, the [one-minute rerun](local-ingress-writer-60s.json) accepted 11,964 openings and all 11,964 closes. It recorded 8 pending-object conflicts and 28 skipped arrivals across 12,000 offered openings. Measured admission was 199.4 successful openings/s. The per-tenant committed-reply p99 upper bounds were 77 ms and 64 ms. All 32 sampled receipts matched after restart. These measurements include other local activity and are not an isolated attribution of the difference to either change.
+
+To reproduce the rerun after building the release server:
+
+```sh
+REGIONAL_LIMITS='{"global_slots":64,"tenant_slots":48,"tenant_rps":1000,"tenant_burst":1000}' \
+  python3 qualification/run.py --server-bin target/release/regional-server \
+  --duration 60 --rate 190 --peer-rate 10 --concurrency 48 \
+  --hot-keys 100 --cold-keys 900 --hot-percent 10 --samples 16
+```
