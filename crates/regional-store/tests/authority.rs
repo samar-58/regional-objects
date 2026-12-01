@@ -125,3 +125,18 @@ async fn sorted_hints_require_recheck_after_takeover() {
         .await
         .unwrap());
 }
+
+#[tokio::test]
+async fn inspection_leaves_empty_prefix_untouched() {
+    use futures::TryStreamExt;
+    let memory = Arc::new(InMemory::new());
+    let store = RegionalStore::new(memory.clone(), "test").unwrap();
+    assert!(store.load("missing").await.unwrap().is_none());
+    assert!(store.due_keys(0).await.unwrap().is_empty());
+    assert!(memory.list(None).try_next().await.unwrap().is_none());
+    store.acquire("missing").await.unwrap();
+    memory
+        .head(&Path::from("test/authority-format"))
+        .await
+        .unwrap();
+}

@@ -7,7 +7,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
 };
 
@@ -43,11 +43,15 @@ struct Record {
 }
 type Shard = BTreeMap<String, Record>;
 
+type AlarmHints = Arc<Vec<(i64, String)>>;
+type AlarmCache = BTreeMap<u16, (UpdateVersion, AlarmHints)>;
+
 #[derive(Clone)]
 pub struct RegionalStore {
     store: Arc<dyn ObjectStore>,
     prefix: Path,
     ready: Arc<AtomicBool>,
+    alarms: Arc<Mutex<AlarmCache>>,
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -71,6 +75,7 @@ impl RegionalStore {
             store,
             prefix,
             ready: Arc::default(),
+            alarms: Arc::default(),
         })
     }
     #[cfg(feature = "s3")]
@@ -96,7 +101,7 @@ impl RegionalStore {
         self.prefix.child("snapshots-v1").child(hash)
     }
 
-    async fn check_format(&self) -> Result<()> {
+    async fn check_format(&self, initialize: bool) -> Result<()> {
         if self.ready.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -107,7 +112,11 @@ impl RegionalStore {
             ));
         }
         let marker = self.prefix.child("authority-format");
-        if self.read(&marker, 128).await?.is_none() {
+        let mut observed = self.read(&marker, 128).await?;
+        if observed.is_none() {
+            if !initialize {
+                return Ok(());
+            }
             match self
                 .store
                 .put_opts(&marker, FORMAT.into(), PutMode::Create.into())
@@ -117,12 +126,9 @@ impl RegionalStore {
                 Err(e) if conflict(&e) => (),
                 Err(e) => return Err(e.into()),
             }
+            observed = self.read(&marker, 128).await?;
         }
-        if !self
-            .read(&marker, 128)
-            .await?
-            .is_some_and(|(data, _)| data == FORMAT.as_bytes())
-        {
+        if observed.is_none_or(|(data, _)| data != FORMAT.as_bytes()) {
             return Err(Error::Invalid("unsupported authority format"));
         }
         self.ready.store(true, Ordering::Release);
@@ -152,7 +158,6 @@ impl RegionalStore {
         Ok(Some((bytes, version)))
     }
     async fn shard(&self, id: u16) -> Result<(Shard, PutMode)> {
-        self.check_format().await?;
         let Some((bytes, version)) = self.read(&self.shard_path(id), META_LIMIT).await? else {
             return Ok((Shard::new(), PutMode::Create));
         };
@@ -202,6 +207,7 @@ impl RegionalStore {
     }
     pub async fn acquire(&self, key: &str) -> Result<i64> {
         let id = Self::shard_id(key)?;
+        self.check_format(true).await?;
         for _ in 0..32 {
             let (mut rows, mode) = self.shard(id).await?;
             if rows.len() == RECORDS && !rows.contains_key(key) {
@@ -230,7 +236,9 @@ impl RegionalStore {
         Ok(bytes)
     }
     pub async fn load(&self, key: &str) -> Result<Option<Head>> {
-        let (rows, _) = self.shard(Self::shard_id(key)?).await?;
+        let id = Self::shard_id(key)?;
+        self.check_format(false).await?;
+        let (rows, _) = self.shard(id).await?;
         match rows.get(key).filter(|r| r.revision > 0) {
             Some(r) => Ok(Some((r.revision, self.snapshot(&r.digest).await?, r.due))),
             None => Ok(None),
@@ -254,6 +262,7 @@ impl RegionalStore {
             .ok_or(Error::Invalid("revision exhausted"))?;
         let hash = digest(snapshot);
         let mut uploaded = false;
+        self.check_format(true).await?;
         for _ in 0..32 {
             let (mut rows, mode) = self.shard(id).await?;
             let Some(r) = rows.get_mut(key) else {
@@ -300,27 +309,50 @@ impl RegionalStore {
     }
     pub async fn due_keys(&self, now: i64) -> Result<Vec<String>> {
         let mut due = Vec::new();
-        self.check_format().await?;
+        self.check_format(false).await?;
         let prefix = self.prefix.child(FORMAT);
         let mut shards = self
             .store
             .list(Some(&prefix))
             .map(|item| async move {
-                let path = item?.location;
+                let meta = item?;
+                let path = meta.location;
                 let id = path
                     .filename()
                     .and_then(|name| u16::from_str_radix(name, 16).ok())
                     .filter(|&id| id < SHARDS && self.shard_path(id) == path)
                     .ok_or(Error::Invalid("invalid shard path"))?;
-                self.shard(id).await
+                let listed = UpdateVersion {
+                    e_tag: meta.e_tag,
+                    version: meta.version,
+                };
+                let cacheable = listed.e_tag.as_deref().is_some_and(|v| !v.is_empty())
+                    || listed.version.as_deref().is_some_and(|v| !v.is_empty());
+                if cacheable {
+                    if let Some((version, hints)) = self.alarms.lock().unwrap().get(&id) {
+                        if version == &listed {
+                            return Ok(hints.clone());
+                        }
+                    }
+                }
+                let (rows, mode) = self.shard(id).await?;
+                let hints = Arc::new(
+                    rows.into_iter()
+                        .filter_map(|(key, row)| row.due.map(|t| (t, key)))
+                        .collect::<Vec<_>>(),
+                );
+                // A concurrent replacement can make LIST and GET describe different bodies.
+                if cacheable && mode == PutMode::Update(listed.clone()) {
+                    self.alarms
+                        .lock()
+                        .unwrap()
+                        .insert(id, (listed, hints.clone()));
+                }
+                Ok::<_, Error>(hints)
             })
             .buffer_unordered(SCAN_CONCURRENCY);
-        while let Some((rows, _)) = shards.try_next().await? {
-            for (key, r) in rows {
-                if let Some(time) = r.due.filter(|t| *t <= now) {
-                    due.push((time, key));
-                }
-            }
+        while let Some(hints) = shards.try_next().await? {
+            due.extend(hints.iter().filter(|(time, _)| *time <= now).cloned());
         }
         due.sort_unstable();
         Ok(due.into_iter().map(|(_, key)| key).collect())
