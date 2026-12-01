@@ -304,3 +304,6 @@ impl Prepared {
 
 #[cfg(test)]
 mod tests;
+
+mod workspace;
+pub use workspace::*;

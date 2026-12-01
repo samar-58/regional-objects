@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 
@@ -30,6 +31,16 @@ fn accepted_command_with_lost_reply_is_recovered_without_replay() {
             (
                 "POST /toolbox/fixture-id/process/session".into(),
                 Some("{}".into()),
+            ),
+            (
+                format!("POST /toolbox/fixture-id/files/folder?path=%2Ftmp%2F{name}&mode=0700"),
+                Some(String::new()),
+            ),
+            (
+                format!(
+                    "POST /toolbox/fixture-id/files/upload-v2?path=%2Ftmp%2F{name}%2Finput.txt"
+                ),
+                Some(String::new()),
             ),
             (format!("POST {session}/exec"), None),
             (by_name.clone(), Some(sandbox.clone())),
@@ -70,10 +81,19 @@ fn accepted_command_with_lost_reply_is_recovered_without_replay() {
                 assert_eq!(b["ttlMinutes"], 5);
                 assert_eq!(b["networkBlockAll"], true);
             }
+            if expected.contains("/upload-v2") {
+                let multipart = String::from_utf8(body).unwrap();
+                assert!(multipart.contains("name=\"file\"") && multipart.contains("fixture data"));
+            }
             if let Some(data) = reply {
+                let status = if expected.contains("/folder?") {
+                    "201 Created"
+                } else {
+                    "200 OK"
+                };
                 write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{data}",
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{data}",
                     data.len()
                 )
                 .unwrap();
@@ -89,7 +109,12 @@ fn accepted_command_with_lost_reply_is_recovered_without_replay() {
     adapter.allocate(&execution).unwrap();
     let prepared = adapter.prepare(&execution).unwrap().unwrap();
     assert_eq!(prepared.sandbox_id(), "fixture-id");
-    assert_eq!(adapter.submit(prepared, "printf test"), Err(Error::Unknown));
+    let inputs =
+        Workspace::new(Files::from([("input.txt".into(), "fixture data".into())])).unwrap();
+    assert_eq!(
+        adapter.submit_workspace(prepared, "printf test", &inputs, &Default::default()),
+        Err(Error::Unknown)
+    );
     assert_eq!(
         adapter.lookup(&execution),
         Ok(Outcome::Finished {
@@ -101,4 +126,64 @@ fn accepted_command_with_lost_reply_is_recovered_without_replay() {
     assert_eq!(adapter.cleanup(&execution), Err(Error::Unknown));
     assert_eq!(adapter.absent(&execution), Ok(true));
     server.join().unwrap();
+}
+
+#[test]
+fn bounded_workspace_and_merge() {
+    for p in ["../a", "/a", ".git/config", "a//b", "a%2fb", "a\\b"] {
+        assert_eq!(
+            Workspace::new(Files::from([(p.into(), String::new())])),
+            Err(Error::Invalid)
+        );
+    }
+    let base = Workspace::new(Files::from([("a".into(), "old".into())])).unwrap();
+    let current = Workspace::new(Files::from([
+        ("a".into(), "local".into()),
+        ("é.txt".into(), "keep".into()),
+    ]))
+    .unwrap();
+    assert_ne!(base.manifest_digest(), current.manifest_digest());
+    let mut outputs = BTreeMap::from([
+        ("a".into(), Some("old".into())),
+        ("b".into(), Some("new".into())),
+    ]);
+    let merged = apply_delta(&base, &current, &outputs).unwrap();
+    assert_eq!(merged.files()["a"], "local");
+    assert_eq!(merged.files()["é.txt"], "keep");
+    assert_eq!(merged.files()["b"], "new");
+    outputs.insert("a".into(), None);
+    assert_eq!(
+        apply_delta(&base, &current, &outputs),
+        Err(MergeError::Conflicts(vec!["a".into()]))
+    );
+    assert!(!apply_delta(&base, &base, &outputs)
+        .unwrap()
+        .files()
+        .contains_key("a"));
+    assert_eq!(
+        Workspace::new(Files::from([("a".into(), "x".repeat(MAX_BYTES + 1))])),
+        Err(Error::TooLarge)
+    );
+}
+
+#[test]
+fn output_request_fails_before_network_access() {
+    let adapter = Daytona::new(HashMap::new()).unwrap();
+    let prepared = Prepared {
+        execution: Execution {
+            name: "unused".into(),
+            tenant: "unused".into(),
+        },
+        sandbox_id: "unused".into(),
+    };
+    let files = Workspace::new(Files::new()).unwrap();
+    assert_eq!(
+        adapter.submit_workspace(
+            prepared,
+            "true",
+            &files,
+            &std::collections::BTreeSet::from(["report.txt".into()])
+        ),
+        Err(Error::Denied)
+    );
 }
