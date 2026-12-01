@@ -1,13 +1,26 @@
 # Regional Objects
 
-A self-hostable durable object runtime under development in Rust. A named object can receive a message, commit a decision, sleep for days, and resume in its home region. The first two applications are an approval object and an agent session. Only the agent that requests shell execution needs a sandbox.
+Regional Objects runs named, durable Rust objects. Each object owns a SQLite database, accepts idempotent commands, and can wake on an alarm. The included approval object runs entirely on the host. The agent object can call a model and request a tenant-authorized sandbox. An idle agent needs no running VM.
 
-Start with the [architecture decision](docs/architecture.md). The [beta plan](docs/beta.md) defines the first implementation slice, failure drills and release criteria. The [research notes](docs/research.md) explain where existing platforms already cover the product hypothesis.
+## Try it locally
 
-## Run the recovery tests
+Install stable Rust and Python 3. Run the scripted demo from the repository root:
 
 ```sh
-cargo test --locked
+python3 ops/demo/smoke.py
 ```
 
-The root crate implements SQLite receipts, alarms and a local publication authority. Integration tests kill a worker process on either side of publication, recover from the last acknowledged revision, and reject a stale owner's write. Use the [local recovery instructions](ops/README.md) to back up and restore the authority. The performance figures in the beta plan are qualification targets.
+The demo builds the HTTP server and companion worker, submits an approval, runs an agent that writes and reads a file, kills both processes, and checks the original receipts after restart. It uses loopback, temporary storage and generated tenant credentials. The scripted model requires no account.
+
+```sh
+cargo test --workspace --all-features --locked
+```
+
+## Run a service
+
+- **Ingress.** The [HTTP server](crates/server/README.md) authenticates each caller, routes commands to tenant-scoped objects, and exposes inspection, cursor-based history and receipt lookup. A separate operator credential can reconcile uncertain work.
+- **Execution.** The [companion worker](crates/worker/README.md) discovers pending agents from published wake hints. The [agent contract](crates/agent/README.md) describes cancellation, host file tools and the durable tool-call ledger. Custom object handlers execute trusted Rust code.
+- **Storage.** Use the local SQLite authority for a single-machine deployment. The [regional backend](crates/regional-store/README.md) publishes checksummed object snapshots through conditional writes in S3-compatible storage. A client receives success only after publication. [Local backup and restore](ops/README.md) · [Regional backup and restore](ops/regional-backup/README.md)
+- **External compute.** The [Daytona adapter](crates/sandbox/README.md) gives each authorized execution a bounded lifetime and records the identity needed for reconciliation. A lost provider reply can leave the outcome unknown. Keep real-provider credentials out of the demo and enable a live adapter only after qualifying it in the target environment.
+
+The [architecture decision](docs/architecture.md) explains ownership and acknowledgment. The [qualification harness](qualification/README.md), [upgrade drill](ops/upgrade/README.md) and [beta gates](docs/beta.md) describe what is tested, under which workload, and which guarantees require deployment evidence.
