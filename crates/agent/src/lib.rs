@@ -1,0 +1,524 @@
+//! Deterministic per-object agent. The host owns transaction publication and I/O.
+use rusqlite::{OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+const MAX_RUNS: usize = 32;
+const MAX_CALLS: usize = 64; // Per run, including model requests.
+const MAX_FILES: usize = 64;
+const MAX_TEXT: usize = 4096;
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Command {
+    Start {
+        run_id: String,
+        prompt: String,
+    },
+    Cancel {
+        run_id: String,
+    },
+    Claim {
+        call_id: String,
+    },
+    ModelResult {
+        call_id: String,
+        text: String,
+        tools: Vec<Tool>,
+    },
+    SandboxResult {
+        call_id: String,
+        text: String,
+        exit_code: u8,
+    },
+    ResolveSandbox {
+        call_id: String,
+        actor: String,
+        reason: String,
+        text: String,
+        exit_code: u8,
+    },
+    MarkUnknown {
+        call_id: String,
+    },
+    Resolve {
+        call_id: String,
+        actor: String,
+        reason: String,
+        text: String,
+        tools: Vec<Tool>,
+    },
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Tool {
+    Exec { command: String },
+    WriteFile { path: String, content: String },
+    ReadFile { path: String },
+    DeleteFile { path: String },
+}
+
+impl Tool {
+    fn validate(&self) -> Result<(), String> {
+        let path = match self {
+            Self::Exec { command } => {
+                if command.trim().is_empty() {
+                    return Err("empty sandbox command".into());
+                }
+                return bounded(command, MAX_TEXT);
+            }
+            Self::WriteFile { path, content } => {
+                bounded(content, MAX_TEXT)?;
+                path
+            }
+            Self::ReadFile { path } | Self::DeleteFile { path } => path,
+        };
+        if path.len() > 240
+            || !path
+                .split('/')
+                .all(|segment| valid_name(segment, 64) && segment != "." && segment != "..")
+        {
+            return Err("invalid relative file key".into());
+        }
+        Ok(())
+    }
+
+    fn execute(&self, files: &mut BTreeMap<String, String>) -> Result<Value, String> {
+        Ok(match self {
+            Self::Exec { .. } => return Err("sandbox requires external dispatch".into()),
+            Self::WriteFile { path, content }
+                if files.len() < MAX_FILES || files.contains_key(path) =>
+            {
+                files.insert(path.clone(), content.clone());
+                json!({"ok":true})
+            }
+            Self::WriteFile { .. } => json!({"ok":false,"error":"file_limit"}),
+            Self::ReadFile { path } => match files.get(path) {
+                Some(content) => json!({"ok":true,"content":content}),
+                None => json!({"ok":false,"error":"missing_file"}),
+            },
+            Self::DeleteFile { path } => json!({"ok":true,"removed":files.remove(path).is_some()}),
+        })
+    }
+}
+
+fn bounded(s: &str, max: usize) -> Result<(), String> {
+    if s.len() <= max {
+        Ok(())
+    } else {
+        Err("text limit exceeded".into())
+    }
+}
+
+fn valid_name(s: &str, max: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+/// Fail closed for unknown operations. apply performs full argument validation.
+pub fn is_internal(cmd: &Value) -> bool {
+    !matches!(
+        cmd.get("op").and_then(Value::as_str),
+        Some("start" | "cancel")
+    )
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Active,
+    Pending,
+    Started,
+    Unknown,
+    Completed,
+    Cancelled,
+}
+use Status::*;
+
+#[derive(Serialize, Deserialize)]
+struct Run {
+    run_id: String,
+    status: Status,
+    transcript: Vec<Value>,
+}
+#[derive(Serialize, Deserialize)]
+struct Call {
+    call_id: String,
+    run_id: String,
+    kind: String,
+    status: Status,
+    tool: Option<Tool>,
+    result: Option<Value>,
+    resolution: Option<Value>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct State {
+    runs: Vec<Run>,
+    calls: Vec<Call>,
+    files: BTreeMap<String, String>,
+}
+
+impl State {
+    fn enqueue(&mut self, run: usize, tool: Option<Tool>) {
+        let id = &self.runs[run].run_id;
+        let ordinal = self.calls.iter().filter(|c| c.run_id == *id).count() + 1;
+        self.calls.push(Call {
+            call_id: format!("{id}:{ordinal}"),
+            run_id: id.clone(),
+            kind: match &tool {
+                Some(Tool::Exec { .. }) => "sandbox",
+                Some(_) => "tool",
+                None => "model",
+            }
+            .into(),
+            status: Pending,
+            tool,
+            result: None,
+            resolution: None,
+        });
+    }
+
+    fn run(&self, id: &str) -> Result<usize, String> {
+        self.runs
+            .iter()
+            .position(|r| r.run_id == id)
+            .ok_or_else(|| "unknown run".into())
+    }
+
+    fn call(&self, id: &str) -> Result<(usize, usize), String> {
+        let call = self
+            .calls
+            .iter()
+            .position(|c| c.call_id == id)
+            .ok_or("unknown call")?;
+        Ok((self.run(&self.calls[call].run_id)?, call))
+    }
+
+    fn start(&mut self, id: String, prompt: String) -> Result<Value, String> {
+        if !valid_name(&id, 64) {
+            return Err("invalid run_id".into());
+        }
+        bounded(&prompt, MAX_TEXT)?;
+        if let Ok(r) = self.run(&id) {
+            if self.runs[r].transcript[0]["text"] != prompt {
+                return Err("run_id conflict".into());
+            }
+            return Ok(json!({"run_id":id,"status":self.runs[r].status}));
+        }
+        if self.runs.len() >= MAX_RUNS {
+            return Err("run limit exceeded".into());
+        }
+        if self.runs.iter().any(|r| r.status == Active) {
+            return Err("another run is active".into());
+        }
+        self.runs.push(Run {
+            run_id: id.clone(),
+            status: Active,
+            transcript: vec![json!({"role":"user","text":prompt})],
+        });
+        self.enqueue(self.runs.len() - 1, None);
+        Ok(json!({"run_id":id,"status":"active"}))
+    }
+
+    fn claim(&mut self, id: String) -> Result<Value, String> {
+        let (r, c) = self.call(&id)?;
+        let run_id = self.runs[r].run_id.clone();
+        if self.runs[r].status != Active
+            || self.calls[c].status != Pending
+            || self.calls[..c]
+                .iter()
+                .any(|x| x.run_id == run_id && x.status != Completed)
+        {
+            return Ok(json!({"claimed":false}));
+        }
+        if let Some(Tool::Exec { command }) = &self.calls[c].tool {
+            let receipt = json!({"claimed":true,"kind":"sandbox","call_id":id,"run_id":run_id,"command":command});
+            self.calls[c].status = Started;
+            return Ok(receipt);
+        }
+        if let Some(tool) = &self.calls[c].tool {
+            let result = tool.execute(&mut self.files)?;
+            self.complete_tool(r, c, &result);
+            Ok(json!({"claimed":true,"run_id":run_id,"call_id":id,"kind":"tool","result":result}))
+        } else {
+            self.calls[c].status = Started;
+            Ok(
+                json!({"claimed":true,"run_id":run_id,"call_id":id,"kind":"model","transcript":self.runs[r].transcript}),
+            )
+        }
+    }
+
+    fn complete_tool(&mut self, r: usize, c: usize, result: &Value) {
+        self.calls[c].result = Some(result.clone());
+        self.calls[c].status = Completed;
+        if self.runs[r].status != Active {
+            return;
+        }
+        self.runs[r]
+            .transcript
+            .push(json!({"role":"tool","call_id":self.calls[c].call_id,"result":result}));
+        if !self
+            .calls
+            .iter()
+            .any(|x| x.run_id == self.runs[r].run_id && x.status == Pending)
+        {
+            self.enqueue(r, None);
+        }
+    }
+
+    fn finish_sandbox(
+        &mut self,
+        id: String,
+        text: String,
+        exit_code: u8,
+        audit: Option<Value>,
+    ) -> Result<Value, String> {
+        let (r, c) = self.call(&id)?;
+        if self.calls[c].kind != "sandbox" {
+            return Err("expected sandbox call".into());
+        }
+        let expected = if audit.is_some() { Unknown } else { Started };
+        if self.calls[c].status != expected {
+            return Ok(json!({"accepted":false,"status":self.calls[c].status}));
+        }
+        bounded(&text, MAX_TEXT)?;
+        self.calls[c].resolution = audit;
+        self.complete_tool(
+            r,
+            c,
+            &json!({"ok":exit_code==0,"text":text,"exit_code":exit_code}),
+        );
+        Ok(json!({"accepted":true,"status":"completed"}))
+    }
+
+    fn finish(
+        &mut self,
+        id: String,
+        text: String,
+        tools: Vec<Tool>,
+        resolution: Option<Value>,
+    ) -> Result<Value, String> {
+        let (r, c) = self.call(&id)?;
+        if self.calls[c].tool.is_some() {
+            return Err("expected model call".into());
+        }
+        let expected = if resolution.is_some() {
+            Unknown
+        } else {
+            Started
+        };
+        if self.calls[c].status != expected || self.runs[r].status != Active {
+            return Ok(json!({"accepted":false,"status":self.calls[c].status}));
+        }
+        bounded(&text, MAX_TEXT)?;
+        if tools.len() > 8 {
+            return Err("tool batch limit exceeded".into());
+        }
+        for t in &tools {
+            t.validate()?;
+        }
+        let run_id = &self.runs[r].run_id;
+        let count = self.calls.iter().filter(|x| x.run_id == *run_id).count();
+        if !tools.is_empty() && count + tools.len() + 1 > MAX_CALLS {
+            return Err("run call limit exceeded".into());
+        }
+        let intents: Vec<_> = tools
+            .iter()
+            .enumerate()
+            .map(|(i, t)| json!({"call_id":format!("{}:{}",run_id,count+i+1),"tool":t}))
+            .collect();
+        let message = json!({"role":"assistant","call_id":id,"text":text,"tools":intents});
+        self.calls[c].status = Completed;
+        self.calls[c].result = Some(message.clone());
+        self.calls[c].resolution = resolution;
+        self.runs[r].transcript.push(message);
+        if tools.is_empty() {
+            self.runs[r].status = Completed
+        }
+        for tool in tools {
+            self.enqueue(r, Some(tool));
+        }
+        Ok(json!({"accepted":true,"status":"completed"}))
+    }
+
+    fn transition(&mut self, cmd: Command) -> Result<Value, String> {
+        match cmd {
+            Command::Start { run_id, prompt } => self.start(run_id, prompt),
+            Command::Cancel { run_id } => {
+                let r = self.run(&run_id)?;
+                if self.runs[r].status == Active {
+                    self.runs[r].status = Cancelled;
+                    for c in self.calls.iter_mut().filter(|c| c.run_id == run_id) {
+                        if c.status == Pending {
+                            c.status = Cancelled
+                        }
+                        if c.status == Started {
+                            c.status = Unknown
+                        }
+                    }
+                }
+                Ok(json!({"run_id":run_id,"status":self.runs[r].status}))
+            }
+            Command::Claim { call_id } => self.claim(call_id),
+            Command::ModelResult {
+                call_id,
+                text,
+                tools,
+            } => self.finish(call_id, text, tools, None),
+            Command::SandboxResult {
+                call_id,
+                text,
+                exit_code,
+            } => self.finish_sandbox(call_id, text, exit_code, None),
+            Command::ResolveSandbox {
+                call_id,
+                actor,
+                reason,
+                text,
+                exit_code,
+            } => self.finish_sandbox(call_id, text, exit_code, Some(audit(actor, reason)?)),
+            Command::MarkUnknown { call_id } => {
+                let (_, c) = self.call(&call_id)?;
+                if self.calls[c].status == Started {
+                    self.calls[c].status = Unknown
+                }
+                Ok(json!({"status":self.calls[c].status}))
+            }
+            Command::Resolve {
+                call_id,
+                actor,
+                reason,
+                text,
+                tools,
+            } => {
+                let audit = audit(actor, reason)?;
+                let (r, c) = self.call(&call_id)?;
+                if self.calls[c].kind != "model" {
+                    return Err("expected model call".into());
+                }
+                if self.calls[c].status == Unknown && self.runs[r].status == Cancelled {
+                    bounded(&text, MAX_TEXT)?;
+                    if !tools.is_empty() {
+                        return Err("cancelled resolution requires empty tools".into());
+                    }
+                    self.calls[c].resolution = Some(audit);
+                    self.calls[c].result = Some(json!({"text":text}));
+                    self.calls[c].status = Completed;
+                    return Ok(json!({"accepted":true,"status":"completed"}));
+                }
+                self.finish(call_id, text, tools, Some(audit))
+            }
+        }
+    }
+}
+
+fn audit(actor: String, reason: String) -> Result<Value, String> {
+    if !valid_name(&actor, 64) || reason.trim().is_empty() {
+        return Err("resolution requires actor and reason".into());
+    }
+    bounded(&reason, 1024)?;
+    Ok(json!({"actor":actor,"reason":reason}))
+}
+
+fn error(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+fn load(tx: &Transaction) -> Result<State, String> {
+    let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='regional_agent')",[],|row|row.get(0)).map_err(error)?;
+    if !exists {
+        return Ok(State::default());
+    }
+    let data: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT version, body FROM regional_agent WHERE id=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(error)?;
+    match data {
+        Some((1, body)) => serde_json::from_str(&body).map_err(error),
+        Some((_, _)) => Err("unsupported regional agent version".into()),
+        None => Err("missing regional agent record".into()),
+    }
+}
+
+pub fn apply(tx: &Transaction, cmd: &Value) -> Result<Value, String> {
+    let command = Command::deserialize(cmd).map_err(error)?;
+    let mut state = load(tx)?;
+    let result = state.transition(command)?;
+    let body = serde_json::to_string(&state).map_err(error)?;
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS regional_agent(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, body TEXT NOT NULL) STRICT").map_err(error)?;
+    tx.execute("INSERT INTO regional_agent VALUES(1,1,?1) ON CONFLICT(id) DO UPDATE SET body=excluded.body",[body]).map_err(error)?;
+    Ok(result)
+}
+
+pub fn inspect(tx: &Transaction) -> Result<Value, String> {
+    let mut state = serde_json::to_value(load(tx)?).map_err(error)?;
+    state["version"] = json!(1);
+    Ok(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_quota_allows_replacement_and_reuse_after_delete() {
+        let mut files = BTreeMap::new();
+        let write = |id: usize| Tool::WriteFile {
+            path: id.to_string(),
+            content: "value".into(),
+        };
+        for i in 0..MAX_FILES {
+            assert_eq!(write(i).execute(&mut files).unwrap(), json!({"ok":true}));
+        }
+        assert_eq!(write(0).execute(&mut files).unwrap()["ok"], true);
+        assert_eq!(
+            write(MAX_FILES).execute(&mut files).unwrap()["error"],
+            "file_limit"
+        );
+        let delete = Tool::DeleteFile { path: "0".into() };
+        assert_eq!(delete.execute(&mut files).unwrap()["removed"], true);
+        assert_eq!(write(MAX_FILES).execute(&mut files).unwrap()["ok"], true);
+    }
+
+    #[test]
+    fn exhausted_run_can_finish_without_new_tools() {
+        let mut s = State::default();
+        s.start("r".into(), "prompt".into()).unwrap();
+        for round in 0..31 {
+            let model = format!("r:{}", round * 2 + 1);
+            s.claim(model.clone()).unwrap();
+            s.finish(
+                model,
+                "read".into(),
+                vec![Tool::ReadFile { path: "a".into() }],
+                None,
+            )
+            .unwrap();
+            s.claim(format!("r:{}", round * 2 + 2)).unwrap();
+        }
+        s.claim("r:63".into()).unwrap();
+        assert!(s
+            .finish(
+                "r:63".into(),
+                "read".into(),
+                vec![Tool::ReadFile { path: "a".into() }],
+                None
+            )
+            .is_err());
+        assert_eq!(s.calls.len(), 63);
+        assert_eq!(
+            s.finish("r:63".into(), "done".into(), vec![], None)
+                .unwrap()["accepted"],
+            true
+        );
+    }
+}

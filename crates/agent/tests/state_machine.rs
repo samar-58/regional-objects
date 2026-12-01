@@ -1,0 +1,221 @@
+use regional_agent::{apply, inspect, is_internal};
+use rusqlite::{Connection, TransactionBehavior};
+use serde_json::{json, Value};
+use std::{
+    sync::{Arc, Barrier},
+    thread,
+};
+use tempfile::tempdir;
+
+fn send(db: &mut Connection, v: Value) -> Value {
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    let res = apply(&tx, &v).unwrap();
+    tx.commit().unwrap();
+    res
+}
+fn state(db: &mut Connection) -> Value {
+    inspect(&db.transaction().unwrap()).unwrap()
+}
+fn start(db: &mut Connection) {
+    send(db, json!({"op":"start","run_id":"r","prompt":"work"}));
+}
+fn claim(id: &str) -> Value {
+    json!({"op":"claim","call_id":id})
+}
+fn answer(tools: Value) -> Value {
+    json!({"op":"model_result","call_id":"r:1","text":"ok","tools":tools})
+}
+
+#[test]
+fn committed_claim_survives_lost_reply_and_concurrent_takeover() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("agent.db");
+    start(&mut Connection::open(&path).unwrap());
+    let gate = Arc::new(Barrier::new(2));
+    let racers: Vec<_> = (0..2)
+        .map(|_| {
+            let gate = gate.clone();
+            let path = path.clone();
+            thread::spawn(move || {
+                let mut db = Connection::open(path).unwrap();
+                gate.wait();
+                send(&mut db, claim("r:1"))["claimed"] == true
+            })
+        })
+        .collect();
+    assert_eq!(
+        racers
+            .into_iter()
+            .map(|t| t.join().unwrap() as u8)
+            .sum::<u8>(),
+        1
+    );
+    let mut db = Connection::open(&path).unwrap();
+    assert_eq!(send(&mut db, claim("r:1")), json!({"claimed":false}));
+    send(&mut db, json!({"op":"mark_unknown","call_id":"r:1"}));
+    assert_eq!(send(&mut db, answer(json!([])))["accepted"], false);
+    let resolve = json!({"op":"resolve","call_id":"r:1","actor":"operator","reason":"confirmed upstream","text":"confirmed","tools":[]});
+    assert!(is_internal(&resolve));
+    assert_eq!(send(&mut db, resolve.clone())["accepted"], true);
+    assert_eq!(send(&mut db, resolve)["accepted"], false);
+    let final_state = state(&mut db);
+    assert_eq!(final_state["runs"][0]["status"], "completed");
+    assert_eq!(final_state["calls"][0]["resolution"]["actor"], "operator");
+    assert_eq!(
+        final_state["runs"][0]["transcript"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn cancelling_from_another_connection_suppresses_later_tool() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("agent.db");
+    let mut db = Connection::open(&path).unwrap();
+    start(&mut db);
+    send(&mut db, claim("r:1"));
+    let reply = answer(
+        json!([{"op":"write_file","path":"docs/a","content":"hello"},{"op":"delete_file","path":"docs/a"}]),
+    );
+    assert_eq!(send(&mut db, reply.clone())["accepted"], true);
+    assert_eq!(send(&mut db, reply)["accepted"], false);
+    assert_eq!(send(&mut db, claim("r:3"))["claimed"], false);
+    {
+        let tx = db.transaction().unwrap();
+        apply(&tx, &claim("r:2")).unwrap();
+        assert_eq!(inspect(&tx).unwrap()["files"]["docs/a"], "hello");
+    }
+    assert_eq!(state(&mut db)["files"], json!({}));
+    assert_eq!(state(&mut db)["calls"][1]["status"], "pending");
+    assert_eq!(send(&mut db, claim("r:2"))["kind"], "tool");
+    send(
+        &mut Connection::open(path).unwrap(),
+        json!({"op":"cancel","run_id":"r"}),
+    );
+    assert_eq!(send(&mut db, claim("r:3"))["claimed"], false);
+    assert_eq!(state(&mut db)["files"]["docs/a"], "hello");
+}
+
+#[test]
+fn strict_validation_isolation_and_versions() {
+    let mut db = Connection::open_in_memory().unwrap();
+    let mut other = Connection::open_in_memory().unwrap();
+    assert_eq!(
+        state(&mut other),
+        json!({"version":1,"runs":[],"calls":[],"files":{}})
+    );
+    assert_eq!(
+        other
+            .query_row("SELECT count(*) FROM sqlite_schema", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    start(&mut db);
+    send(&mut db, claim("r:1"));
+    for cmd in [
+        answer(json!([{"op":"read_file","path":"../secret"}])),
+        answer(json!([{"op":"read_file","path":"a","tenant":"other"}])),
+        answer(json!([{"op":"read_file","path":12}])),
+        answer(json!([{"op":"read_url","path":"a"}])),
+        answer(json!([{"op":"write_file","path":"a","content":"a".repeat(4097)}])),
+        json!({"op":"start","run_id":"r","prompt":"changed"}),
+        json!({"op":"cancel","run_id":"r","other":true}),
+    ] {
+        let tx = db.transaction().unwrap();
+        assert!(apply(&tx, &cmd).is_err());
+        tx.commit().unwrap();
+    }
+    assert_eq!(state(&mut db)["calls"].as_array().unwrap().len(), 1);
+    assert!(is_internal(&json!({"op":"new_privileged_op"})));
+    assert!(!is_internal(&json!({"op":"start"})));
+    start(&mut other);
+    assert_eq!(state(&mut other)["calls"][0]["status"], "pending");
+    db.execute("UPDATE regional_agent SET version=2", [])
+        .unwrap();
+    let tx = db.transaction().unwrap();
+    assert!(inspect(&tx).is_err());
+    assert!(apply(&tx, &claim("r:1")).is_err());
+}
+
+#[test]
+fn sandbox_uncertainty_resolution_and_followup_order() {
+    let mut db = Connection::open_in_memory().unwrap();
+    start(&mut db);
+    send(&mut db, claim("r:1"));
+    send(
+        &mut db,
+        answer(json!([{"op":"exec","command":"job"},{"op":"read_file","path":"absent"}])),
+    );
+    assert_eq!(
+        send(&mut db, claim("r:2")),
+        json!({"claimed":true,"kind":"sandbox","call_id":"r:2","run_id":"r","command":"job"})
+    );
+    send(&mut db, json!({"op":"mark_unknown","call_id":"r:2"}));
+    assert_eq!(send(&mut db, claim("r:2"))["claimed"], false);
+    assert_eq!(send(&mut db, claim("r:3"))["claimed"], false);
+    let late = json!({"op":"sandbox_result","call_id":"r:2","exit_code":7,"text":"failed"});
+    assert_eq!(send(&mut db, late.clone())["accepted"], false);
+    let resolve = json!({"op":"resolve_sandbox","call_id":"r:2","exit_code":7,"text":"failed","actor":"operator","reason":"provider log"});
+    assert_eq!(send(&mut db, resolve)["accepted"], true);
+    assert_eq!(send(&mut db, late)["accepted"], false);
+    assert_eq!(
+        send(&mut db, claim("r:3"))["result"]["error"],
+        "missing_file"
+    );
+    let next = send(&mut db, claim("r:4"));
+    assert_eq!(next["transcript"][2]["result"]["exit_code"], 7);
+    send(&mut db, json!({"op":"cancel","run_id":"r"}));
+    assert_eq!(
+        send(
+            &mut db,
+            json!({"op":"model_result","call_id":"r:4","text":"late","tools":[]})
+        )["accepted"],
+        false
+    );
+    send(
+        &mut db,
+        json!({"op":"resolve","call_id":"r:4","actor":"operator","reason":"review","text":"confirmed","tools":[]}),
+    );
+    let s = state(&mut db);
+    assert_eq!(s["runs"][0]["status"], "cancelled");
+    assert_eq!(s["runs"][0]["transcript"], next["transcript"]);
+}
+
+#[test]
+fn sandbox_completion_then_cancellation_of_a_second_sandbox() {
+    let mut db = Connection::open_in_memory().unwrap();
+    start(&mut db);
+    send(&mut db, claim("r:1"));
+    send(
+        &mut db,
+        answer(json!([{"op":"exec","command":"first"},{"op":"exec","command":"second"}])),
+    );
+    send(&mut db, claim("r:2"));
+    let result = json!({"op":"sandbox_result","call_id":"r:2","exit_code":0,"text":"finished"});
+    assert_eq!(send(&mut db, result.clone())["accepted"], true);
+    assert_eq!(send(&mut db, result)["accepted"], false);
+    send(&mut db, claim("r:3"));
+    send(&mut db, json!({"op":"cancel","run_id":"r"}));
+    let transcript = state(&mut db)["runs"][0]["transcript"].clone();
+    assert_eq!(
+        send(
+            &mut db,
+            json!({"op":"sandbox_result","call_id":"r:3","exit_code":0,"text":"late"})
+        )["accepted"],
+        false
+    );
+    send(
+        &mut db,
+        json!({"op":"resolve_sandbox","call_id":"r:3","exit_code":0,"text":"finished","actor":"operator","reason":"provider receipt"}),
+    );
+    let s = state(&mut db);
+    assert_eq!(s["runs"][0]["transcript"], transcript);
+    assert_eq!(s["calls"].as_array().unwrap().len(), 3);
+    assert_eq!(s["calls"][2]["resolution"]["actor"], "operator");
+}
