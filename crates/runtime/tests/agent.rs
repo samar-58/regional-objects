@@ -63,3 +63,27 @@ fn agent_rejection_is_structured() {
     let e = rt.send(KEY, "x", json!({"op": "nonsense"})).unwrap_err();
     assert_eq!(e.status(), 422);
 }
+
+#[test]
+fn pending_sibling_wakes_only_after_uncertain_effect_is_resolved() {
+    let dir = tempdir().unwrap();
+    let rt = Runtime::open_worker(&dir.path().join("a.sqlite"), Config::default()).unwrap();
+    for (id, cmd) in [
+        ("start", json!({"op":"start","run_id":"r","prompt":"work"})),
+        ("model", json!({"op":"claim","call_id":"r:1"})),
+        (
+            "reply",
+            json!({"op":"model_result","call_id":"r:1","text":"","tools":[{"op":"exec","command":"echo ok"},{"op":"read_file","path":"result"}]}),
+        ),
+        ("exec", json!({"op":"claim","call_id":"r:2"})),
+        ("lost", json!({"op":"mark_unknown","call_id":"r:2"})),
+    ] {
+        rt.send(KEY, id, cmd).unwrap();
+    }
+    assert!(rt.ready_agents(0).unwrap().is_empty());
+    rt.send(KEY, "resolve", json!({"op":"resolve_sandbox","call_id":"r:2","actor":"ops","reason":"verified","text":"ok","exit_code":0})).unwrap();
+    assert_eq!(
+        rt.wake_state(KEY).unwrap().unwrap()["pending"]["claimable"],
+        json!(["r:3"])
+    );
+}

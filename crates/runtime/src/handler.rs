@@ -1,6 +1,6 @@
 //! Trusted handler SDK and type registry.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rusqlite::Transaction;
@@ -166,7 +166,7 @@ impl AgentHandler {
 /// Readiness summary from an agent inspect view; `None` when nothing is
 /// claimable.
 pub fn agent_readiness(view: &Value, cleanup: bool) -> Option<Value> {
-    let active: Vec<&str> = view["runs"]
+    let mut active: BTreeSet<&str> = view["runs"]
         .as_array()
         .into_iter()
         .flatten()
@@ -178,10 +178,13 @@ pub fn agent_readiness(view: &Value, cleanup: bool) -> Option<Value> {
     let mut unknown = Vec::new();
     for c in view["calls"].as_array().into_iter().flatten() {
         let id = c["call_id"].clone();
+        if c["status"] == "completed" {
+            continue;
+        }
+        // Claims run in ledger order. An unresolved predecessor parks only its own run.
+        let first = c["run_id"].as_str().is_some_and(|run| active.remove(run));
         match c["status"].as_str() {
-            Some("pending") if c["run_id"].as_str().is_some_and(|r| active.contains(&r)) => {
-                claimable.push(id)
-            }
+            Some("pending") if first => claimable.push(id),
             Some("started") => started.push(id),
             Some("unknown") => unknown.push(id),
             _ => {}
