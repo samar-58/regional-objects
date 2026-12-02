@@ -76,7 +76,7 @@ class Fixture(BaseHTTPRequestHandler):
         elif (method, path) == ("GET", session + "/" + name + "/command/cmd1/logs"):
             return self.respond(200, b"fixture result")
         elif (method, path) == ("DELETE", "/sandbox/id"):
-            check(f.visible and not f.deleted, "premature or duplicate deletion")
+            check((f.visible or f.cancelled) and not f.deleted, "premature or duplicate deletion")
             f.deleted = True
         else:
             raise ValueError("unexpected provider route")
@@ -107,12 +107,13 @@ def certs(d):
     return ctx
 
 
-def drill(d, target):
+def drill(d, target, cancel=False):
     with ExitStack() as stack:
         fixture = HTTPServer(("127.0.0.1", 0), Fixture)
         stack.callback(fixture.server_close)
         fixture.socket = certs(d).wrap_socket(fixture.socket, server_side=True)
         fixture.sandbox = {}
+        fixture.cancelled = False
         fixture.token = secrets.token_hex(32)
         fixture.visible = fixture.absent = fixture.deleted = False
         fixture.submissions = fixture.uploads = fixture.lookups = 0
@@ -153,6 +154,18 @@ def drill(d, target):
         wait("durable ambiguous outcome", lambda: fixture.lookups and call().get("status") == "unknown")
         w.terminate()
         smoke.require(w.wait(timeout=15) == 0, "worker failed to drain")
+        if cancel:
+            smoke.send(port, tenant, smoke.AGENT, "cancel-exec", dict(op="cancel", run_id="exec"))
+            fixture.cancelled = True
+            lookups = fixture.lookups
+            w = worker()
+            wait("cancelled sandbox deletion", lambda: fixture.absent and not call()["cleanup_pending"])
+            run = next(r for r in state()["runs"] if r["run_id"] == "exec")
+            smoke.require(run["status"] == "cancelled" and call()["status"] == "unknown"
+                          and fixture.deleted and fixture.submissions == 1 and fixture.lookups == lookups,
+                          "cancelled execution was reconciled or dispatched again")
+            print("PASS cancelled sandbox deleted while its command outcome remained unknown.")
+            return
         fixture.visible = True
         w = worker()
         wait("audited recovery and cleanup", lambda: call().get("status") == "completed" and not call()["cleanup_pending"])
@@ -172,5 +185,6 @@ if __name__ == "__main__":
                              (Path(__file__).with_name("Cargo.toml"), "sandbox-drill-worker")]:
         subprocess.run(["cargo", "build", "--locked", "--offline", "--manifest-path", manifest,
                         "--target-dir", target, "--bin", binary], check=True)
-    with tempfile.TemporaryDirectory() as directory:
-        drill(Path(directory), target/"debug")
+    for cancel in (False, True):
+        with tempfile.TemporaryDirectory() as directory:
+            drill(Path(directory), target/"debug", cancel)
