@@ -156,6 +156,8 @@ struct Entry {
     #[serde(default)]
     operator: bool,
     actor: Option<String>,
+    #[serde(default)]
+    external_tools: bool,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -200,6 +202,7 @@ struct Credential {
     tenant: Arc<Tenant>,
     operator: bool,
     actor: Option<String>,
+    external_tools: bool,
 }
 pub(crate) struct App {
     limits: Limits,
@@ -278,6 +281,7 @@ impl App {
                 tenant,
                 operator: e.operator,
                 actor: e.actor,
+                external_tools: e.external_tools,
             });
         }
         Ok(Arc::new(Self {
@@ -301,6 +305,7 @@ pub(crate) struct Access {
     pub(crate) tenant: Arc<Tenant>,
     pub(crate) operator: bool,
     actor: Option<String>,
+    external_tools: bool,
 }
 
 async fn admit(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Api<Response> {
@@ -381,6 +386,7 @@ async fn admit(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Api
         tenant: c.tenant.clone(),
         operator: c.operator,
         actor: c.actor.clone(),
+        external_tools: c.external_tools,
     });
     app.admitted.fetch_add(1, Ordering::Relaxed);
     tokio::time::timeout(Duration::from_secs(30), next.run(req))
@@ -444,6 +450,9 @@ async fn send(
     let key = key(&a, &kind, &name)?;
     if !valid(&body.event_id) || !body.command.is_object() {
         return Err(ApiError::bad_request("invalid event_id or command"));
+    }
+    if kind == "agent" && body.command["op"] == "run_tools" && !a.external_tools {
+        return Err(ApiError::forbidden("credential lacks external tool access"));
     }
     if kind == "agent" && regional_agent::is_internal(&body.command) {
         return Err(ApiError::forbidden(

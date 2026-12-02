@@ -5,6 +5,8 @@ edition = "2021"
 publish = false
 
 [dependencies]
+regional-agent = { path = "../agent" }
+libc = "0.2"
 agent-driver = { path = "../driver" }
 regional-runtime = { path = "../runtime" }
 regional-sandbox = { path = "../sandbox" }

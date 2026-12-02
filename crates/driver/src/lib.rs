@@ -80,10 +80,31 @@ pub trait Sandbox {
     ) -> Result<(String, i32)>;
 }
 
+/// An offline shell returns a patch derived from the inspected workspace.
+pub struct ShellResult {
+    pub text: String,
+    pub exit_code: u8,
+    pub base_digest: String,
+    pub changes: std::collections::BTreeMap<String, Option<String>>,
+}
+pub trait WorkspaceShell {
+    fn execute(
+        &mut self,
+        command: &str,
+        files: &Value,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<ShellResult>;
+}
+
+enum Executor {
+    Remote(Box<dyn Sandbox>),
+    Workspace(Box<dyn WorkspaceShell>),
+}
+
 pub struct Driver<R, M> {
     pub runtime: R,
     pub model: M,
-    sandbox: Option<Box<dyn Sandbox>>,
+    sandbox: Option<Executor>,
     max_requests: usize,
     max_sandbox_calls: usize,
     timeout: Duration,
@@ -179,7 +200,11 @@ impl<R: Runtime, M: Model> Driver<R, M> {
         self
     }
     pub fn with_sandbox(mut self, sandbox: impl Sandbox + 'static) -> Self {
-        self.sandbox = Some(Box::new(sandbox));
+        self.sandbox = Some(Executor::Remote(Box::new(sandbox)));
+        self
+    }
+    pub fn with_workspace_shell(mut self, shell: impl WorkspaceShell + 'static) -> Self {
+        self.sandbox = Some(Executor::Workspace(Box::new(shell)));
         self
     }
     pub fn mark_unknown(&mut self, id: &str) -> Result<Receipt> {
@@ -326,13 +351,25 @@ impl<R: Runtime, M: Model> Driver<R, M> {
             else {
                 return uncertain(runtime, id, "missing sandbox command or capability");
             };
-            match sandbox.execute(id, command, &mut stop) {
-                Ok((text, code)) if text.len() <= 4096 && u8::try_from(code).is_ok() => Ok((
-                    json!({"op":"sandbox_result","call_id":id,"text":text,"exit_code":code}),
-                    Step::Sandbox,
-                )),
-                Ok(_) => Err("invalid sandbox result"),
-                Err(_) => Err("sandbox execution failed"),
+            match sandbox {
+                Executor::Workspace(shell) => shell
+                    .execute(command, &state["files"], &mut stop)
+                    .map(|r| {
+                        (
+                            json!({"op":"workspace_result","call_id":id,"text":r.text,
+                        "exit_code":r.exit_code,"base_digest":r.base_digest,"changes":r.changes}),
+                            Step::Sandbox,
+                        )
+                    })
+                    .map_err(|_| "workspace execution failed"),
+                Executor::Remote(sandbox) => match sandbox.execute(id, command, &mut stop) {
+                    Ok((text, code)) if text.len() <= 4096 && u8::try_from(code).is_ok() => Ok((
+                        json!({"op":"sandbox_result","call_id":id,"text":text,"exit_code":code}),
+                        Step::Sandbox,
+                    )),
+                    Ok(_) => Err("invalid sandbox result"),
+                    Err(_) => Err("sandbox execution failed"),
+                },
             }
         } else {
             match self.model.complete(&claim["transcript"], &mut stop) {

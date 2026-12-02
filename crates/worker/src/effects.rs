@@ -24,6 +24,7 @@ impl Model for Models {
 }
 
 pub enum Mode {
+    External,
     Demo,
     #[cfg(feature = "http-model")]
     Http(std::collections::HashMap<String, Provider>),
@@ -87,6 +88,7 @@ impl Mode {
     pub fn load() -> Result<Self> {
         let config = env::var_os("REGIONAL_MODEL_CONFIG");
         match env::var("REGIONAL_MODEL").as_deref() {
+            Ok("external") if config.is_none() => Ok(Self::External),
             Ok("scripted") if config.is_none() => Ok(Self::Demo),
             Ok("scripted") => Err("REGIONAL_MODEL_CONFIG requires REGIONAL_MODEL=http".into()),
             #[cfg(feature = "http-model")]
@@ -145,7 +147,7 @@ impl Mode {
                 Self::http(providers)
             }
             _ => Err(
-                "set REGIONAL_MODEL=scripted or configure the http-model feature and provider"
+                "set REGIONAL_MODEL=external or scripted, or configure the http-model feature and provider"
                     .into(),
             ),
         }
@@ -183,6 +185,7 @@ impl Mode {
     /// model capability: its runs must be cancelled, never dispatched.
     pub fn capability(&self, _tenant: &str) -> Option<Capability> {
         match self {
+            Self::External => None,
             Self::Demo => Some(Capability {
                 max_requests: DEFAULT_MAX_REQUESTS,
                 max_sandbox_calls: None,
@@ -199,6 +202,7 @@ impl Mode {
         Ok(Models {
             shutdown: Default::default(),
             inner: match self {
+                Self::External => Box::new(agent_driver::Scripted::new(vec![])?),
                 Self::Demo => Box::new(agent_driver::Provider(
                     |t: &Value, stop: &mut dyn FnMut() -> bool| {
                         if stop() {

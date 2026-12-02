@@ -1,0 +1,36 @@
+#!/bin/sh
+# Fetch and verify pinned inputs, then run the selected guest under the Node
+# permission model: reads limited to this directory, guest-shell (its installed unkernel)
+# and the cache; no host writes, child processes, workers, WASI or addons.
+# With --live [prompt], read the host credential from ANTHROPIC_API_KEY or stdin.
+set -eu
+here="$(cd "$(dirname "$0")" && pwd -P)"
+shell="$(cd "$here/../../guest-shell" && pwd -P)"
+cache="${GUEST_CLI_CACHE:-$(node -p 'require("os").tmpdir()')/regional-guest-cli}"
+env -i PATH="$PATH" GUEST_CLI_CACHE="$cache" node "$here/prepare.mjs" >&2
+cache="$(cd "$cache" && pwd -P)"
+# Node versions with a network permission gate require an explicit host grant.
+net_flag=
+if [ "${1:-}" = "--live" ] && node -p 'process.allowedNodeEnvironmentFlags.has("--allow-net")' | grep -qx true; then
+  net_flag=--allow-net
+fi
+run_guest() {
+  env -i GUEST_CLI_CACHE="$cache" PATH="$PATH" node \
+  --experimental-wasm-jspi \
+  --disable-warning=ExperimentalWarning \
+  --permission ${net_flag:+"$net_flag"} \
+  --allow-fs-read="$here" --allow-fs-read="$shell" --allow-fs-read="$cache" \
+  "$here/run.mjs" "$@"
+}
+if [ "${1:-}" = "--live" ]; then
+  if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
+    printf '%s' "$ANTHROPIC_API_KEY" | run_guest "$@"
+  elif [ -t 0 ]; then
+    echo 'Set ANTHROPIC_API_KEY on the host or supply the key on stdin.' >&2
+    exit 2
+  else
+    run_guest "$@"
+  fi
+else
+  run_guest "$@"
+fi

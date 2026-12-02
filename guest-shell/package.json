@@ -1,0 +1,19 @@
+{
+  "name": "regional-guest-shell",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Opt-in offline Unkernel guest shell runner: one disposable Node process per invocation.",
+  "type": "module",
+  "engines": {
+    "node": ">=24.6.0"
+  },
+  "bin": {
+    "regional-guest-shell": "./bin/guest-shell"
+  },
+  "scripts": {
+    "test": "node --test --test-concurrency=1 test/*.test.mjs"
+  },
+  "dependencies": {
+    "unkernel": "0.3.0-261130-3ef745b"
+  }
+}

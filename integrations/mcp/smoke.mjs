@@ -1,0 +1,41 @@
+import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+
+const client = new Client({ name: "external-agent-smoke", version: "1" });
+const env = Object.fromEntries(["REGIONAL_TOKEN", "REGIONAL_URL", "REGIONAL_OBJECT"].map(k => [k,process.env[k]]));
+await client.connect(new StdioClientTransport({
+  command: process.execPath, args: [fileURLToPath(new URL("server.mjs", import.meta.url))], env,
+}));
+async function call(name, args) {
+  const result = await client.callTool({ name, arguments: args });
+  assert.ok(!result.isError, result.content[0]?.text);
+  return JSON.parse(result.content[0].text);
+}
+try {
+  assert.deepEqual((await client.listTools()).tools.map(t => t.name).sort(), ["regional_run","regional_status"]);
+  const run_id = "sdk-sort";
+  const batch = {run_id, tools: [
+    {op:"write_file",path:"names.txt",content:"pear\napple\n"},
+    {op:"exec",command:"sort names.txt > sorted.txt"},
+    {op:"read_file",path:"sorted.txt"},
+  ]};
+  const accepted = await call("regional_run", batch);
+  assert.equal(accepted.run_id, run_id);
+  assert.deepEqual(await call("regional_run", batch), accepted);
+  const deadline = Date.now() + 40000;
+  while (true) {
+    const state = await call("regional_status", {run_id});
+    if (state.status === "completed") {
+      assert.equal(state.calls[1].result.exit_code, 0);
+      assert.equal(state.calls[2].result.content, "apple\npear\n");
+      console.log("PASS external MCP client wrote, sorted and read the durable workspace");
+      break;
+    }
+    assert.ok(state.status === "active" && Date.now() < deadline, JSON.stringify(state));
+    await new Promise(resolve => setTimeout(resolve, 400));
+  }
+} finally {
+  await client.close();
+}

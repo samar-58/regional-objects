@@ -92,6 +92,8 @@ pub enum Fault {
     /// As LoseReply, but retries with the same op id report true, like the
     /// regional store's replay confirmation.
     LoseReplyThenReplayTrue,
+    ExitBeforeCommit,
+    ExitAfterCommit,
 }
 
 pub struct Faulty {
@@ -135,6 +137,11 @@ impl Backend for Faulty {
         let fault = *self.fault.lock().unwrap();
         match fault {
             Fault::None => self.inner.publish(key, epoch, prev, snap, due, op),
+            Fault::ExitBeforeCommit => std::process::exit(83),
+            Fault::ExitAfterCommit => {
+                assert!(self.inner.publish(key, epoch, prev, snap, due, op)?);
+                std::process::exit(83);
+            }
             Fault::DropBeforeCommit => {
                 Err(BackendError::Unavailable("injected: before commit".into()))
             }

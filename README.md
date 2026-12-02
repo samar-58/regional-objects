@@ -16,6 +16,10 @@ The demo builds the HTTP server and companion worker, submits an approval, runs 
 cargo test --workspace --all-features --locked
 ```
 
+## Connect an external agent
+
+Use the [external agent guide](integrations/mcp/README.md) to connect an MCP or HTTP client, including Claude Code. Each tenant-authorized shell runs in a disposable offline Unkernel guest. File changes and the tool result publish together. The guide includes a local end-to-end demo with an optional live Claude Code run.
+
 ## Run a service
 
 - **Ingress.** The [HTTP server](crates/server/README.md) authenticates each caller, routes commands to tenant-scoped objects, and exposes inspection, cursor-based history and receipt lookup. A separate operator credential can reconcile uncertain work.

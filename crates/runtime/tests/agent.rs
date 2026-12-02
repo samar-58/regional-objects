@@ -87,3 +87,93 @@ fn pending_sibling_wakes_only_after_uncertain_effect_is_resolved() {
         json!(["r:3"])
     );
 }
+
+mod common;
+
+#[test]
+fn cold_recovery_reads_shell_changes_and_receipt_at_the_same_publication() {
+    use common::{Fault, Faulty};
+    const CHILD_DB: &str = "RO_TEST_SHELL_COMMIT_DB";
+    let base = regional_agent::workspace_digest(&[("input".into(), "b\na\n".into())].into());
+    let completion = json!({"op":"workspace_result","call_id":"sort:2","text":"","exit_code":0,
+        "base_digest":base,"changes":{"sorted":"a\nb\n","input":null}});
+    if let Some(db) = std::env::var_os(CHILD_DB) {
+        let db = std::path::Path::new(&db);
+        let backend = Faulty::open(db);
+        let rt =
+            Runtime::open_with_backend(backend.clone(), db.parent().unwrap(), Default::default())
+                .unwrap();
+        backend.set(if std::env::var("RO_TEST_SHELL_AFTER").unwrap() == "1" {
+            Fault::ExitAfterCommit
+        } else {
+            Fault::ExitBeforeCommit
+        });
+        rt.send(KEY, "publish", completion).unwrap();
+        panic!("fault failed to terminate worker");
+    }
+    for committed in [false, true] {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("authority");
+        let rt = Runtime::open(&db).unwrap();
+        let batch = json!({"op":"run_tools","run_id":"sort","tools":[
+            {"op":"write_file","path":"input","content":"b\na\n"},
+            {"op":"exec","command":"sort input > sorted"},
+            {"op":"read_file","path":"sorted"}]});
+        rt.send(KEY, "start", batch.clone()).unwrap();
+        assert!(rt.send(KEY, "repeat", batch).unwrap()["reply"]["status"] == "active");
+        for id in ["sort:1", "sort:2"] {
+            rt.send(KEY, id, json!({"op":"claim","call_id":id}))
+                .unwrap();
+        }
+        let mut stale = completion.clone();
+        stale["base_digest"] = json!("stale");
+        assert!(rt.send(KEY, "stale", stale).is_err());
+        drop(rt);
+        // Terminate a separate OS process inside Backend::publish with no runtime cleanup.
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cold_recovery_reads_shell_changes_and_receipt_at_the_same_publication",
+            ])
+            .env(CHILD_DB, &db)
+            .env("RO_TEST_SHELL_AFTER", if committed { "1" } else { "0" })
+            .output()
+            .unwrap();
+        assert_eq!(
+            child.status.code(),
+            Some(83),
+            "{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        let cold = Runtime::open(&db).unwrap();
+        let state = cold.inspect(KEY).unwrap().unwrap();
+        assert_eq!(cold.receipt(KEY, "publish").unwrap().is_some(), committed);
+        assert_eq!(
+            state["calls"][1]["status"],
+            if committed { "completed" } else { "started" }
+        );
+        if committed {
+            assert_eq!(state["files"], json!({"sorted":"a\nb\n"}));
+            assert!(
+                !cold
+                    .send_fresh(KEY, "publish", completion.clone())
+                    .unwrap()
+                    .0
+            );
+            cold.send(KEY, "read", json!({"op":"claim","call_id":"sort:3"}))
+                .unwrap();
+            let finished = cold.inspect(KEY).unwrap().unwrap();
+            assert_eq!(finished["calls"][2]["result"]["content"], "a\nb\n");
+            assert_eq!(finished["runs"][0]["status"], "completed");
+        } else {
+            assert_eq!(state["files"], json!({"input":"b\na\n"}));
+            cold.send(KEY, "cancel", json!({"op":"cancel","run_id":"sort"}))
+                .unwrap();
+            assert_eq!(
+                cold.send(KEY, "late", completion.clone()).unwrap()["reply"]["accepted"],
+                false
+            );
+            assert_eq!(cold.inspect(KEY).unwrap().unwrap()["files"], state["files"]);
+        }
+    }
+}

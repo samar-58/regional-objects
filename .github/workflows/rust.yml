@@ -22,3 +22,12 @@ jobs:
           python3 -B -m unittest discover -s ops/tenant-data
       - name: Verify the handler upgrade fixture
         run: python3 ops/upgrade/drill.py
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Exercise an external MCP client against an offline guest
+        run: |
+          npm ci --ignore-scripts --prefix guest-shell
+          npm ci --ignore-scripts --prefix integrations/mcp
+          npm test --prefix guest-shell
+          python3 -B ops/demo/external_agent.py

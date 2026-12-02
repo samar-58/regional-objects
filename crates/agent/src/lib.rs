@@ -16,6 +16,10 @@ pub enum Command {
         run_id: String,
         prompt: String,
     },
+    RunTools {
+        run_id: String,
+        tools: Vec<Tool>,
+    },
     Cancel {
         run_id: String,
     },
@@ -41,6 +45,13 @@ pub enum Command {
     },
     SandboxCleaned {
         call_id: String,
+    },
+    WorkspaceResult {
+        call_id: String,
+        text: String,
+        exit_code: u8,
+        base_digest: String,
+        changes: BTreeMap<String, Option<String>>,
     },
     SandboxResult {
         call_id: String,
@@ -106,14 +117,7 @@ impl Tool {
             }
             Self::ReadFile { path } | Self::DeleteFile { path } => path,
         };
-        if path.len() > 240
-            || !path
-                .split('/')
-                .all(|segment| valid_name(segment, 64) && segment != "." && segment != "..")
-        {
-            return Err("invalid relative file key".into());
-        }
-        Ok(())
+        validate_path(path)
     }
 
     fn execute(&self, files: &mut BTreeMap<String, String>) -> Result<Value, String> {
@@ -136,6 +140,43 @@ impl Tool {
     }
 }
 
+/// A deterministic revision of the logical workspace contents, independent of JSON encoding.
+pub fn workspace_digest(files: &BTreeMap<String, String>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for (path, content) in files {
+        for value in [path, content] {
+            h.update((value.len() as u64).to_be_bytes());
+            h.update(value.as_bytes());
+        }
+    }
+    format!("{:x}", h.finalize())
+}
+
+fn validate_path(path: &str) -> Result<(), String> {
+    if path.len() > 240
+        || !path
+            .split('/')
+            .all(|segment| valid_name(segment, 64) && segment != "." && segment != "..")
+    {
+        return Err("invalid relative file key".into());
+    }
+    Ok(())
+}
+
+fn validate_tools(tools: &[Tool]) -> Result<(), String> {
+    if tools.len() > 8 {
+        return Err("tool batch limit exceeded".into());
+    }
+    for (i, t) in tools.iter().enumerate() {
+        t.validate()?;
+        if matches!(t, Tool::RequestApproval { .. }) && i + 1 != tools.len() {
+            return Err("request_approval must be the last tool".into());
+        }
+    }
+    Ok(())
+}
+
 fn bounded(s: &str, max: usize) -> Result<(), String> {
     if s.len() <= max {
         Ok(())
@@ -155,7 +196,7 @@ fn valid_name(s: &str, max: usize) -> bool {
 pub fn is_internal(cmd: &Value) -> bool {
     !matches!(
         cmd.get("op").and_then(Value::as_str),
-        Some("start" | "cancel" | "decide_approval")
+        Some("start" | "run_tools" | "cancel" | "decide_approval")
     )
 }
 
@@ -175,6 +216,8 @@ use Status::*;
 
 #[derive(Serialize, Deserialize)]
 struct Run {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    external: bool,
     run_id: String,
     status: Status,
     transcript: Vec<Value>,
@@ -271,13 +314,24 @@ impl State {
         Ok((self.run(&self.calls[call].run_id)?, call))
     }
 
-    fn start(&mut self, id: String, prompt: String) -> Result<Value, String> {
+    fn start(
+        &mut self,
+        id: String,
+        prompt: String,
+        tools: Option<Vec<Tool>>,
+    ) -> Result<Value, String> {
         if !valid_name(&id, 64) {
             return Err("invalid run_id".into());
         }
         bounded(&prompt, MAX_TEXT)?;
         if let Ok(r) = self.run(&id) {
-            if self.runs[r].transcript[0]["text"] != prompt {
+            let same_input = match &tools {
+                Some(batch) => {
+                    self.runs[r].external && self.runs[r].transcript[0]["tools"] == json!(batch)
+                }
+                None => !self.runs[r].external && self.runs[r].transcript[0]["text"] == prompt,
+            };
+            if !same_input {
                 return Err("run_id conflict".into());
             }
             return Ok(json!({"run_id":id,"status":self.runs[r].status}));
@@ -288,12 +342,29 @@ impl State {
         if self.runs.iter().any(|r| r.status == Active) {
             return Err("another run is active".into());
         }
+        let input = if let Some(batch) = &tools {
+            if batch.is_empty() {
+                return Err("empty tool batch".into());
+            }
+            validate_tools(batch)?;
+            json!({"role":"user","tools":batch})
+        } else {
+            json!({"role":"user","text":prompt})
+        };
         self.runs.push(Run {
+            external: tools.is_some(),
             run_id: id.clone(),
             status: Active,
-            transcript: vec![json!({"role":"user","text":prompt})],
+            transcript: vec![input],
         });
-        self.enqueue(self.runs.len() - 1, None);
+        let r = self.runs.len() - 1;
+        if let Some(batch) = tools {
+            for tool in batch {
+                self.enqueue(r, Some(tool));
+            }
+        } else {
+            self.enqueue(r, None);
+        }
         Ok(json!({"run_id":id,"status":"active"}))
     }
 
@@ -339,7 +410,11 @@ impl State {
             .iter()
             .any(|x| x.run_id == self.runs[r].run_id && matches!(x.status, Pending | Awaiting))
         {
-            self.enqueue(r, None);
+            if self.runs[r].external {
+                self.runs[r].status = Completed;
+            } else {
+                self.enqueue(r, None);
+            }
         }
     }
 
@@ -388,15 +463,7 @@ impl State {
             return Ok(json!({"accepted":false,"status":self.calls[c].status}));
         }
         bounded(&text, MAX_TEXT)?;
-        if tools.len() > 8 {
-            return Err("tool batch limit exceeded".into());
-        }
-        for (i, t) in tools.iter().enumerate() {
-            t.validate()?;
-            if matches!(t, Tool::RequestApproval { .. }) && i + 1 != tools.len() {
-                return Err("request_approval must be the last tool".into());
-            }
-        }
+        validate_tools(&tools)?;
         let run_id = &self.runs[r].run_id;
         let count = self.calls.iter().filter(|x| x.run_id == *run_id).count();
         if !tools.is_empty() && count + tools.len() + 1 > MAX_CALLS {
@@ -450,7 +517,7 @@ impl State {
         self.runs[r]
             .transcript
             .push(json!({"role":"tool","call_id":id,"result":result}));
-        if approved {
+        if approved && !self.runs[r].external {
             self.enqueue(r, None);
         } else {
             self.runs[r].status = Completed;
@@ -460,7 +527,8 @@ impl State {
 
     fn transition(&mut self, cmd: Command) -> Result<Value, String> {
         match cmd {
-            Command::Start { run_id, prompt } => self.start(run_id, prompt),
+            Command::Start { run_id, prompt } => self.start(run_id, prompt, None),
+            Command::RunTools { run_id, tools } => self.start(run_id, String::new(), Some(tools)),
             Command::Cancel { run_id } => {
                 let r = self.run(&run_id)?;
                 if self.runs[r].status == Active {
@@ -561,6 +629,43 @@ impl State {
                 call.cleanup_pending = false;
                 Ok(json!({"accepted":true}))
             }
+            Command::WorkspaceResult {
+                call_id,
+                text,
+                exit_code,
+                base_digest,
+                changes,
+            } => {
+                let (r, c) = self.call(&call_id)?;
+                let call = &self.calls[c];
+                if call.kind != "sandbox" || call.execution.is_some() {
+                    return Err("expected a local workspace execution".into());
+                }
+                if self.runs[r].status != Active || call.status != Started {
+                    return Ok(json!({"accepted":false,"status":call.status}));
+                }
+                if workspace_digest(&self.files) != base_digest {
+                    return Err("workspace changed during execution".into());
+                }
+                for (path, value) in changes {
+                    validate_path(&path)?;
+                    if let Some(content) = value {
+                        bounded(&content, MAX_TEXT)?;
+                        self.files.insert(path, content);
+                    } else {
+                        self.files.remove(&path);
+                    }
+                }
+                if self.files.len() > MAX_FILES
+                    || self.files.keys().any(|p| {
+                        p.match_indices('/')
+                            .any(|(i, _)| self.files.contains_key(&p[..i]))
+                    })
+                {
+                    return Err("invalid workspace tree".into());
+                }
+                self.finish_sandbox(call_id, text, exit_code, None)
+            }
             Command::SandboxResult {
                 call_id,
                 text,
@@ -643,10 +748,11 @@ fn error(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-/// Version 3 marks a ledger with approval calls, which version 2 readers cannot
-/// deserialize. Objects that never request approval keep writing version 2.
+/// Keep the lowest format that older readers can safely drive. External runs
+/// must never enqueue a model continuation, so they fence versions 1–3.
 const STORAGE_VERSION: i64 = 2;
 const APPROVAL_STORAGE_VERSION: i64 = 3;
+const EXTERNAL_STORAGE_VERSION: i64 = 4;
 const INSPECT_VERSION: i64 = 1;
 
 fn load(tx: &Transaction) -> Result<State, String> {
@@ -663,7 +769,7 @@ fn load(tx: &Transaction) -> Result<State, String> {
         .optional()
         .map_err(error)?;
     match data {
-        Some((1 | STORAGE_VERSION | APPROVAL_STORAGE_VERSION, body)) => {
+        Some((1 | STORAGE_VERSION | APPROVAL_STORAGE_VERSION | EXTERNAL_STORAGE_VERSION, body)) => {
             serde_json::from_str(&body).map_err(error)
         }
         Some((_, _)) => Err("unsupported regional agent version".into()),
@@ -672,7 +778,9 @@ fn load(tx: &Transaction) -> Result<State, String> {
 }
 
 fn storage_version(state: &State) -> i64 {
-    if state.calls.iter().any(|c| c.kind == "approval") {
+    if state.runs.iter().any(|r| r.external) {
+        EXTERNAL_STORAGE_VERSION
+    } else if state.calls.iter().any(|c| c.kind == "approval") {
         APPROVAL_STORAGE_VERSION
     } else {
         STORAGE_VERSION
@@ -753,7 +861,7 @@ mod tests {
     #[test]
     fn exhausted_run_can_finish_without_new_tools() {
         let mut s = State::default();
-        s.start("r".into(), "prompt".into()).unwrap();
+        s.start("r".into(), "prompt".into(), None).unwrap();
         for round in 0..31 {
             let model = format!("r:{}", round * 2 + 1);
             s.claim(model.clone()).unwrap();

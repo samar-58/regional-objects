@@ -1164,6 +1164,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
 ]
 
@@ -1240,6 +1241,8 @@ version = "0.1.0"
 dependencies = [
  "agent-driver",
  "getrandom 0.3.4",
+ "libc",
+ "regional-agent",
  "regional-runtime",
  "regional-sandbox",
  "regional-store",

@@ -91,6 +91,7 @@ fn replay_and_active_claim_are_inert() {
         &Mode::Demo,
         svc,
         &CleanupRetries::default(),
+        None,
         Default::default(),
     )
     .unwrap();
@@ -134,6 +135,7 @@ fn denied_tenant_finishes_without_scheduling_sandbox() {
             &Mode::Demo,
             svc.clone(),
             &CleanupRetries::default(),
+            None,
             Default::default(),
         )
         .unwrap();
@@ -201,6 +203,7 @@ fn revoked_capability_cancels_queued_exec_before_claim() {
         &Mode::Demo,
         service,
         &Default::default(),
+        None,
         Default::default(),
     )
     .unwrap();
@@ -360,6 +363,7 @@ mod tenant_models {
             &mode,
             svc.clone(),
             &CleanupRetries::default(),
+            None,
             Default::default(),
         )
         .unwrap();
@@ -378,6 +382,7 @@ mod tenant_models {
             &mode,
             svc,
             &CleanupRetries::default(),
+            None,
             Default::default(),
         )
         .unwrap();
@@ -426,6 +431,7 @@ mod tenant_models {
             &http_mode("https://127.0.0.1:9/v1/chat/completions"),
             Arc::new(Daytona::new(HashMap::new()).unwrap()),
             &retries,
+            None,
             Default::default(),
         )
         .unwrap();

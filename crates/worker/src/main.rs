@@ -1,4 +1,5 @@
 mod effects;
+mod guest;
 mod schedule;
 #[cfg(test)]
 mod tests;
@@ -48,7 +49,16 @@ impl DriverRuntime for Object {
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "agent is unpublished".into())
     }
-    fn send(&mut self, id: &str, cmd: Value) -> Result<Receipt> {
+    fn send(&mut self, id: &str, mut cmd: Value) -> Result<Receipt> {
+        // No private guest writes are visible yet. A patch that cannot fit in a
+        // single turn must report failure without applying a prefix of the edits.
+        if cmd["op"] == "workspace_result"
+            && serde_json::to_vec(&cmd).map_err(|e| e.to_string())?.len()
+                > self.runtime.limits().max_command_bytes
+        {
+            cmd = serde_json::json!({"op":"sandbox_result", "call_id":cmd["call_id"],
+                "exit_code":125, "text":"Workspace changes exceed the atomic result limit; no files were committed."});
+        }
         let (fresh, result) = self
             .runtime
             .send_fresh(&self.key, id, cmd)
@@ -128,6 +138,7 @@ fn turn(
     mode: &Mode,
     service: Arc<Daytona>,
     retries: &CleanupRetries,
+    guest: Option<&guest::Config>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
     let tenant = key
@@ -139,7 +150,8 @@ fn turn(
         runtime: runtime.clone(),
         key: key.into(),
     };
-    let authorized = service.authorized(&tenant);
+    let guest = guest.filter(|cfg| cfg.tenants.contains(&tenant));
+    let authorized = service.authorized(&tenant) || guest.is_some();
     let mut remote = Remote {
         object: object.clone(),
         tenant,
@@ -189,16 +201,18 @@ fn turn(
         .as_ref()
         .map_or((0, None), |c| (c.max_requests, c.max_sandbox_calls));
     let mut model = mode.model(&remote.tenant, authorized)?;
-    model.shutdown = shutdown;
+    model.shutdown = shutdown.clone();
     let mut driver = Driver::new(object, model, max_requests, Duration::from_secs(90));
     if let Some(limit) = sandbox_budget {
         driver = driver.with_sandbox_budget(limit);
     }
-    if authorized {
+    if let Some(config) = guest {
+        driver = driver.with_workspace_shell(guest::Shell::new(config, shutdown));
+    } else if authorized {
         driver = driver.with_sandbox(remote);
     }
     if let agent_driver::Step::Blocked { call_id, reason } = driver.step()? {
-        let reason = if capability.is_none() {
+        let reason = if capability.is_none() && reason == "model request budget exhausted" {
             "tenant has no model capability"
         } else {
             reason
@@ -275,6 +289,7 @@ fn run() -> Result<()> {
     let pause = env::var_os("REGIONAL_PAUSE_FILE").map(PathBuf::from);
     let mode = Mode::load()?;
     let service = service()?;
+    let guest = guest::Config::load(&service)?;
     let runtime = authority(&db)?;
     let retries = CleanupRetries::default();
     let mut scheduler = schedule::Schedule::default();
@@ -315,12 +330,13 @@ fn run() -> Result<()> {
                             let tenant = key.split('/').nth(1).unwrap().to_owned();
                             let (runtime, mode, service, retries) =
                                 (&runtime, &mode, service.clone(), &retries);
+                            let guest = guest.as_ref();
                             let shutdown = stop.clone();
                             active.insert(
                                 tenant,
                                 scope.spawn(move || {
                                     if let Err(e) =
-                                        turn(runtime, &key, mode, service, retries, shutdown)
+                                        turn(runtime, &key, mode, service, retries, guest, shutdown)
                                     {
                                         eprintln!("worker turn {key}: {e}");
                                     }

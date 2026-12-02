@@ -1,0 +1,13 @@
+#!/bin/sh
+# Run the guest shell runner with the Node flags it needs: JSPI for unkernel, the
+# permission model confined to reading this package (no host writes, child processes,
+# workers, WASI or addons), and a bounded JS heap. The guest's own memory is --memory-mib.
+here="$(cd "$(dirname "$0")/.." && pwd -P)"
+exec node \
+  --experimental-wasm-jspi \
+  --disable-warning=ExperimentalWarning \
+  --permission \
+  --allow-fs-read="$here" \
+  --max-old-space-size=128 \
+  --max-semi-space-size=16 \
+  "$here/src/main.mjs" "$@"

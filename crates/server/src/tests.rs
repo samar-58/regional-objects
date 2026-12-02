@@ -29,6 +29,7 @@ fn entries() -> Vec<Entry> {
         tenant: t.into(),
         token: k.into(),
         operator: o,
+        external_tools: k == A2,
         actor: actor.map(ToOwned::to_owned),
     })
     .collect()
@@ -1281,5 +1282,25 @@ async fn discovery_reports_multiple_interrupted_calls_across_cancelled_and_activ
     assert_eq!(
         items[1]["allowed_actions"],
         serde_json::json!(["mark_unknown"])
+    );
+}
+
+#[tokio::test]
+async fn external_tool_access_is_per_credential_and_cannot_publish_results() {
+    let (_dir, _app, api) = setup();
+    let url = "/v1/agent/job/events";
+    let body = r#"{"event_id":"r","command":{"op":"run_tools","run_id":"r","tools":[{"op":"exec","command":"pwd"}]}}"#;
+    assert_eq!(
+        call(&api, Method::POST, url, A, body).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(&api, Method::POST, url, A2, body).await.status(),
+        StatusCode::OK
+    );
+    let forged = r#"{"event_id":"forged","command":{"op":"workspace_result","call_id":"r:1"}}"#;
+    assert_eq!(
+        call(&api, Method::POST, url, A2, forged).await.status(),
+        StatusCode::FORBIDDEN
     );
 }

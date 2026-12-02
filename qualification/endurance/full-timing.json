@@ -1,0 +1,29 @@
+{
+  "command": [
+    "/Library/Frameworks/Python.framework/Versions/3.14/bin/python3",
+    "/private/tmp/regional-endurance-out5dsy_/run.py",
+    "--server-bin",
+    "/private/tmp/regional-endurance-out5dsy_/regional-server",
+    "--full",
+    "--rate",
+    "0.2",
+    "--peer-rate",
+    "0.1",
+    "--concurrency",
+    "3",
+    "--hot-keys",
+    "128",
+    "--cold-keys",
+    "512",
+    "--hot-percent",
+    "10"
+  ],
+  "start_utc": "2026-12-01T20:07:06.909983+00:00",
+  "status": "running",
+  "updated_utc": "2026-12-02T16:14:44.318199+00:00",
+  "wall_seconds": 72457.40129208565,
+  "monotonic_seconds": 44257.364235291025,
+  "peak_sampled_fixture_bytes": 174233288,
+  "minimum_sampled_free_bytes": 27059662848,
+  "max_wall_gap_seconds": 27527.26240992546
+}

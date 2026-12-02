@@ -27,7 +27,7 @@ curl --fail-with-body http://127.0.0.1:8080/v1/agent/session \
 
 Page through committed revisions with `GET /v1/{kind}/{name}/events?after=0&limit=50`. The default limit is 50 and the maximum is 100. Use the returned `next_after` as the next exclusive cursor. History only exposes revisions and public event IDs.
 
-A lost or timed-out response may follow a committed write. Retry with the original event ID and identical command. The agent handler accepts public start, cancellation and approval-decision commands. To resume a parked run, send `{"op":"decide_approval","call_id":"run1:2","approved":true}` using the call ID from inspection and a new event ID. Running model and sandbox calls requires a separate driver.
+A lost or timed-out response may follow a committed write. Retry with the original event ID and identical command. The agent handler accepts public start, cancellation and approval-decision commands. A client credential with `"external_tools":true` may also submit a [model-independent tool batch](../../integrations/mcp/README.md) with `run_tools`. To resume a parked run, send `{"op":"decide_approval","call_id":"run1:2","approved":true}` using the call ID from inspection and a new event ID. Running model and sandbox calls requires a separate driver.
 
 ## Operations
 

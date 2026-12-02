@@ -167,7 +167,24 @@ fn agents_without_approval_keep_storage_version_2() {
     parked(&mut fenced);
     assert_eq!(storage_version(&fenced), 3);
     fenced
-        .execute("UPDATE regional_agent SET version=4", [])
+        .execute("UPDATE regional_agent SET version=99", [])
         .unwrap();
     assert!(inspect(&fenced.transaction().unwrap()).is_err());
+}
+
+#[test]
+fn external_batch_parks_and_finishes_without_contacting_a_model() {
+    let mut db = Connection::open_in_memory().unwrap();
+    let batch = json!({"op":"run_tools","run_id":"r","tools":[approval()]});
+    assert_eq!(send(&mut db, batch.clone())["status"], "active");
+    assert_eq!(storage_version(&db), 4);
+    assert!(try_send(&mut db, json!({"op":"start","run_id":"r","prompt":""})).is_err());
+    assert!(try_send(
+        &mut db,
+        json!({"op":"run_tools","run_id":"r","tools":[{"op":"exec","command":"pwd"}]})
+    )
+    .is_err());
+    send(&mut db, decide("r:1", true));
+    assert_eq!(send(&mut db, batch)["status"], "completed");
+    assert_eq!(state(&mut db)["calls"].as_array().unwrap().len(), 1);
 }

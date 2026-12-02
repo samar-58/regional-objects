@@ -10,11 +10,11 @@ pub fn inspect(tx: &rusqlite::Transaction) -> Result<serde_json::Value, String>;
 pub fn is_internal(cmd: &serde_json::Value) -> bool;
 ```
 
-Use rusqlite 0.32. The caller supplies a write transaction (prefer BEGIN IMMEDIATE), commits the runtime receipt with the effect record, and publishes the object before acting on the response. Roll back on Err. Inspect is read-only and returns response schema version 1, including for an empty object. The persisted format has its own version. The current agent reads storage versions 1, 2 and 3. It writes the body on every successful apply, including a declined claim, with version 3 once the ledger holds an approval call and version 2 otherwise. Agents that never request approval therefore stay readable by version 2 binaries. Both entry points reject unknown stored versions, so older agents reject an upgraded record before rewriting it.
+Use rusqlite 0.32. The caller supplies a write transaction (prefer BEGIN IMMEDIATE), commits the runtime receipt with the effect record, and publishes the object before acting on the response. Roll back on Err. Inspect is read-only and returns response schema version 1, including for an empty object. The persisted format has its own version. The current agent reads storage versions 1 through 4. It writes the body on every successful apply, including a declined claim. An object that has admitted an external tool batch uses version 4, an object with approvals uses at least version 3, and other objects use version 2. Both entry points reject unknown stored versions, so older agents reject an upgraded record before rewriting it.
 
 ## Commands and receipts
 
-Each JSON line below is a complete command. All listed fields are required. Unexpected fields, unknown operations and type mismatches return Err. The HTTP host should bound request bodies before parsing. Public ingress authenticates and selects the object, then rejects commands for which is_internal returns true. Only start, cancel and decide_approval pass this gate. For operator operations the service must derive actor from authenticated operator credentials or disable the route.
+Each JSON line below is a complete command. All listed fields are required. Unexpected fields, unknown operations and type mismatches return Err. The HTTP host should bound request bodies before parsing. Public ingress authenticates and selects the object, then rejects commands for which is_internal returns true. Start, cancel, decide_approval and run_tools pass this gate. The HTTP server additionally requires the external_tools credential capability for run_tools. For operator operations the service must derive actor from authenticated operator credentials or disable the route.
 
 ```jsonl
 {"op":"start","run_id":"r","prompt":"Read the report"}
@@ -29,6 +29,10 @@ Each JSON line below is a complete command. All listed fields are required. Unex
 ```
 
 Start admits one active run per object and enqueues the first model request. Start and cancel return `{"run_id":"r","status":"active"}` with the actual run status (active, completed or cancelled). Repeating start with an existing ID and identical prompt reports its current status. A changed prompt conflicts. Cancel changes pending calls to cancelled and started calls to unknown. The cancelled run stays terminal even after operator reconciliation.
+
+## Externally driven runs
+
+`run_tools` takes a run_id and one to eight ordered tool intents. The batch owns its calls and finishes after its final tool or approval decision. An identical repeated batch with the same run ID returns its current status. A changed batch conflicts. External runs use the same grants, per-object concurrency, ledger, cancellation and input validation as built-in runs. An internal `workspace_result` conditionally applies a shell patch and its result in one transaction. See the [external agent contract](../../integrations/mcp/README.md).
 
 ## Human approval
 
