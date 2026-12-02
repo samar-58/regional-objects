@@ -96,6 +96,8 @@ struct SlotState {
     epoch: Option<i64>,
     /// Revision of the local copy, if it is a verified published head.
     rev: Option<i64>,
+    /// Wake hint from the same confirmed publication as rev.
+    due: Option<i64>,
 }
 
 struct Slot {
@@ -276,6 +278,7 @@ fn file_identity(_path: &Path) -> Option<(u64, u64)> {
 fn restore_head(st: &mut SlotState, path: &Path, head: Option<Head>) -> Result<i64> {
     st.rev = None;
     store::restore(path, head.as_ref().map(|h| h.1.as_slice()))?;
+    st.due = head.as_ref().and_then(|h| h.2);
     let rev = head.map_or(0, |h| h.0);
     st.rev = Some(rev);
     Ok(rev)
@@ -508,19 +511,15 @@ impl Runtime {
     pub fn inspect(&self, key: &str) -> Result<Option<Value>> {
         let (k, handler) = self.resolve(key)?;
         let _admit = self.admit()?;
-        self.read_published(&k, |tx| handler.inspect(tx).map_err(Error::Handler))
+        self.read_published(&k, |tx, _, _| handler.inspect(tx).map_err(Error::Handler))
     }
 
     /// Read the handler view, wake hint and latest receipt at a single published revision.
     pub fn inspect_evidence(&self, key: &str) -> Result<Option<PublishedInspection>> {
         let (k, handler) = self.resolve(key)?;
         let _admit = self.admit()?;
-        let Some(head) = self.call(|b| b.load(k.as_str()))? else {
-            return Ok(None);
-        };
-        let revision = head.0;
-        let (pending_dispatch, next_alarm) = hint::decode(head.2);
-        self.read_head(&k, head, |tx| {
+        self.read_published(&k, |tx, revision, due| {
+            let (pending_dispatch, next_alarm) = hint::decode(due);
             let receipt = store::receipts_after(tx, revision - 1, 1)?
                 .first()
                 .map(|row| row.to_json(key));
@@ -532,7 +531,6 @@ impl Runtime {
                 state: handler.inspect(tx).map_err(Error::Handler)?,
             })
         })
-        .map(Some)
     }
 
     /// Published receipt for `event_id` (including `rt:alarm:*` deliveries).
@@ -543,7 +541,7 @@ impl Runtime {
         }
         let _admit = self.admit()?;
         Ok(self
-            .read_published(&k, |tx| store::find_receipt(tx, event_id))?
+            .read_published(&k, |tx, _, _| store::find_receipt(tx, event_id))?
             .flatten()
             .map(|s| s.to_json(key)))
     }
@@ -561,7 +559,7 @@ impl Runtime {
         let (k, _) = self.resolve(key)?;
         let limit = limit.min(self.limits.max_events_page);
         let _admit = self.admit()?;
-        self.read_published(&k, |tx| {
+        self.read_published(&k, |tx, _, _| {
             Ok(store::receipts_after(tx, after_revision, limit)?
                 .into_iter()
                 .map(|s| {
@@ -577,16 +575,11 @@ impl Runtime {
     pub fn wake_state(&self, key: &str) -> Result<Option<Value>> {
         let (k, _) = self.resolve(key)?;
         let _admit = self.admit()?;
-        let Some(head) = self.call(|b| b.load(k.as_str()))? else {
-            return Ok(None);
-        };
-        let (rev, due) = (head.0, head.2);
-        // Revision, hint and detail all come from this one head.
-        let detail = self.read_head(&k, head, |tx| store::pending_of(tx))?;
-        let (_, alarm) = hint::decode(due);
-        Ok(Some(
-            json!({"revision": rev, "pending": detail, "next_alarm": alarm}),
-        ))
+        self.read_published(&k, |tx, rev, due| {
+            let detail = store::pending_of(tx)?;
+            let (_, alarm) = hint::decode(due);
+            Ok(json!({"revision": rev, "pending": detail, "next_alarm": alarm}))
+        })
     }
 
     /// Keys of `type_name` objects whose published head says they await an
@@ -696,30 +689,61 @@ impl Runtime {
     fn read_published<T>(
         &self,
         k: &ObjectKey,
-        f: impl FnOnce(&Transaction<'_>) -> Result<T>,
+        f: impl FnOnce(&Transaction<'_>, i64, Option<i64>) -> Result<T>,
     ) -> Result<Option<T>> {
-        match self.call(|b| b.load(k.as_str()))? {
-            Some(head) => self.read_head(k, head, f).map(Some),
-            None => Ok(None),
-        }
-    }
-
-    /// Read an already-loaded head.
-    fn read_head<T>(
-        &self,
-        k: &ObjectKey,
-        head: Head,
-        f: impl FnOnce(&Transaction<'_>) -> Result<T>,
-    ) -> Result<T> {
-        let (rev, bytes, _) = head;
+        let key = k.as_str();
         let scratch = Scratch(self.worker.scratch_path());
-        store::restore(&scratch.0, Some(&bytes))?;
+        let slot = lock(&self.worker.slots).get(key).cloned();
+        let mut verified = None;
+        if let Some(slot) = &slot {
+            slot.used.store(
+                self.worker.clock.fetch_add(1, Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+            if let Ok(mut state) = slot.state.try_lock() {
+                if let Some(rev) = state.rev.filter(|&rev| rev > 0 && slot.path.is_file()) {
+                    match self.call(|b| b.load_changed(key, rev))? {
+                        HeadCheck::Unchanged => (),
+                        HeadCheck::Changed(None) => {
+                            restore_head(&mut state, &slot.path, None)?;
+                            return Ok(None);
+                        }
+                        HeadCheck::Changed(head) => {
+                            restore_head(&mut state, &slot.path, head)?;
+                        }
+                    }
+                    // Release the slot before invoking application code. The reader's
+                    // private copy cannot block or mutate a later turn.
+                    fs::copy(&slot.path, &scratch.0)?;
+                    verified = state.rev.map(|revision| (revision, state.due));
+                }
+            }
+        }
+        let (rev, due) = match verified {
+            Some(meta) => meta,
+            None => {
+                let Some((rev, bytes, due)) = self.call(|b| b.load(key))? else {
+                    return Ok(None);
+                };
+                store::restore(&scratch.0, Some(&bytes))?;
+                // A read-only worker may never own a turn. Seed an idle slot on
+                // its first published read, without displacing a concurrent writer.
+                if let Ok(slot) = self.worker.slot(key, &self.limits) {
+                    if let Ok(mut state) = slot.state.try_lock() {
+                        if (state.rev.is_none() && state.epoch.is_none())
+                            || (!slot.path.exists() && state.rev == Some(rev))
+                        {
+                            restore_head(&mut state, &slot.path, Some((rev, bytes, due)))?;
+                        }
+                    }
+                }
+                (rev, due)
+            }
+        };
         let mut conn = store::open_local(&scratch.0)?;
         let tx = conn.transaction()?;
-        store::check_published(&tx, k.as_str(), rev)?;
-        let out = f(&tx)?;
-        drop(tx);
-        Ok(out)
+        store::check_published(&tx, key, rev)?;
+        f(&tx, rev, due).map(Some)
     }
 
     /// Own `key`, restore its head, stage one turn and publish it. Returns
@@ -800,12 +824,14 @@ impl Runtime {
             match self.publish(key, epoch, prev, &bytes, due, &op) {
                 Published::Clean => {
                     st.rev = Some(prev + 1);
+                    st.due = due;
                     return Ok(TurnOut::Fresh(receipt));
                 }
                 Published::AfterUncertainty => {
                     // Committed, but not observed on first try: never report
                     // fresh, so effects are not dispatched on this path.
                     st.rev = Some(prev + 1);
+                    st.due = due;
                     return Ok(TurnOut::Existing(receipt));
                 }
                 Published::Fenced => {

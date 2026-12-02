@@ -103,10 +103,10 @@ fn warm_turns_check_the_revision_without_loading_the_head() {
     assert!(!fresh);
     assert_eq!(r["revision"], 2);
     assert_eq!(backend.take(), (0, 1));
-    // Linearizable reads still load the published head.
+    // Cached inspection checks its revision. A missing key needs a full lookup.
     assert_eq!(rt.inspect(KEY).unwrap().unwrap()["n"], 3);
     assert_eq!(rt.inspect("counter/acme/none").unwrap(), None);
-    assert_eq!(backend.take(), (2, 0));
+    assert_eq!(backend.take(), (1, 1));
 }
 
 #[test]
@@ -251,10 +251,81 @@ fn operator_evidence_reads_one_committed_head() {
         .unwrap();
     backend.take();
     let head = runtime.inspect_evidence(KEY).unwrap().unwrap();
-    assert_eq!(backend.take(), (1, 0));
+    assert_eq!(backend.take(), (0, 1));
     assert_eq!(head.revision, 1);
     assert_eq!(head.state["n"], 2);
     assert_eq!(head.receipt.unwrap()["event_id"], "schedule");
     assert_eq!(head.next_alarm, Some(50));
     assert!(!head.pending_dispatch);
+}
+
+#[cfg(all(feature = "regional-store", feature = "agent"))]
+#[test]
+fn unchanged_agent_reads_skip_downloads_and_observe_remote_cancellation() {
+    use object_store::memory::InMemory;
+    use regional_runtime::RegionalStoreBackend;
+    use regional_store::RegionalStore;
+    use std::time::{Duration, Instant};
+
+    let dir = tempdir().unwrap();
+    let store = RegionalStore::new(Arc::new(InMemory::new()), "agent-read-test").unwrap();
+    let backend = Arc::new(RegionalStoreBackend::new(store.clone(), 2, 16).unwrap());
+    let writer = Runtime::open_with_backend(backend.clone(), dir.path(), config()).unwrap();
+    let reader = Runtime::open_with_backend(backend, dir.path(), config()).unwrap();
+    let key = "agent/acme/review";
+    writer
+        .send(
+            key,
+            "start1",
+            json!({"op":"start","run_id":"r","prompt":"review"}),
+        )
+        .unwrap();
+    writer
+        .send(key, "claim1", json!({"op":"claim","call_id":"r:1"}))
+        .unwrap();
+    let before = store.snapshot_reads();
+    assert_eq!(
+        reader.inspect(key).unwrap().unwrap()["calls"][0]["status"],
+        "started"
+    );
+    for _ in 0..20 {
+        assert_eq!(
+            reader.inspect(key).unwrap().unwrap()["calls"][0]["status"],
+            "started"
+        );
+    }
+    let receipt = reader.receipt(key, "claim1").unwrap().unwrap();
+    assert_eq!(reader.events(key, 0, 10).unwrap().unwrap().len(), 2);
+    assert_eq!(reader.wake_state(key).unwrap().unwrap()["revision"], 2);
+    assert_eq!(
+        reader
+            .inspect_evidence(key)
+            .unwrap()
+            .unwrap()
+            .receipt
+            .unwrap(),
+        receipt
+    );
+    assert_eq!(
+        store.snapshot_reads() - before,
+        1,
+        "only cold inspection fetches the snapshot"
+    );
+    writer
+        .send(key, "cancel1", json!({"op":"cancel","run_id":"r"}))
+        .unwrap();
+    let cancelled_at = Instant::now();
+    assert_eq!(
+        reader.inspect(key).unwrap().unwrap()["runs"][0]["status"],
+        "cancelled"
+    );
+    assert!(cancelled_at.elapsed() < Duration::from_secs(1));
+    let head = reader.inspect_evidence(key).unwrap().unwrap();
+    assert_eq!(head.revision, 3);
+    assert_eq!(head.receipt.unwrap()["event_id"], "cancel1");
+    assert_eq!(
+        store.snapshot_reads() - before,
+        2,
+        "changed revision fetched once"
+    );
 }
