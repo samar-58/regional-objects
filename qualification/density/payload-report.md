@@ -62,7 +62,7 @@ Progress checkpoints (keys, seconds, fixture bytes):
 
 Growth was linear at about 54.4 KB per sleeping 4 KiB approval. Throughput fell from about 1,360/s in the first 10k keys to about 600/s in the middle, then recovered toward the end. Another agent's endurance drill was running on the same host during this run, so timings are indicative, not isolated.
 
-For comparison, a payload-free control run of the default debug path at 1,152 keys took 45,056 B per head snapshot. The 4 KiB payload therefore adds about 8 KiB per object. The payload is stored twice: once in the approval row and once in the receipt body, which embeds the view.
+The [full payload-free run](REPORT.md) measured a 4.25 GiB authority with 100,000 objects after shutdown. A separate small payload-free control run of the default debug path at 1,152 keys took 45,056 B per head snapshot. The 4 KiB payload therefore adds about 8 KiB per object. The payload is stored twice: once in the approval row and once in the receipt body, which embeds the view.
 
 ## Artifacts
 

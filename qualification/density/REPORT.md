@@ -1,5 +1,16 @@
 # Sleeping approval density on a local SQLite authority
 
+**100,000 distinct approvals published in 698.76 seconds (11m 39s).** After the seed worker exited, the file-backed SQLite authority occupied 4,562,259,968 logical bytes (4.25 GiB, about 44.55 KiB per approval including its snapshot, receipt and indexes). A fresh process recovered 32/32 sampled objects, found zero driver-ready approvals, and fired zero alarms at one second before expiry. The checks took 0.198 seconds including process startup.
+
+| Point | Live directory bytes | Cached object files | Seed RSS (KiB) |
+|---|---:|---:|---:|
+| 128 published | 15,638,688 | 128 | 7,600 |
+| 51,328 published | 2,360,254,624 | 128 | 7,664 |
+| 100,000 published | 4,599,375,008 | 672 | 7,648 |
+| Worker exited | 4,563,828,800 | 0 | — |
+
+A separate seven-second sampler collected 71 observations during seeding with `ps -M -p <pid>`, `ps -o rss= -p <pid>`, and a count of `authority.objects/*/*.sqlite`. It saw one OS thread, 6,816–7,680 KiB RSS and 10–1,014 cached files. These are sampled ranges. The default worker evicts idle local copies when its 1,024-slot cache fills. Application task counts were unavailable. The temporary directory was removed after recovery. This exercise covers a local SQLite authority, one writer and graceful shutdown.
+
 From the repository root on macOS, run:
 
 ```sh
