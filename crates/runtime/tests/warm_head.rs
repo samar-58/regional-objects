@@ -242,3 +242,19 @@ fn regional_warm_turns_skip_snapshot_gets() {
     assert_eq!(store.snapshot_reads(), reads + 3, "owner again: warm");
     assert_eq!(b.inspect(KEY).unwrap().unwrap()["n"], 16);
 }
+
+#[test]
+fn operator_evidence_reads_one_committed_head() {
+    let (_dir, backend, runtime) = setup();
+    runtime
+        .send(KEY, "schedule", json!({"alarm": 50, "add": 2}))
+        .unwrap();
+    backend.take();
+    let head = runtime.inspect_evidence(KEY).unwrap().unwrap();
+    assert_eq!(backend.take(), (1, 0));
+    assert_eq!(head.revision, 1);
+    assert_eq!(head.state["n"], 2);
+    assert_eq!(head.receipt.unwrap()["event_id"], "schedule");
+    assert_eq!(head.next_alarm, Some(50));
+    assert!(!head.pending_dispatch);
+}

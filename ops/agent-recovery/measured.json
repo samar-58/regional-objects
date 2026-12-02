@@ -1,0 +1,9 @@
+{
+  "backend": "Moto loopback",
+  "cold_server_to_original_receipt_ms": 283.4,
+  "cold_server_to_operator_diagnosis_ms": 322.8,
+  "cold_server_to_reconciled_and_cleaned_ms": 1160.7,
+  "model_calls": 3,
+  "provider_submissions": 1,
+  "verified_exit_code": 7
+}

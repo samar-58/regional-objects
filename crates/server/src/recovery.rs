@@ -333,9 +333,13 @@ pub(crate) async fn list_interrupted_calls(
         let mut items = Vec::new();
         for name in page {
             let object_key = format!("agent/{tenant}/{name}");
-            let Some(state) = r.inspect(&object_key).map_err(ApiError::from_runtime)? else {
+            let Some(head) = r
+                .inspect_evidence(&object_key)
+                .map_err(ApiError::from_runtime)?
+            else {
                 continue;
             };
+            let state = head.state;
             ensure_agent_version(&state)?;
             let calls = state["calls"]
                 .as_array()
@@ -347,10 +351,7 @@ pub(crate) async fn list_interrupted_calls(
             if interrupted.is_empty() {
                 continue;
             }
-            let revision = r
-                .wake_state(&object_key)
-                .map_err(ApiError::from_runtime)?
-                .and_then(|w| w["revision"].as_i64());
+            let revision = Some(head.revision);
             let runs = run_status_map(&state)?;
             for call in interrupted {
                 items.push(redact_call(&name, revision, call, &runs, false)?);
@@ -389,28 +390,14 @@ pub(crate) async fn agent_evidence(
     let filter_call_id = query.call_id;
 
     work(app, l, move |r| {
-        let Some(wake) = r.wake_state(&object_key).map_err(ApiError::from_runtime)? else {
-            return Err(ApiError::not_found("agent not found"));
-        };
-        let head_rev = wake["revision"]
-            .as_i64()
-            .ok_or_else(|| ApiError::internal("missing wake revision"))?;
-        let Some(state) = r.inspect(&object_key).map_err(ApiError::from_runtime)? else {
-            return Err(ApiError::not_found("agent not found"));
-        };
-        ensure_agent_version(&state)?;
-        let rows = r
-            .events(&object_key, (head_rev - 1).max(0), 100)
+        let head = r
+            .inspect_evidence(&object_key)
             .map_err(ApiError::from_runtime)?
             .ok_or_else(|| ApiError::not_found("agent not found"))?;
-        let last_transition = match rows.last() {
-            Some(row) => Some(redact_transition(row)?),
-            None => None,
-        };
-        let revision = last_transition
-            .as_ref()
-            .and_then(|t| t["revision"].as_i64())
-            .map_or(head_rev, |rev| rev.max(head_rev));
+        let state = head.state;
+        ensure_agent_version(&state)?;
+        let revision = head.revision;
+        let last_transition = head.receipt.as_ref().map(redact_transition).transpose()?;
 
         let raw_runs = state["runs"]
             .as_array()
@@ -494,8 +481,8 @@ pub(crate) async fn agent_evidence(
             "calls": calls,
             "runs": runs,
             "wake": {
-                "pending_dispatch": wake["pending"].is_object(),
-                "next_alarm": wake["next_alarm"],
+                "pending_dispatch": head.pending_dispatch,
+                "next_alarm": head.next_alarm,
             },
         }))
     })

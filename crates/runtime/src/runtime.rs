@@ -511,6 +511,30 @@ impl Runtime {
         self.read_published(&k, |tx| handler.inspect(tx).map_err(Error::Handler))
     }
 
+    /// Read the handler view, wake hint and latest receipt at a single published revision.
+    pub fn inspect_evidence(&self, key: &str) -> Result<Option<PublishedInspection>> {
+        let (k, handler) = self.resolve(key)?;
+        let _admit = self.admit()?;
+        let Some(head) = self.call(|b| b.load(k.as_str()))? else {
+            return Ok(None);
+        };
+        let revision = head.0;
+        let (pending_dispatch, next_alarm) = hint::decode(head.2);
+        self.read_head(&k, head, |tx| {
+            let receipt = store::receipts_after(tx, revision - 1, 1)?
+                .first()
+                .map(|row| row.to_json(key));
+            Ok(PublishedInspection {
+                revision,
+                pending_dispatch,
+                next_alarm,
+                receipt,
+                state: handler.inspect(tx).map_err(Error::Handler)?,
+            })
+        })
+        .map(Some)
+    }
+
     /// Published receipt for `event_id` (including `rt:alarm:*` deliveries).
     pub fn receipt(&self, key: &str, event_id: &str) -> Result<Option<Value>> {
         let (k, _) = self.resolve(key)?;
@@ -841,4 +865,13 @@ impl Runtime {
     fn landed(&self, key: &str, prev: i64, bytes: &[u8]) -> bool {
         matches!(self.worker.backend.load(key), Ok(Some((rev, snap, _))) if rev == prev + 1 && snap == bytes)
     }
+}
+
+/// Operator evidence from one committed object snapshot.
+pub struct PublishedInspection {
+    pub revision: i64,
+    pub pending_dispatch: bool,
+    pub next_alarm: Option<i64>,
+    pub receipt: Option<Value>,
+    pub state: Value,
 }

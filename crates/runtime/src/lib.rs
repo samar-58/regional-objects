@@ -30,5 +30,5 @@ pub use handler::{
     Registry,
 };
 pub use key::{validate_event_id, ObjectKey, MAX_EVENT_ID, RESERVED_EVENT_PREFIX};
-pub use runtime::{Config, Limits, Runtime, TickReport};
+pub use runtime::{Config, Limits, PublishedInspection, Runtime, TickReport};
 pub use store::{OBJECT_FORMAT, RECEIPT_FORMAT};
