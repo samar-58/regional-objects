@@ -19,11 +19,14 @@
     "10"
   ],
   "start_utc": "2026-12-01T20:07:06.909983+00:00",
-  "status": "running",
-  "updated_utc": "2026-12-02T16:14:44.318199+00:00",
-  "wall_seconds": 72457.40129208565,
-  "monotonic_seconds": 44257.364235291025,
-  "peak_sampled_fixture_bytes": 174233288,
-  "minimum_sampled_free_bytes": 27059662848,
-  "max_wall_gap_seconds": 27527.26240992546
+  "status": "finished",
+  "updated_utc": "2026-12-02T17:49:46.724290+00:00",
+  "wall_seconds": 78161.63622307777,
+  "monotonic_seconds": 47974.090987750096,
+  "peak_sampled_fixture_bytes": 183871808,
+  "minimum_sampled_free_bytes": 19950915584,
+  "max_wall_gap_seconds": 27527.26240992546,
+  "end_utc": "2026-12-02T17:49:48.546170+00:00",
+  "exit_code": 1,
+  "guard_error": "disk_reserve"
 }

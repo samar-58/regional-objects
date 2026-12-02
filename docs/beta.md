@@ -13,6 +13,14 @@ The local lifecycle demo verifies approval, scripted file tools, tenant denial, 
 | 5. External sandbox | Connect one provider behind a per-tenant capability flag. Test against a disposable tenant with capped spend. Export durable workspace manifests and clean up leaked sessions. | Kill the dispatcher after a provider accepts a command. Recover its outcome or show unknown with a supported reconciliation path. Verify quotas, isolation, credential scope and deletion. |
 | 6. Partner beta | Run one non-agent workload and one intermittently tool-using agent with design partners. Publish deployment envelope, measured SLOs, costs, limits and escalation path. | Partners can locate a stuck object, determine the last confirmed effect and recover without a database edit. Meet the agreed failure and capacity targets under partner traces. |
 
+## Local release status, December 3, 2026
+
+The continuous 24-hour SQLite endurance gate is open. The December 1 fixture ran from 20:07:06 UTC to December 2 at 17:49:48 UTC. It logged 21h 42m 42s wall time and 13h 19m 34s monotonic time. Its 20 GiB free-space guard stopped the harness when the volume reached 18.58 GiB free. The fixture itself peaked at 175.35 MiB against a 2 GiB cap. Four OS sleep/wake intervals totalled 8h 24m 09s. The longest sampling gap was 7h 38m 47s. [Timing and OS sleep](../qualification/endurance/full-summary.json) · [Sampling gaps](../qualification/endurance/full-gaps.jsonl)
+
+The full attempt's initial burst admitted two openings for tenant A and one for tenant B, with one 429 for A and three successful follow-ups. The interrupted harness saved no soak-phase admission or skip counts and never reached its restart or receipt checks. Those values are unknown. Its separate five-second pilot recovered all five sampled receipts after restart. [Full harness output](../qualification/endurance/full.json) · [Pilot](../qualification/endurance/pilot-summary.json)
+
+Local evidence covers agent approval across worker replacement, recovery from an accepted external action after reply loss, tenant-scoped operator inspection, backup restoration, and sleeping-object density. The regional agent benchmark uses an instrumented in-memory object store. Remaining deployment gates include real regional storage latency, cost and zone-loss recovery, live model and sandbox behavior (billing, egress, isolation and cleanup), and independent partner onboarding and recovery. The joint sustained ingress rate and latency target also remains open. [Agent recovery drill](../ops/agent-recovery/README.md) · [Agent benchmark](../qualification/regional-agent/REPORT.md) · [Ingress measurements](../qualification/results/README.md)
+
 ## Reading the local qualification results
 
 | Question | Evidence and scope |
