@@ -34,7 +34,11 @@ impl Handler for Counter {
                 .map_err(|e| e.to_string())?;
         }
         if let Some(t) = cmd.get("alarm").and_then(Value::as_i64) {
-            alarms::schedule(tx, "bump", t, &json!({"add": 100}))?;
+            let delivery = cmd
+                .get("on_alarm")
+                .cloned()
+                .unwrap_or_else(|| json!({"add": 100}));
+            alarms::schedule(tx, "bump", t, &delivery)?;
         }
         if let Some(b) = cmd.get("blob").and_then(Value::as_u64) {
             tx.execute_batch("CREATE TABLE IF NOT EXISTS blobs (b BLOB)")

@@ -354,7 +354,7 @@ pub(crate) fn stage_event(
         match guarded("apply", || t.handler.apply(&tx, command))? {
             Ok(reply) => {
                 let body = reply.to_string();
-                if body.len() > t.limits.max_reply_bytes {
+                let limit_error = if body.len() > t.limits.max_reply_bytes {
                     format!(
                         "reply {} bytes exceeds {}",
                         body.len(),
@@ -366,7 +366,15 @@ pub(crate) fn stage_event(
                         Err(Err(e)) => return Err(e),
                         Err(Ok(m)) => m,
                     }
+                };
+                // The handler accepted this alarm. If the runtime cannot commit its
+                // result, keep the published alarm available for a later tick.
+                if consume.is_some() {
+                    return Err(Error::Handler(format!(
+                        "cannot commit alarm: {limit_error}"
+                    )));
                 }
+                limit_error
             }
             Err(message) => message,
         }

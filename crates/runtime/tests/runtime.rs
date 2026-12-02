@@ -83,6 +83,72 @@ fn expiry_alarm_survives_worker_restart_and_fires_once() {
 }
 
 #[test]
+fn alarm_that_exceeds_the_reply_limit_remains_due_after_restart() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("authority.sqlite");
+    worker(&path).send(AP, "e1", request(100)).unwrap();
+
+    let mut cfg = config();
+    cfg.limits.max_reply_bytes = 8;
+    let limited = Runtime::open_worker(&path, cfg).unwrap();
+    let report = limited.tick_report(100).unwrap();
+    assert_eq!(report.failures.len(), 1);
+    assert_eq!(limited.inspect(AP).unwrap().unwrap()["status"], "pending");
+    assert_eq!(limited.wake_state(AP).unwrap().unwrap()["next_alarm"], 100);
+    assert!(limited
+        .receipt(AP, "rt:alarm:approval-expire-1")
+        .unwrap()
+        .is_none());
+    drop(limited);
+
+    let rt = worker(&path);
+    assert_eq!(rt.tick(100).unwrap(), 1);
+    assert_eq!(rt.inspect(AP).unwrap().unwrap()["status"], "expired");
+    assert_eq!(rt.tick(100).unwrap(), 0);
+}
+
+#[test]
+fn oversized_alarm_state_retries_but_a_handler_rejection_is_terminal() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("a.sqlite");
+    let mut cfg = config();
+    cfg.limits.max_state_bytes = 64 * 1024;
+    let rt = Runtime::open_worker(&path, cfg).unwrap();
+    let oversized = "counter/acme/large";
+    let rejected = "counter/acme/rejected";
+    rt.send(
+        oversized,
+        "e1",
+        json!({"alarm": 1, "on_alarm": {"add": 1, "blob": 200_000}}),
+    )
+    .unwrap();
+    rt.send(
+        rejected,
+        "e1",
+        json!({"alarm": 1, "on_alarm": {"fail": "stale"}}),
+    )
+    .unwrap();
+    let report = rt.tick_report(1).unwrap();
+    assert_eq!(report.failures.len(), 1);
+    assert_eq!(rt.inspect(oversized).unwrap().unwrap()["n"], 0);
+    assert_eq!(rt.wake_state(oversized).unwrap().unwrap()["next_alarm"], 1);
+    assert!(rt.receipt(oversized, "rt:alarm:bump").unwrap().is_none());
+    assert_eq!(
+        rt.wake_state(rejected).unwrap().unwrap()["next_alarm"],
+        Value::Null
+    );
+    assert_eq!(
+        rt.receipt(rejected, "rt:alarm:bump").unwrap().unwrap()["status"],
+        "rejected"
+    );
+    drop(rt);
+    let recovered = worker(&path);
+    assert_eq!(recovered.tick(1).unwrap(), 1);
+    assert_eq!(recovered.inspect(oversized).unwrap().unwrap()["n"], 1);
+    assert_eq!(recovered.tick(1).unwrap(), 0);
+}
+
+#[test]
 fn external_expire_is_refused_before_due() {
     let dir = tempdir().unwrap();
     let rt = worker(&dir.path().join("a.sqlite"));
