@@ -101,5 +101,6 @@ Because of this encoding, `due_keys(-1)` returns exactly the objects awaiting a 
 - **Ambiguous publication:** retried with the identical op ID, then confirmed by comparing the exact snapshot. If a publication is confirmed only after an uncertain attempt, `send_fresh` returns `false`.
 - **Retention:** receipts are retained for the last `receipt_retention` events (default 4096). An older event ID resent after it ages out executes again.
 - **Approval:** `Expire` is accepted only from its alarm; `send` refuses it. An `Approve` that commits before the alarm fires wins.
+- **Alarm delivery failures:** If the handler accepts an alarm but a runtime limit prevents committing its result, the alarm stays due and `tick_report` lists the failure. After correcting the limit or freeing capacity, the scheduler can deliver it on a later tick. An explicit handler rejection consumes the alarm and records a rejected receipt.
 - **Scans:** `tick` scans `due_keys` up to four times. The regional backend lists populated shards out of 4,096 possible shards. Each process verifies shard metadata on cold start and reuses wake hints when listing validators match the previous read. A changed or unverifiable shard needs another read.
 - **Snapshots:** the whole object file is the snapshot, bounded by `max_state_bytes` (default 8 MiB). There are no delta checkpoints yet.
