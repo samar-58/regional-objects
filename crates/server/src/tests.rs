@@ -8,6 +8,7 @@ const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const A2: &str = "22222222222222222222222222222222";
 const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const O: &str = "oooooooooooooooooooooooooooooooo";
+const OB: &str = "pppppppppppppppppppppppppppppppp";
 
 fn setup() -> (tempfile::TempDir, Arc<App>, Router) {
     let d = tempfile::tempdir().unwrap();
@@ -17,17 +18,18 @@ fn setup() -> (tempfile::TempDir, Arc<App>, Router) {
 
 fn entries() -> Vec<Entry> {
     [
-        ("a", A, false),
-        ("b", B, false),
-        ("a", O, true),
-        ("a", A2, false),
+        ("a", A, false, None),
+        ("b", B, false, None),
+        ("a", O, true, Some("support")),
+        ("a", A2, false, None),
+        ("b", OB, true, Some("support-b")),
     ]
     .into_iter()
-    .map(|(t, k, o)| Entry {
+    .map(|(t, k, o, actor)| Entry {
         tenant: t.into(),
         token: k.into(),
         operator: o,
-        actor: o.then(|| "support".to_owned()),
+        actor: actor.map(ToOwned::to_owned),
     })
     .collect()
 }
@@ -392,6 +394,7 @@ async fn fixed_grants_cover_every_route_across_credentials_replicas_and_restart(
                 O,
                 r#"{"event_id":"e","call_id":"run:1","reason":"test"}"#,
             ),
+            (Method::GET, "/operator/v1/agent/new/evidence", O, ""),
         ] {
             assert_eq!(
                 call(&api, method, path, token, body).await.status(),
@@ -412,4 +415,871 @@ async fn fixed_grants_cover_every_route_across_credentials_replicas_and_restart(
     for key in ["agent/a/new", "approval/a/job", "agent/b/job"] {
         assert!(restarted.runtime.inspect(key).unwrap().is_none());
     }
+}
+
+async fn read_json(resp: Response) -> (StatusCode, Value) {
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    (status, value)
+}
+
+#[tokio::test]
+async fn operator_discovery_pages_bounded_granted_agents_and_isolates_tenants() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = Some(
+        r#"[
+            {"tenant":"a","objects":[
+                {"kind":"agent","name":"gamma"},
+                {"kind":"agent","name":"alpha"},
+                {"kind":"agent","name":"beta"},
+                {"kind":"agent","name":"unused"},
+                {"kind":"approval","name":"review"}
+            ]},
+            {"tenant":"b","objects":[
+                {"kind":"agent","name":"alpha"},
+                {"kind":"agent","name":"secret-b"}
+            ]}
+        ]"#,
+    );
+    let app = open_app(dir.path(), policy);
+    let api = router(app.clone());
+    let r = &app.runtime;
+
+    // Tenant a: alpha has a started model call.
+    r.send(
+        "agent/a/alpha",
+        "public:a1",
+        serde_json::json!({"op":"start","run_id":"r1","prompt":"SECRET_PROMPT_A"}),
+    )
+    .unwrap();
+    r.send(
+        "agent/a/alpha",
+        "drv-alpha-claim",
+        serde_json::json!({"op":"claim","call_id":"r1:1"}),
+    )
+    .unwrap();
+
+    // Tenant a: beta is healthy (completed run, no interrupted calls).
+    r.send(
+        "agent/a/beta",
+        "public:b1",
+        serde_json::json!({"op":"start","run_id":"rb","prompt":"healthy"}),
+    )
+    .unwrap();
+    r.send(
+        "agent/a/beta",
+        "drv-beta-1",
+        serde_json::json!({"op":"claim","call_id":"rb:1"}),
+    )
+    .unwrap();
+    r.send(
+        "agent/a/beta",
+        "drv-beta-2",
+        serde_json::json!({"op":"model_result","call_id":"rb:1","text":"done","tools":[]}),
+    )
+    .unwrap();
+
+    // Tenant a: gamma has a sandbox call interrupted after handle + driver mark_unknown.
+    r.send(
+        "agent/a/gamma",
+        "public:g1",
+        serde_json::json!({"op":"start","run_id":"rg","prompt":"SECRET_GAMMA_PROMPT"}),
+    )
+    .unwrap();
+    r.send(
+        "agent/a/gamma",
+        "drv-g1",
+        serde_json::json!({"op":"claim","call_id":"rg:1"}),
+    )
+    .unwrap();
+    r.send(
+        "agent/a/gamma",
+        "drv-g2",
+        serde_json::json!({
+            "op":"model_result","call_id":"rg:1","text":"running",
+            "tools":[{"op":"exec","command":"SECRET_CMD_A"}]
+        }),
+    )
+    .unwrap();
+    r.send(
+        "agent/a/gamma",
+        "drv-g3",
+        serde_json::json!({"op":"claim","call_id":"rg:2"}),
+    )
+    .unwrap();
+    r.send(
+        "agent/a/gamma",
+        "drv-g4",
+        serde_json::json!({"op":"sandbox_plan","call_id":"rg:2","execution":{"tenant":"a","name":"exec-1"}}),
+    )
+    .unwrap();
+    r.send(
+        "agent/a/gamma",
+        "drv-g5",
+        serde_json::json!({"op":"sandbox_submit_attempt","call_id":"rg:2","sandbox_id":"sbx-1"}),
+    )
+    .unwrap();
+    r.send(
+        "agent/a/gamma",
+        "drv-g6",
+        serde_json::json!({"op":"sandbox_handle","call_id":"rg:2","command_id":"cmd-1"}),
+    )
+    .unwrap();
+    r.send(
+        "agent/a/gamma",
+        "drv-g7",
+        serde_json::json!({"op":"operator_mark_unknown","call_id":"rg:2","actor":"driver","reason":"sandbox execution failed"}),
+    )
+    .unwrap();
+
+    // Tenant a: ungranted agent directly in storage must never be discovered or inspectable.
+    r.send(
+        "agent/a/ungranted",
+        "public:u1",
+        serde_json::json!({"op":"start","run_id":"ru","prompt":"UNGRANTED_SECRET"}),
+    )
+    .unwrap();
+    r.send(
+        "agent/a/ungranted",
+        "drv-u1",
+        serde_json::json!({"op":"claim","call_id":"ru:1"}),
+    )
+    .unwrap();
+
+    // Tenant b: interrupted calls on both alpha (same name!) and secret-b.
+    for (agent, run, prompt) in [
+        ("alpha", "rb1", "SECRET_PROMPT_B_ALPHA"),
+        ("secret-b", "rb2", "SECRET_PROMPT_B_ONLY"),
+    ] {
+        let k = format!("agent/b/{agent}");
+        r.send(
+            &k,
+            "public:s1",
+            serde_json::json!({"op":"start","run_id":run,"prompt":prompt}),
+        )
+        .unwrap();
+        r.send(
+            &k,
+            "drv-b",
+            serde_json::json!({"op":"claim","call_id":format!("{run}:1")}),
+        )
+        .unwrap();
+    }
+
+    // Non-operator credentials are denied.
+    for path in [
+        "/operator/v1/interrupted-calls",
+        "/operator/v1/agent/alpha/evidence",
+    ] {
+        assert_eq!(
+            call(&api, Method::GET, path, A, "").await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&api, Method::GET, path, B, "").await.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    // Invalid query parameters are rejected with 400.
+    for bad in [
+        "/operator/v1/interrupted-calls?limit=0",
+        "/operator/v1/interrupted-calls?limit=51",
+        "/operator/v1/interrupted-calls?after=bad/name",
+        "/operator/v1/interrupted-calls?unknown=1",
+    ] {
+        assert_eq!(
+            call(&api, Method::GET, bad, O, "").await.status(),
+            StatusCode::BAD_REQUEST,
+            "{bad}"
+        );
+    }
+
+    // Page 1 for tenant a (limit=2): scans [alpha, beta].
+    let (status, page1) = read_json(
+        call(
+            &api,
+            Method::GET,
+            "/operator/v1/interrupted-calls?limit=2",
+            O,
+            "",
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page1["tenant"], "a");
+    assert_eq!(page1["discovery_mode"], "fixed_grants");
+    assert_eq!(page1["scanned_agents"], 2);
+    assert_eq!(page1["total_granted_agents"], 4);
+    assert_eq!(page1["has_more"], true);
+    assert_eq!(page1["next_after"], "beta");
+    let items1 = page1["items"].as_array().unwrap();
+    assert_eq!(items1.len(), 1);
+    assert_eq!(items1[0]["agent"], "alpha");
+    assert_eq!(items1[0]["call_id"], "r1:1");
+    assert_eq!(items1[0]["status"], "started");
+    assert_eq!(items1[0]["last_confirmed_stage"], "claimed");
+    assert_eq!(
+        items1[0]["allowed_actions"],
+        serde_json::json!(["mark_unknown"])
+    );
+
+    // Page 2 for tenant a (after=beta, limit=2): scans [gamma, unused].
+    let (status, page2) = read_json(
+        call(
+            &api,
+            Method::GET,
+            "/operator/v1/interrupted-calls?after=beta&limit=2",
+            O,
+            "",
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page2["scanned_agents"], 2);
+    assert_eq!(page2["total_granted_agents"], 4);
+    assert_eq!(page2["has_more"], false);
+    assert!(page2["next_after"].is_null());
+    let items2 = page2["items"].as_array().unwrap();
+    assert_eq!(items2.len(), 1);
+    assert_eq!(items2[0]["agent"], "gamma");
+    assert_eq!(items2[0]["call_id"], "rg:2");
+    assert_eq!(items2[0]["status"], "unknown");
+    assert_eq!(items2[0]["last_confirmed_stage"], "sandbox_handle_recorded");
+    assert_eq!(items2[0]["sandbox_id"], "sbx-1");
+    assert_eq!(items2[0]["command_id"], "cmd-1");
+    assert_eq!(items2[0]["cleanup_pending"], true);
+    assert_eq!(
+        items2[0]["unknown_audit"],
+        serde_json::json!({"actor":"driver","reason":"sandbox execution failed"})
+    );
+    assert_eq!(items2[0]["allowed_actions"], serde_json::json!(["resolve"]));
+
+    // Unpublished granted agent was not created by scanning.
+    assert!(r.inspect("agent/a/unused").unwrap().is_none());
+
+    // No cross-tenant or ungranted leakage in tenant a's pages.
+    let combined_a = format!("{page1}{page2}");
+    for forbidden in [
+        "secret-b",
+        "rb1",
+        "rb2",
+        "ungranted",
+        "SECRET_PROMPT_A",
+        "SECRET_GAMMA_PROMPT",
+        "SECRET_CMD_A",
+        "SECRET_PROMPT_B_ALPHA",
+        "SECRET_PROMPT_B_ONLY",
+        "UNGRANTED_SECRET",
+    ] {
+        assert!(!combined_a.contains(forbidden), "leaked {forbidden}");
+    }
+
+    // Tenant a operator cannot read ungranted agent or tenant b's agent.
+    assert_eq!(
+        call(
+            &api,
+            Method::GET,
+            "/operator/v1/agent/ungranted/evidence",
+            O,
+            ""
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(
+            &api,
+            Method::GET,
+            "/operator/v1/agent/secret-b/evidence",
+            O,
+            ""
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Tenant b operator sees only tenant b's interrupted calls.
+    let (status, page_b) =
+        read_json(call(&api, Method::GET, "/operator/v1/interrupted-calls", OB, "").await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page_b["tenant"], "b");
+    assert_eq!(page_b["total_granted_agents"], 2);
+    assert_eq!(page_b["has_more"], false);
+    let items_b = page_b["items"].as_array().unwrap();
+    assert_eq!(items_b.len(), 2);
+    assert_eq!(items_b[0]["agent"], "alpha");
+    assert_eq!(items_b[0]["call_id"], "rb1:1");
+    assert_eq!(items_b[1]["agent"], "secret-b");
+    assert_eq!(items_b[1]["call_id"], "rb2:1");
+    let raw_b = page_b.to_string();
+    for forbidden in [
+        "gamma",
+        "r1:1",
+        "rg:2",
+        "SECRET_PROMPT_A",
+        "SECRET_PROMPT_B",
+    ] {
+        assert!(!raw_b.contains(forbidden), "leaked {forbidden}");
+    }
+
+    // Empty grant list returns an empty 200 page cleanly.
+    let empty_policy = Some(r#"[{"tenant":"a","objects":[]},{"tenant":"b","objects":[]}]"#);
+    let empty_app = open_app(dir.path(), empty_policy);
+    let (status, empty_page) = read_json(
+        call(
+            &router(empty_app),
+            Method::GET,
+            "/operator/v1/interrupted-calls",
+            O,
+            "",
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(empty_page["total_granted_agents"], 0);
+    assert_eq!(empty_page["scanned_agents"], 0);
+    assert_eq!(empty_page["has_more"], false);
+    assert_eq!(empty_page["items"], serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn unbounded_config_makes_discovery_explicit_while_direct_evidence_works() {
+    let (_dir, app, api) = setup();
+    let r = &app.runtime;
+    r.send(
+        "agent/a/job",
+        "public:e1",
+        serde_json::json!({"op":"start","run_id":"r","prompt":"hello-a"}),
+    )
+    .unwrap();
+    r.send(
+        "agent/a/job",
+        "drv-a",
+        serde_json::json!({"op":"claim","call_id":"r:1"}),
+    )
+    .unwrap();
+    r.send(
+        "agent/b/only-b",
+        "public:e1",
+        serde_json::json!({"op":"start","run_id":"rb","prompt":"hello-b"}),
+    )
+    .unwrap();
+
+    // Unbounded discovery explicitly fails with 501 and stable error code without incrementing failures.
+    let (status, body) =
+        read_json(call(&api, Method::GET, "/operator/v1/interrupted-calls", O, "").await).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(body["error"], "discovery_requires_object_grants");
+    assert_eq!(body["retryable"], false);
+    assert_eq!(app.failures.load(Ordering::Relaxed), 0);
+
+    // Direct evidence lookup still works for tenant a's own agent.
+    let (status, ev) =
+        read_json(call(&api, Method::GET, "/operator/v1/agent/job/evidence", O, "").await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ev["tenant"], "a");
+    assert_eq!(ev["agent"], "job");
+    assert_eq!(ev["interrupted_calls"][0]["call_id"], "r:1");
+
+    // Cross-tenant direct lookup returns 404 (never reads tenant b).
+    assert_eq!(
+        call(
+            &api,
+            Method::GET,
+            "/operator/v1/agent/only-b/evidence",
+            O,
+            ""
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn evidence_redacts_transcripts_files_commands_results_and_internal_event_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = Some(
+        r#"[{"tenant":"a","objects":[{"kind":"agent","name":"job"}]},{"tenant":"b","objects":[]}]"#,
+    );
+    let app = open_app(dir.path(), policy);
+    let api = router(app.clone());
+    let r = &app.runtime;
+    let key = "agent/a/job";
+
+    let secrets = [
+        "TOP_SECRET_USER_PROMPT_123",
+        "TOP_SECRET_ASSISTANT_REPLY_456",
+        "secrets/api.key",
+        "TOP_SECRET_FILE_CONTENT_789",
+        "TOP_SECRET_CMD_ABC",
+        "driver-internal-secret-id-xyz",
+        "TOP_SECRET_SANDBOX_STDOUT_DEF",
+        O,
+    ];
+
+    r.send(
+        key,
+        "public:start-1",
+        serde_json::json!({"op":"start","run_id":"r","prompt":"TOP_SECRET_USER_PROMPT_123"}),
+    )
+    .unwrap();
+    // Public transition exposes stripped public event_id.
+    let (status, ev0) =
+        read_json(call(&api, Method::GET, "/operator/v1/agent/job/evidence", O, "").await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ev0["last_confirmed_transition"]["source"], "public");
+    assert_eq!(ev0["last_confirmed_transition"]["event_id"], "start-1");
+
+    r.send(
+        key,
+        "driver-internal-secret-id-xyz",
+        serde_json::json!({"op":"claim","call_id":"r:1"}),
+    )
+    .unwrap();
+    let (status, ev1) =
+        read_json(call(&api, Method::GET, "/operator/v1/agent/job/evidence", O, "").await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ev1["last_confirmed_transition"]["source"], "internal");
+    assert!(ev1["last_confirmed_transition"].get("event_id").is_none());
+    assert_eq!(ev1["last_confirmed_transition"]["summary"]["claimed"], true);
+    assert_eq!(ev1["last_confirmed_transition"]["summary"]["kind"], "model");
+
+    // Advance through file write, file read, and sandbox exec claim.
+    r.send(
+        key,
+        "drv-2",
+        serde_json::json!({
+            "op":"model_result","call_id":"r:1","text":"TOP_SECRET_ASSISTANT_REPLY_456",
+            "tools":[
+                {"op":"write_file","path":"secrets/api.key","content":"TOP_SECRET_FILE_CONTENT_789"},
+                {"op":"read_file","path":"secrets/api.key"},
+                {"op":"exec","command":"export API_KEY=TOP_SECRET_CMD_ABC && run"}
+            ]
+        }),
+    )
+    .unwrap();
+    for (ev_id, call_id) in [("drv-3", "r:2"), ("drv-4", "r:3"), ("drv-5", "r:4")] {
+        r.send(
+            key,
+            ev_id,
+            serde_json::json!({"op":"claim","call_id":call_id}),
+        )
+        .unwrap();
+    }
+    r.send(
+        key,
+        "drv-6",
+        serde_json::json!({"op":"sandbox_plan","call_id":"r:4","execution":{"tenant":"a","name":"exec-9"}}),
+    )
+    .unwrap();
+    r.send(
+        key,
+        "drv-7",
+        serde_json::json!({"op":"sandbox_submit_attempt","call_id":"r:4","sandbox_id":"sbx-9"}),
+    )
+    .unwrap();
+
+    // Check list + full evidence + call_id filtered evidence before resolution.
+    let (s_list, list_val) =
+        read_json(call(&api, Method::GET, "/operator/v1/interrupted-calls", O, "").await).await;
+    assert_eq!(s_list, StatusCode::OK);
+    let (s_ev, ev_val) =
+        read_json(call(&api, Method::GET, "/operator/v1/agent/job/evidence", O, "").await).await;
+    assert_eq!(s_ev, StatusCode::OK);
+    let (s_call, call_val) = read_json(
+        call(
+            &api,
+            Method::GET,
+            "/operator/v1/agent/job/evidence?call_id=r:4",
+            O,
+            "",
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s_call, StatusCode::OK);
+    assert_eq!(call_val["call"]["call_id"], "r:4");
+    assert_eq!(call_val["call"]["tool_op"], "exec");
+    assert_eq!(
+        call_val["call"]["last_confirmed_stage"],
+        "sandbox_submit_attempted"
+    );
+    assert_eq!(call_val["call"]["sandbox_id"], "sbx-9");
+    assert!(call_val["call"]["command_id"].is_null());
+
+    // Operator marks unknown and resolves sandbox with secret output.
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/operator/v1/agent/job/mark-unknown",
+            O,
+            r#"{"event_id":"op-mu","call_id":"r:4","reason":"worker died"}"#,
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/operator/v1/agent/job/resolve",
+            O,
+            r#"{"event_id":"op-res","call_id":"r:4","reason":"verified exit 0","text":"TOP_SECRET_SANDBOX_STDOUT_DEF","exit_code":0}"#,
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    let (s_after, after_val) = read_json(
+        call(
+            &api,
+            Method::GET,
+            "/operator/v1/agent/job/evidence?call_id=r:4",
+            O,
+            "",
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s_after, StatusCode::OK);
+    assert_eq!(after_val["last_confirmed_transition"]["source"], "operator");
+    assert_eq!(after_val["last_confirmed_transition"]["event_id"], "op-res");
+    assert_eq!(after_val["call"]["status"], "completed");
+    assert_eq!(after_val["call"]["last_confirmed_stage"], "resolved");
+    assert_eq!(
+        after_val["call"]["result_summary"],
+        serde_json::json!({"ok": true, "exit_code": 0})
+    );
+    assert_eq!(after_val["call"]["allowed_actions"], serde_json::json!([]));
+
+    // Ensure ZERO secrets leaked in any response across all stages.
+    let all_payloads = format!("{ev0}{ev1}{list_val}{ev_val}{call_val}{after_val}");
+    for secret in secrets {
+        assert!(!all_payloads.contains(secret), "leaked secret: {secret}");
+    }
+
+    // Invalid or missing call_id query handling.
+    assert_eq!(
+        call(
+            &api,
+            Method::GET,
+            "/operator/v1/agent/job/evidence?call_id=bad",
+            O,
+            ""
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let (missing_status, missing_body) = read_json(
+        call(
+            &api,
+            Method::GET,
+            "/operator/v1/agent/job/evidence?call_id=r:99",
+            O,
+            "",
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(missing_status, StatusCode::NOT_FOUND);
+    assert_eq!(missing_body["error"], "call_not_found");
+}
+
+#[tokio::test]
+async fn recovery_reads_never_mutate_state_and_survive_restart_through_resolution() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = Some(
+        r#"[{"tenant":"a","objects":[{"kind":"agent","name":"job"}]},{"tenant":"b","objects":[]}]"#,
+    );
+
+    let first = open_app(dir.path(), policy);
+    let first_api = router(first.clone());
+    assert_eq!(
+        call(
+            &first_api,
+            Method::POST,
+            "/v1/agent/job/events",
+            A,
+            r#"{"event_id":"s1","command":{"op":"start","run_id":"r1","prompt":"hello"}}"#,
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    first
+        .runtime
+        .send(
+            "agent/a/job",
+            "worker-claim-1",
+            serde_json::json!({"op":"claim","call_id":"r1:1"}),
+        )
+        .unwrap();
+
+    // Snapshot durable state before operator reads.
+    let wake_before = first.runtime.wake_state("agent/a/job").unwrap().unwrap();
+    let inspect_before = first.runtime.inspect("agent/a/job").unwrap().unwrap();
+    assert!(first.runtime.ready_agents(0).unwrap().is_empty());
+
+    // Repeated read-only operator calls must never mutate revision, state, or dispatch readiness.
+    for _ in 0..3 {
+        assert_eq!(
+            call(
+                &first_api,
+                Method::GET,
+                "/operator/v1/interrupted-calls",
+                O,
+                ""
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(
+                &first_api,
+                Method::GET,
+                "/operator/v1/agent/job/evidence?call_id=r1:1",
+                O,
+                ""
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        first.runtime.wake_state("agent/a/job").unwrap().unwrap(),
+        wake_before
+    );
+    assert_eq!(
+        first.runtime.inspect("agent/a/job").unwrap().unwrap(),
+        inspect_before
+    );
+    assert!(first.runtime.ready_agents(0).unwrap().is_empty());
+
+    // Drop server and restart cold on the same authority.
+    drop(first_api);
+    drop(first);
+
+    let restarted = open_app(dir.path(), policy);
+    let api = router(restarted.clone());
+    let (status, list) =
+        read_json(call(&api, Method::GET, "/operator/v1/interrupted-calls", O, "").await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    assert_eq!(list["items"][0]["call_id"], "r1:1");
+    assert_eq!(list["items"][0]["status"], "started");
+    assert_eq!(list["items"][0]["revision"], wake_before["revision"]);
+
+    // Audited mark-unknown via existing route.
+    let (status, mu) = read_json(
+        call(
+            &api,
+            Method::POST,
+            "/operator/v1/agent/job/mark-unknown",
+            O,
+            r#"{"event_id":"mu1","call_id":"r1:1","reason":"worker terminated after claim"}"#,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(mu["event_id"], "mu1");
+    assert_eq!(mu["reply"]["status"], "unknown");
+    // Still not re-queued for automatic replay!
+    assert!(restarted.runtime.ready_agents(0).unwrap().is_empty());
+
+    // Restart a second time before resolving.
+    drop(api);
+    drop(restarted);
+
+    let restarted2 = open_app(dir.path(), policy);
+    let api2 = router(restarted2.clone());
+    let (status, list2) =
+        read_json(call(&api2, Method::GET, "/operator/v1/interrupted-calls", O, "").await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list2["items"][0]["status"], "unknown");
+    assert_eq!(list2["items"][0]["last_confirmed_stage"], "marked_unknown");
+    assert_eq!(
+        list2["items"][0]["unknown_audit"],
+        serde_json::json!({"actor":"support","reason":"worker terminated after claim"})
+    );
+    assert_eq!(
+        list2["items"][0]["allowed_actions"],
+        serde_json::json!(["resolve"])
+    );
+
+    // Audited resolve via existing route.
+    let (status, res) = read_json(
+        call(
+            &api2,
+            Method::POST,
+            "/operator/v1/agent/job/resolve",
+            O,
+            r#"{"event_id":"res1","call_id":"r1:1","reason":"provider confirmed outcome","text":"final answer"}"#,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(res["event_id"], "res1");
+    assert_eq!(res["reply"]["status"], "completed");
+
+    // No longer listed as interrupted, evidence shows resolved, and nothing was replayed.
+    let (status, list3) =
+        read_json(call(&api2, Method::GET, "/operator/v1/interrupted-calls", O, "").await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list3["items"], serde_json::json!([]));
+    let (status, ev) = read_json(
+        call(
+            &api2,
+            Method::GET,
+            "/operator/v1/agent/job/evidence?call_id=r1:1",
+            O,
+            "",
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ev["call"]["status"], "completed");
+    assert_eq!(ev["call"]["last_confirmed_stage"], "resolved");
+    assert_eq!(
+        ev["call"]["resolution"],
+        serde_json::json!({"actor":"support","reason":"provider confirmed outcome"})
+    );
+    assert!(restarted2.runtime.ready_agents(0).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn error_responses_include_stable_code_retryable_and_rejection_receipt() {
+    let (_dir, _app, api) = setup();
+    let first = r#"{"event_id":"e1","command":{"op":"start","run_id":"r1","prompt":"one"}}"#;
+    assert_eq!(
+        call(&api, Method::POST, "/v1/agent/job/events", A, first)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    // Handler rejection returns 422 with stable code, retryable=false, and durable receipt with stripped event_id.
+    let conflict_prompt =
+        r#"{"event_id":"e2","command":{"op":"start","run_id":"r1","prompt":"two"}}"#;
+    let (status, rejected) = read_json(
+        call(
+            &api,
+            Method::POST,
+            "/v1/agent/job/events",
+            A,
+            conflict_prompt,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(rejected["error"], "rejected");
+    assert_eq!(rejected["retryable"], false);
+    assert_eq!(rejected["receipt"]["event_id"], "e2");
+    assert_eq!(rejected["receipt"]["status"], "rejected");
+
+    // Reusing an event_id with a different command returns 409 event_conflict.
+    let reuse = r#"{"event_id":"e1","command":{"op":"cancel","run_id":"r1"}}"#;
+    let (status, conflict) =
+        read_json(call(&api, Method::POST, "/v1/agent/job/events", A, reuse).await).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(conflict["error"], "event_conflict");
+    assert_eq!(conflict["retryable"], false);
+
+    // Operator rejection also returns 422 with stripped operator event_id in durable receipt.
+    let (status, op_rej) = read_json(
+        call(
+            &api,
+            Method::POST,
+            "/operator/v1/agent/job/resolve",
+            O,
+            r#"{"event_id":"op-bad","call_id":"missing:1","reason":"check","text":"none"}"#,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(op_rej["error"], "rejected");
+    assert_eq!(op_rej["retryable"], false);
+    assert_eq!(op_rej["receipt"]["event_id"], "op-bad");
+    assert_eq!(op_rej["receipt"]["status"], "rejected");
+}
+
+#[tokio::test]
+async fn discovery_reports_multiple_interrupted_calls_across_cancelled_and_active_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = Some(
+        r#"[{"tenant":"a","objects":[{"kind":"agent","name":"multi"}]},{"tenant":"b","objects":[]}]"#,
+    );
+    let app = open_app(dir.path(), policy);
+    let api = router(app.clone());
+    let r = &app.runtime;
+    let k = "agent/a/multi";
+
+    // Run 1: claimed then cancelled -> leaves r1:1 unknown on a cancelled run.
+    r.send(
+        k,
+        "public:s1",
+        serde_json::json!({"op":"start","run_id":"r1","prompt":"first"}),
+    )
+    .unwrap();
+    r.send(
+        k,
+        "drv-1",
+        serde_json::json!({"op":"claim","call_id":"r1:1"}),
+    )
+    .unwrap();
+    r.send(
+        k,
+        "public:c1",
+        serde_json::json!({"op":"cancel","run_id":"r1"}),
+    )
+    .unwrap();
+
+    // Run 2: started and claimed -> leaves r2:1 started on an active run.
+    r.send(
+        k,
+        "public:s2",
+        serde_json::json!({"op":"start","run_id":"r2","prompt":"second"}),
+    )
+    .unwrap();
+    r.send(
+        k,
+        "drv-2",
+        serde_json::json!({"op":"claim","call_id":"r2:1"}),
+    )
+    .unwrap();
+
+    let (status, list) =
+        read_json(call(&api, Method::GET, "/operator/v1/interrupted-calls", O, "").await).await;
+    assert_eq!(status, StatusCode::OK);
+    let items = list["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["call_id"], "r1:1");
+    assert_eq!(items[0]["run_status"], "cancelled");
+    assert_eq!(items[0]["status"], "unknown");
+    assert_eq!(items[0]["allowed_actions"], serde_json::json!(["resolve"]));
+    assert_eq!(items[1]["call_id"], "r2:1");
+    assert_eq!(items[1]["run_status"], "active");
+    assert_eq!(items[1]["status"], "started");
+    assert_eq!(
+        items[1]["allowed_actions"],
+        serde_json::json!(["mark_unknown"])
+    );
 }

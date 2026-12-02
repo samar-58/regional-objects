@@ -1,4 +1,5 @@
 mod grants;
+mod recovery;
 use axum::{
     extract::{DefaultBodyLimit, Extension, Path, Query, Request, State},
     http::{header::AUTHORIZATION, StatusCode},
@@ -9,7 +10,7 @@ use axum::{
 };
 use regional_runtime::Runtime;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
@@ -25,7 +26,128 @@ use std::{
 use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
 
-type Api<T> = Result<T, StatusCode>;
+#[derive(Debug)]
+pub(crate) struct ApiError {
+    pub(crate) status: StatusCode,
+    body: Value,
+}
+
+impl ApiError {
+    pub(crate) fn new(
+        status: StatusCode,
+        code: &'static str,
+        message: impl Into<String>,
+        retryable: bool,
+    ) -> Self {
+        Self {
+            status,
+            body: json!({
+                "error": code,
+                "message": message.into(),
+                "retryable": retryable,
+            }),
+        }
+    }
+
+    pub(crate) fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "bad_request", message, false)
+    }
+
+    pub(crate) fn unauthorized() -> Self {
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "missing or invalid bearer token",
+            false,
+        )
+    }
+
+    pub(crate) fn forbidden(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "forbidden", message, false)
+    }
+
+    pub(crate) fn not_found(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, "not_found", message, false)
+    }
+
+    pub(crate) fn internal(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            message,
+            false,
+        )
+    }
+
+    pub(crate) fn from_runtime(err: regional_runtime::Error) -> Self {
+        use regional_runtime::Error as E;
+        let code = err.code();
+        let http = status(err.status());
+        let retryable = err.retryable();
+        match err {
+            E::Rejected { message, receipt } => Self {
+                status: http,
+                body: json!({
+                    "error": code,
+                    "message": message,
+                    "retryable": retryable,
+                    "receipt": external_receipt(receipt),
+                }),
+            },
+            E::TooLarge {
+                what,
+                limit,
+                actual,
+            } => Self::new(
+                http,
+                code,
+                format!("{what} is {actual} bytes, limit {limit}"),
+                retryable,
+            ),
+            E::InvalidKey(_) => Self::new(http, code, "invalid object key", retryable),
+            E::UnknownType(_) => Self::new(http, code, "unsupported object kind", retryable),
+            E::InvalidEventId(_) => Self::new(http, code, "invalid event id", retryable),
+            E::InvalidCommand(_) => Self::new(http, code, "invalid command", retryable),
+            E::EventConflict { .. } => Self::new(
+                http,
+                code,
+                "event id already committed with a different command",
+                retryable,
+            ),
+            E::Overloaded(_) => Self::new(http, code, "service overloaded; retry later", retryable),
+            E::Contended { .. } => Self::new(
+                http,
+                code,
+                "object contention; retry with the same event id",
+                retryable,
+            ),
+            E::Unconfirmed { .. } => Self::new(
+                http,
+                code,
+                "publication outcome unconfirmed; resend the same event id to verify",
+                retryable,
+            ),
+            E::Backend { .. } => Self::new(http, code, "authority unavailable", retryable),
+            E::Handler(_) => Self::new(http, code, "handler execution failed", retryable),
+            E::Corrupt(_) => Self::new(
+                http,
+                code,
+                "published object failed integrity check",
+                retryable,
+            ),
+            E::Local(_) => Self::new(http, code, "local storage failure", retryable),
+            _ => Self::new(http, code, "runtime error", retryable),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.status, Json(self.body)).into_response()
+    }
+}
+
+pub(crate) type Api<T> = Result<T, ApiError>;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
@@ -66,9 +188,10 @@ impl Limits {
         Ok(self)
     }
 }
-struct Tenant {
+pub(crate) struct Tenant {
     objects: Option<HashSet<grants::Object>>,
-    name: String,
+    pub(crate) granted_agents: Option<Vec<String>>,
+    pub(crate) name: String,
     slots: Arc<Semaphore>,
     bucket: Mutex<(f64, Instant)>,
 }
@@ -78,7 +201,7 @@ struct Credential {
     operator: bool,
     actor: Option<String>,
 }
-struct App {
+pub(crate) struct App {
     limits: Limits,
     runtime: Runtime,
     credentials: Vec<Credential>,
@@ -93,7 +216,7 @@ struct App {
     alarm_failures: AtomicU64,
 }
 
-fn valid(s: &str) -> bool {
+pub(crate) fn valid(s: &str) -> bool {
     (1..=64).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -129,10 +252,21 @@ impl App {
             let tenant = tenants
                 .entry(e.tenant.clone())
                 .or_insert_with(|| {
+                    let objects = grants
+                        .as_mut()
+                        .map(|g| g.remove(&e.tenant).expect("validated tenant grants"));
+                    let granted_agents = objects.as_ref().map(|objs| {
+                        let mut names: Vec<String> = objs
+                            .iter()
+                            .filter(|o| o.kind == "agent")
+                            .map(|o| o.name.clone())
+                            .collect();
+                        names.sort();
+                        names
+                    });
                     Arc::new(Tenant {
-                        objects: grants
-                            .as_mut()
-                            .map(|g| g.remove(&e.tenant).expect("validated tenant grants")),
+                        objects,
+                        granted_agents,
                         name: e.tenant,
                         slots: Arc::new(Semaphore::new(limits.tenant_slots)),
                         bucket: Mutex::new((f64::from(limits.tenant_burst), Instant::now())),
@@ -163,18 +297,25 @@ impl App {
     }
 }
 #[derive(Clone)]
-struct Access {
-    tenant: Arc<Tenant>,
-    operator: bool,
+pub(crate) struct Access {
+    pub(crate) tenant: Arc<Tenant>,
+    pub(crate) operator: bool,
     actor: Option<String>,
 }
 
 async fn admit(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Api<Response> {
     if app.draining.load(Ordering::Acquire) {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "draining",
+            "service is draining",
+            true,
+        ));
     }
     if req.uri().path().contains('%') {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(ApiError::bad_request(
+            "percent-encoded path segments are not allowed",
+        ));
     }
     let mut headers = req.headers().get_all(AUTHORIZATION).iter();
     let token = headers
@@ -182,9 +323,9 @@ async fn admit(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Api
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .filter(|s| (32..=256).contains(&s.len()))
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+        .ok_or_else(ApiError::unauthorized)?;
     if headers.next().is_some() {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err(ApiError::unauthorized());
     }
     let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
     let mut found = None;
@@ -193,20 +334,27 @@ async fn admit(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Api
             found = Some(c);
         }
     }
-    let c = found.ok_or(StatusCode::UNAUTHORIZED)?;
+    let c = found.ok_or_else(ApiError::unauthorized)?;
     if c.operator != req.uri().path().starts_with("/operator/") {
-        return Err(StatusCode::FORBIDDEN);
+        return Err(ApiError::forbidden(
+            "credential role does not permit this route",
+        ));
     }
     let limited = || {
         app.limited.fetch_add(1, Ordering::Relaxed);
-        StatusCode::TOO_MANY_REQUESTS
+        ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "tenant or process rate/concurrency limit reached",
+            true,
+        )
     };
     {
         let mut bucket = c
             .tenant
             .bucket
             .lock()
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .map_err(|_| ApiError::internal("rate limiter unavailable"))?;
         let now = Instant::now();
         bucket.0 = (bucket.0
             + now.duration_since(bucket.1).as_secs_f64() * f64::from(app.limits.tenant_rps))
@@ -237,30 +385,37 @@ async fn admit(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Api
     app.admitted.fetch_add(1, Ordering::Relaxed);
     tokio::time::timeout(Duration::from_secs(30), next.run(req))
         .await
-        .map_err(|_| StatusCode::REQUEST_TIMEOUT)
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::REQUEST_TIMEOUT,
+                "request_timeout",
+                "request timed out",
+                true,
+            )
+        })
 }
-type Leases = Arc<(
+pub(crate) type Leases = Arc<(
     tokio::sync::OwnedSemaphorePermit,
     tokio::sync::OwnedSemaphorePermit,
 )>;
-async fn work<F>(app: Arc<App>, leases: Leases, f: F) -> Api<Json<Value>>
+pub(crate) async fn work<F>(app: Arc<App>, leases: Leases, f: F) -> Api<Json<Value>>
 where
     F: FnOnce(&Runtime) -> Api<Value> + Send + 'static,
 {
     tokio::task::spawn_blocking(move || {
         let _leases = leases;
         let result = f(&app.runtime);
-        if result.as_ref().is_err_and(|s| s.is_server_error()) {
+        if result.as_ref().is_err_and(|e| e.status.is_server_error()) {
             app.failures.fetch_add(1, Ordering::Relaxed);
         }
         result.map(Json)
     })
     .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .map_err(|_| ApiError::internal("worker task failed"))?
 }
-fn key(a: &Access, kind: &str, name: &str) -> Api<String> {
+pub(crate) fn key(a: &Access, kind: &str, name: &str) -> Api<String> {
     if !matches!(kind, "agent" | "approval") || !valid(name) {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(ApiError::bad_request("invalid object kind or name"));
     }
     if a.tenant.objects.as_ref().is_some_and(|objects| {
         !objects.contains(&grants::Object {
@@ -268,7 +423,7 @@ fn key(a: &Access, kind: &str, name: &str) -> Api<String> {
             name: name.to_owned(),
         })
     }) {
-        return Err(StatusCode::FORBIDDEN);
+        return Err(ApiError::forbidden("object is not granted to this tenant"));
     }
     Ok(format!("{kind}/{}/{name}", a.tenant.name))
 }
@@ -288,17 +443,21 @@ async fn send(
 ) -> Api<Json<Value>> {
     let key = key(&a, &kind, &name)?;
     if !valid(&body.event_id) || !body.command.is_object() {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(ApiError::bad_request("invalid event_id or command"));
     }
     if kind == "agent" && regional_agent::is_internal(&body.command) {
-        return Err(StatusCode::FORBIDDEN);
+        return Err(ApiError::forbidden(
+            "internal command is not allowed on public ingress",
+        ));
     }
     if kind == "approval" && body.command["type"] == "Expire" {
-        return Err(StatusCode::FORBIDDEN);
+        return Err(ApiError::forbidden(
+            "internal command is not allowed on public ingress",
+        ));
     }
     work(app, l, move |r| {
         r.send(&key, &format!("public:{}", body.event_id), body.command)
-            .map_err(|e| status(e.status()))
+            .map_err(ApiError::from_runtime)
             .map(external_receipt)
     })
     .await
@@ -321,8 +480,8 @@ async fn inspect(
     let key = key(&a, &kind, &name)?;
     work(app, l, move |r| {
         r.inspect(&key)
-            .map_err(|e| status(e.status()))?
-            .ok_or(StatusCode::NOT_FOUND)
+            .map_err(ApiError::from_runtime)?
+            .ok_or_else(|| ApiError::not_found("object not found"))
     })
     .await
 }
@@ -334,13 +493,13 @@ async fn receipt(
 ) -> Api<Json<Value>> {
     let key = key(&a, &kind, &name)?;
     if !valid(&id) {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(ApiError::bad_request("invalid receipt event_id"));
     }
     work(app, l, move |r| {
         r.receipt(&key, &format!("public:{id}"))
-            .map_err(|e| status(e.status()))?
+            .map_err(ApiError::from_runtime)?
             .map(external_receipt)
-            .ok_or(StatusCode::NOT_FOUND)
+            .ok_or_else(|| ApiError::not_found("receipt not found"))
     })
     .await
 }
@@ -362,14 +521,16 @@ async fn reconcile(
     Json(body): Json<Resolution>,
 ) -> Api<Json<Value>> {
     if !a.operator {
-        return Err(StatusCode::FORBIDDEN);
+        return Err(ApiError::forbidden("operator credential required"));
     }
     let key = key(&a, "agent", &name)?;
     validate_action(&body.call_id, &body.event_id, &body.reason)?;
     if body.text.len() > 4096 {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(ApiError::bad_request("resolution text exceeds 4096 bytes"));
     }
-    let actor = a.actor.ok_or(StatusCode::FORBIDDEN)?;
+    let actor = a
+        .actor
+        .ok_or_else(|| ApiError::forbidden("operator actor required"))?;
     let command = match body.exit_code {
         Some(code) => serde_json::json!({"op":"resolve_sandbox","call_id":body.call_id,
             "reason":body.reason,"actor":actor,"text":body.text,"exit_code":code}),
@@ -378,7 +539,7 @@ async fn reconcile(
     };
     work(app, l, move |r| {
         r.send(&key, &format!("operator:{}", body.event_id), command)
-            .map_err(|e| status(e.status()))
+            .map_err(ApiError::from_runtime)
             .map(external_receipt)
     })
     .await
@@ -407,20 +568,20 @@ async fn events(
 ) -> Api<Json<Value>> {
     let key = key(&a, &kind, &name)?;
     if cursor.after < 0 || !(1..=100).contains(&cursor.limit) {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(ApiError::bad_request("invalid cursor parameters"));
     }
     work(app, l, move |r| {
         let rows = r
             .events(&key, cursor.after, cursor.limit)
-            .map_err(|e| status(e.status()))?
-            .ok_or(StatusCode::NOT_FOUND)?;
+            .map_err(ApiError::from_runtime)?
+            .ok_or_else(|| ApiError::not_found("object not found"))?;
         let mut events = Vec::with_capacity(rows.len());
         let mut next = cursor.after;
         for row in rows {
             let rev = row["revision"]
                 .as_i64()
                 .filter(|v| *v > next)
-                .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+                .ok_or_else(|| ApiError::internal("invalid event revision order"))?;
             next = rev;
             let mut item = serde_json::json!({"revision":rev});
             if let Some(id) = row["event_id"]
@@ -436,16 +597,21 @@ async fn events(
     .await
 }
 
-fn validate_action(call: &str, event: &str, reason: &str) -> Api<()> {
-    let valid_call = call.rsplit_once(':').is_some_and(|(run, n)| {
+pub(crate) fn valid_call_id(call: &str) -> bool {
+    call.rsplit_once(':').is_some_and(|(run, n)| {
         (1..=64).contains(&run.len())
             && run
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
             && n.parse::<u64>().is_ok_and(|v| v > 0 && v.to_string() == n)
-    });
-    if !valid_call || !valid(event) || reason.trim().is_empty() || reason.len() > 1024 {
-        return Err(StatusCode::BAD_REQUEST);
+    })
+}
+
+fn validate_action(call: &str, event: &str, reason: &str) -> Api<()> {
+    if !valid_call_id(call) || !valid(event) || reason.trim().is_empty() || reason.len() > 1024 {
+        return Err(ApiError::bad_request(
+            "invalid call_id, event_id, or reason",
+        ));
     }
     Ok(())
 }
@@ -463,13 +629,18 @@ async fn mark_unknown(
     Path(name): Path<String>,
     Json(body): Json<MarkUnknown>,
 ) -> Api<Json<Value>> {
+    if !a.operator {
+        return Err(ApiError::forbidden("operator credential required"));
+    }
     let key = key(&a, "agent", &name)?;
-    let actor = a.actor.ok_or(StatusCode::FORBIDDEN)?;
+    let actor = a
+        .actor
+        .ok_or_else(|| ApiError::forbidden("operator actor required"))?;
     validate_action(&body.call_id, &body.event_id, &body.reason)?;
     let command = serde_json::json!({"op":"operator_mark_unknown","actor":actor,"reason":body.reason,"call_id":body.call_id});
     work(app, l, move |r| {
         r.send(&key, &format!("operator:{}", body.event_id), command)
-            .map_err(|e| status(e.status()))
+            .map_err(ApiError::from_runtime)
             .map(external_receipt)
     })
     .await
@@ -480,6 +651,14 @@ fn router(app: Arc<App>) -> Router {
         .route("/v1/{kind}/{name}", get(inspect))
         .route("/v1/{kind}/{name}/events", post(send).get(events))
         .route("/v1/{kind}/{name}/receipts/{id}", get(receipt))
+        .route(
+            "/operator/v1/interrupted-calls",
+            get(recovery::list_interrupted_calls),
+        )
+        .route(
+            "/operator/v1/agent/{name}/evidence",
+            get(recovery::agent_evidence),
+        )
         .route("/operator/v1/agent/{name}/resolve", post(reconcile))
         .route("/operator/v1/agent/{name}/mark-unknown", post(mark_unknown))
         .route("/operator/metrics", get(metrics))

@@ -31,13 +31,107 @@ A lost or timed-out response may follow a committed write. Retry with the origin
 
 ## Operations
 
-Provision a separate credential with `"operator":true` and a stable `"actor":"support1"` for each operator and tenant. The authenticated configuration supplies the actor in the durable resolution. After confirming a driver abandoned a started operation, POST `{"event_id":"lost1","call_id":"run1:1","reason":"Driver terminated during provider request"}` to `/operator/v1/agent/{name}/mark-unknown`. The call records the authenticated actor and reason. Inspect the provider independently before resolving the unknown outcome. POST to `/operator/v1/agent/{name}/resolve` with a JSON object such as:
+Provision a separate credential with `"operator":true` and a stable `"actor":"support1"` for each operator and tenant. The authenticated configuration derives both the tenant and the actor; non-operator tokens receive 403 on `/operator/...`, and operator tokens receive 403 on `/v1/...`. All operator recovery `GET` endpoints are strictly read-only, never create storage or acquire ownership, never replay calls automatically, and stay separate from the dispatch wake queue.
+
+### Operator recovery contract
+
+#### List interrupted calls (`GET /operator/v1/interrupted-calls`)
+
+Bounded, tenant- and grant-scoped discovery of agent calls in `started` or `unknown` status. Query parameters reject unknown fields with 400:
+
+- `after`: optional exclusive lexicographical cursor over the tenant's sorted granted `agent` names (1–64 ASCII letters, digits, hyphens or underscores when non-empty; otherwise 400).
+- `limit`: optional integer bounding how many granted `agent` objects are scanned per request (default `25`, range `1..=50`; otherwise 400).
+
+When `REGIONAL_OBJECT_GRANTS` is configured (`discovery_mode: "fixed_grants"`), the server scans up to `limit` granted `agent` objects for the authenticated tenant only, skips unpublished objects without creating them, never inspects `approval` objects or other tenants, and returns `200 OK`:
+
+```json
+{
+  "tenant": "demo",
+  "discovery_mode": "fixed_grants",
+  "scanned_agents": 2,
+  "total_granted_agents": 3,
+  "has_more": true,
+  "next_after": "session-2",
+  "items": [
+    {
+      "agent": "session-1",
+      "revision": 4,
+      "call_id": "run1:1",
+      "run_id": "run1",
+      "run_status": "active",
+      "kind": "model",
+      "status": "started",
+      "tool_op": null,
+      "last_confirmed_stage": "claimed",
+      "execution": null,
+      "sandbox_id": null,
+      "command_id": null,
+      "cleanup_pending": false,
+      "unknown_audit": null,
+      "allowed_actions": ["mark_unknown"]
+    }
+  ]
+}
+```
+
+A page may return an empty `items` array with `has_more: true` when the scanned slice has no interrupted calls; continue paging with `?after=<next_after>&limit=<limit>` until `has_more` is `false` (`next_after: null`).
+
+When `REGIONAL_OBJECT_GRANTS` is unset (unbounded development configuration), tenant-wide enumeration is explicitly disabled rather than scanning storage across tenants. `GET /operator/v1/interrupted-calls` returns `501 Not Implemented` without incrementing `regional_runtime_errors_total`:
+
+```json
+{
+  "error": "discovery_requires_object_grants",
+  "message": "Tenant-wide interrupted-call discovery requires REGIONAL_OBJECT_GRANTS; inspect a known agent directly at GET /operator/v1/agent/{name}/evidence.",
+  "retryable": false
+}
+```
+
+#### Read last confirmed evidence (`GET /operator/v1/agent/{name}/evidence`)
+
+Read-only evidence view for one agent owned by the authenticated operator's tenant. Works in both fixed-grant mode (returning `403` for ungranted names) and unbounded mode (scoped to `agent/{tenant}/{name}`). Returns `404` if the agent has never been published. Optional query parameter `call_id` (`<run_id>:<positive_u64>`; otherwise `400`) focuses `call`, `calls`, and `interrupted_calls` on that single call and returns `404` (`call_not_found`) if absent. Unknown query parameters return `400`.
+
+```json
+{
+  "tenant": "demo",
+  "agent": "session",
+  "revision": 4,
+  "last_confirmed_transition": {
+    "revision": 4,
+    "source": "internal",
+    "status": "applied",
+    "summary": {"claimed": true, "kind": "model", "run_id": "run1", "call_id": "run1:1"}
+  },
+  "call": null,
+  "interrupted_calls": [],
+  "calls": [],
+  "runs": [{"run_id": "run1", "status": "active", "transcript_entries": 1, "call_count": 1}],
+  "wake": {"pending_dispatch": false, "next_alarm": null}
+}
+```
+
+Redaction rules:
+
+- Transcripts, user prompts, assistant text, workspace file paths/contents, tool arguments, sandbox commands/output, bearer tokens and provider secrets are never returned.
+- `last_confirmed_transition.event_id` is included only for `public` and `operator` transitions (with its internal prefix stripped) and omitted for `internal` (driver) and `alarm` transitions.
+- `last_confirmed_transition.summary` includes only allowlisted metadata fields (`run_id`, `call_id`, `kind`, `status`, `claimed`, `accepted`, `approved`, `replayed`).
+- `calls[*]` includes `tool_op` (operation name only), `last_confirmed_stage` (`pending`, `awaiting_approval`, `claimed`, `marked_unknown`, `sandbox_planned`, `sandbox_submit_attempted`, `sandbox_handle_recorded`, `completed`, `resolved`, `cancelled`), confirmed sandbox provider IDs (`execution`, `sandbox_id`, `command_id`, `cleanup_pending`), `unknown_audit`, `resolution`, redacted `result_summary`, `allowed_actions` (`["mark_unknown"]` for `started`, `["resolve"]` for `unknown`, `[]` otherwise), and `reconciliation_guidance`.
+
+#### Audited reconciliation mutations
+
+Reuse the existing audited endpoints; neither performs automatic replay:
+
+1. After confirming a driver abandoned a `started` call, `POST /operator/v1/agent/{name}/mark-unknown` with `{"event_id":"lost1","call_id":"run1:1","reason":"Driver terminated during provider request"}`. The call records the authenticated `actor` and `reason`.
+2. Inspect the external provider independently before resolving an `unknown` call (a timeout, crash, malformed reply or sandbox deletion does not prove non-execution). `POST /operator/v1/agent/{name}/resolve` with:
 
 ```json
 {"event_id":"resolution1","call_id":"run1:1","reason":"Verified provider record 123","text":"Recovered provider response"}
 ```
 
-This resolves an unknown model call with a text response. Include an integer `exit_code` (0–255) to resolve a sandbox call using its recovered output. The endpoint constructs one of these two handler commands. Operator credentials also have access to process-wide aggregate counters at `GET /operator/metrics`.
+This resolves an unknown model call with a text response. Include an integer `exit_code` (0–255) to resolve a sandbox call using its recovered output. The endpoint constructs one of these two handler commands.
+
+#### Error responses and metrics
+
+Error responses return JSON `{"error":"<code>","message":"<text>","retryable":<bool>}`. Handler rejections (`422`) also include `"receipt"` carrying the caller's own durable rejection receipt with the internal `event_id` prefix stripped. Operator credentials also have access to process-wide aggregate counters at `GET /operator/metrics`.
 
 `GET /health` checks process liveness. `GET /ready` returns 503 during drain or after a failed scheduler pass. The scheduler runs once per second on its own blocking task. Operator metrics include the number of alarms fired and the count of individual key failures reported by successful scans. Failed scans increment the runtime error counter. SIGTERM and Ctrl-C close admission, finish active work and stop the scheduler.
 
@@ -58,7 +152,7 @@ The historical development default leaves object names unbounded when `REGIONAL_
 export REGIONAL_OBJECT_GRANTS='[{"tenant":"demo","objects":[{"kind":"agent","name":"session"},{"kind":"approval","name":"review"}]}]'
 ```
 
-List every credentialed tenant exactly once. Each list contains 0–1,024 distinct, case-sensitive kind/name pairs. An empty list denies all object access for that tenant. The daemon rejects malformed policies, missing or extra tenants, duplicate grants, unsupported kinds and invalid names at startup. Every credential for a tenant shares its list, including operators. An authenticated request for a valid, unlisted object receives 403 before object dispatch on commands, inspection, history, receipts and operator actions.
+List every credentialed tenant exactly once. Each list contains 0–1,024 distinct, case-sensitive kind/name pairs. An empty list denies all object access for that tenant. The daemon rejects malformed policies, missing or extra tenants, duplicate grants, unsupported kinds and invalid names at startup. Every credential for a tenant shares its list, including operators. An authenticated request for a valid, unlisted object receives 403 before object dispatch on commands, inspection, history, receipts, operator evidence and operator actions. Bounded interrupted-call discovery at `GET /operator/v1/interrupted-calls` scans only the authenticated tenant's granted `agent` names and returns `501` when `REGIONAL_OBJECT_GRANTS` is unset.
 
 With a fresh authority and identical fixed grants on all ingress servers, each tenant can address at most the number of pairs on its list across replicas and restarts. This guarantee covers HTTP ingress. Direct runtime or storage writers require separate controls. Servers validate their own copy of the policy. Pin the same configuration revision across the deployment and drain servers with obsolete grants before enabling traffic. Removing or rotating grants leaves earlier objects and scheduled work in storage. Over time the cumulative set can include every previously granted pair.
 
