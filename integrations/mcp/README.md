@@ -58,7 +58,7 @@ Point a stdio server entry at the absolute bridge path. Supply `REGIONAL_TOKEN` 
 }
 ```
 
-`regional_run` queues a batch. `regional_status` returns the run status and each call's result. A client can reconnect with the same object and run ID. To confine a Claude Code run to this workspace, launch it with the bridge as its only MCP server and disable built-in tools, as in the live demo. Other tools enabled in the client keep their own permissions.
+`regional_run` queues a batch. `regional_status` reads `GET /v1/agent/{name}/runs/{run_id}` and returns the run status and ordered call results. An archived run returns its final status with `archived: true` and an empty call list. A client can reconnect with the same object and run ID. To confine a Claude Code run to this workspace, launch it with the bridge as its only MCP server and disable built-in tools, as in the live demo. Other tools enabled in the client keep their own permissions.
 
 ### Direct HTTP
 
@@ -76,7 +76,7 @@ The POST acknowledges admission. Inspect the named run and its calls to get the 
 
 Each shell receives a private copy of the workspace. Its completion carries a digest of that input and only the changed or deleted files. The agent checks the current digest and call status, then publishes the file changes, tool result and continuation in one turn. A worker crash before publication leaves the old files and a started call for operator recovery. After publication a fresh worker recovers the files and original receipt together. Late completions after cancellation cannot update files. A shell that exits nonzero can still commit valid edits it made before exit. A runner failure, invalid final tree or oversized atomic patch leaves the old files intact.
 
-The current workspace supports 64 UTF-8 files of up to 4 KiB each. The default serialized command limit is 64 KiB, including the patch. Shell output is bounded to 4 KiB. The guest supplies BusyBox, a private in-memory workspace, a 20-second command timeout, and no external network or host command forwarding. Empty directories and executable bits do not persist. One object admits 32 lifetime runs and one active run at a time. Larger repositories, binary artifacts, installing packages, and production multi-tenant isolation need separate work. See the [guest runner](../../guest-shell/README.md), [worker](../../crates/worker/README.md) and [agent limits](../../crates/agent/README.md).
+The current workspace supports 64 UTF-8 files of up to 4 KiB each. The default serialized command limit is 64 KiB, including the patch. Shell output is bounded to 4 KiB. The guest supplies BusyBox, a private in-memory workspace, a 20-second command timeout, and no external network or host command forwarding. Empty directories and executable bits do not persist. One object admits one active run at a time, retains up to 32 detailed runs, and can keep up to 4,096 archived terminal run IDs. Larger repositories, binary artifacts, installing packages, and production multi-tenant isolation need separate work. See the [guest runner](../../guest-shell/README.md), [worker](../../crates/worker/README.md) and [agent limits](../../crates/agent/README.md).
 
 ## Running a CLI binary inside Linux
 

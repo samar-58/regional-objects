@@ -164,6 +164,19 @@ fn unconfirmed_local_turn_is_never_trusted() {
     backend.drop_publish.store(true, Relaxed);
     let e = rt.send(KEY, "e2", json!({"add": 10})).unwrap_err();
     assert!(matches!(e, Error::Unconfirmed { .. }), "{e}");
+    let metrics = rt.commit_metrics();
+    let count = |name| {
+        metrics
+            .stages
+            .iter()
+            .find(|stage| stage.stage == name)
+            .unwrap()
+            .count
+    };
+    assert_eq!(count("sqlite_commit"), 2);
+    assert_eq!(count("publish"), 2);
+    assert_eq!(count("publish_attempt"), 5);
+    assert!(metrics.publish_attempt_bytes_total > metrics.snapshot_read_bytes_total);
     backend.drop_publish.store(false, Relaxed);
     backend.take();
     let (fresh, r) = rt.send_fresh(KEY, "e3", json!({"add": 100})).unwrap();
@@ -328,4 +341,28 @@ fn unchanged_agent_reads_skip_downloads_and_observe_remote_cancellation() {
         2,
         "changed revision fetched once"
     );
+}
+
+#[cfg(feature = "agent")]
+#[test]
+fn agent_run_inspection_reads_the_published_head_once_even_when_absent() {
+    let (_dir, backend, rt) = setup();
+    let key = "agent/acme/job";
+    assert_eq!(rt.inspect_agent_run(key, "r").unwrap(), None);
+    assert_eq!(backend.take(), (1, 0));
+
+    rt.send(
+        key,
+        "start",
+        json!({"op":"start","run_id":"r","prompt":"test"}),
+    )
+    .unwrap();
+    backend.take();
+    assert_eq!(rt.inspect_agent_run(key, "missing").unwrap(), None);
+    assert_eq!(backend.take(), (0, 1));
+    assert_eq!(
+        rt.inspect_agent_run(key, "r").unwrap().unwrap()["run_id"],
+        "r"
+    );
+    assert_eq!(backend.take(), (0, 1));
 }

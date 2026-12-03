@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 const MAX_RUNS: usize = 32;
+const MAX_ARCHIVED_RUNS: usize = 4096;
 const MAX_CALLS: usize = 64; // Per run, including model requests.
 const MAX_FILES: usize = 64;
 const MAX_TEXT: usize = 4096;
@@ -266,9 +267,15 @@ impl Call {
 
 #[derive(Default, Serialize, Deserialize)]
 struct State {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    archived_runs: usize,
     runs: Vec<Run>,
     calls: Vec<Call>,
     files: BTreeMap<String, String>,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 impl State {
@@ -316,6 +323,7 @@ impl State {
 
     fn start(
         &mut self,
+        tx: &Transaction,
         id: String,
         prompt: String,
         tools: Option<Vec<Tool>>,
@@ -336,12 +344,6 @@ impl State {
             }
             return Ok(json!({"run_id":id,"status":self.runs[r].status}));
         }
-        if self.runs.len() >= MAX_RUNS {
-            return Err("run limit exceeded".into());
-        }
-        if self.runs.iter().any(|r| r.status == Active) {
-            return Err("another run is active".into());
-        }
         let input = if let Some(batch) = &tools {
             if batch.is_empty() {
                 return Err("empty tool batch".into());
@@ -351,6 +353,18 @@ impl State {
         } else {
             json!({"role":"user","text":prompt})
         };
+        if let Some((status, digest)) = self.archived_run(tx, &id)? {
+            if digest != input_digest(&input)? {
+                return Err("run_id conflict".into());
+            }
+            return Ok(json!({"run_id":id,"status":status}));
+        }
+        if self.runs.iter().any(|r| r.status == Active) {
+            return Err("another run is active".into());
+        }
+        if self.runs.len() >= MAX_RUNS {
+            self.archive_oldest_settled(tx)?;
+        }
         self.runs.push(Run {
             external: tools.is_some(),
             run_id: id.clone(),
@@ -366,6 +380,89 @@ impl State {
             self.enqueue(r, None);
         }
         Ok(json!({"run_id":id,"status":"active"}))
+    }
+
+    fn archived_run(
+        &self,
+        tx: &Transaction,
+        id: &str,
+    ) -> Result<Option<(String, Vec<u8>)>, String> {
+        if self.archived_runs == 0 {
+            return Ok(None);
+        }
+        tx.query_row(
+            "SELECT status, digest FROM regional_agent_archive WHERE run_id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(error)
+    }
+
+    fn archive_oldest_settled(&mut self, tx: &Transaction) -> Result<(), String> {
+        if self.archived_runs >= MAX_ARCHIVED_RUNS {
+            return Err("archived run limit exceeded".into());
+        }
+        let index = self
+            .runs
+            .iter()
+            .position(|run| {
+                matches!(run.status, Completed | Cancelled)
+                    && self
+                        .calls
+                        .iter()
+                        .filter(|call| call.run_id == run.run_id)
+                        .all(|call| {
+                            matches!(call.status, Completed | Cancelled)
+                                && !call.cleanup_pending
+                                && call.resolution.is_none()
+                                && call.unknown_audit.is_none()
+                        })
+            })
+            .ok_or("run limit exceeded: all retained runs require detailed evidence")?;
+        let run = &self.runs[index];
+        let status = if run.status == Completed {
+            "completed"
+        } else {
+            "cancelled"
+        };
+        let digest = input_digest(run.transcript.first().ok_or("missing original run input")?)?;
+        if self.archived_runs == 0 {
+            tx.execute_batch(
+                "CREATE TABLE regional_agent_archive (
+                    run_id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    digest BLOB NOT NULL
+                 ) WITHOUT ROWID;
+                 CREATE TABLE regional_agent_used_execution (
+                    tenant TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    PRIMARY KEY (tenant, name)
+                 ) WITHOUT ROWID;",
+            )
+            .map_err(error)?;
+        }
+        tx.execute(
+            "INSERT INTO regional_agent_archive VALUES (?1,?2,?3)",
+            rusqlite::params![run.run_id, status, digest],
+        )
+        .map_err(error)?;
+        for identity in self
+            .calls
+            .iter()
+            .filter(|call| call.run_id == run.run_id)
+            .filter_map(|call| call.execution.as_ref())
+        {
+            tx.execute(
+                "INSERT INTO regional_agent_used_execution VALUES (?1,?2)",
+                [&identity.tenant, &identity.name],
+            )
+            .map_err(error)?;
+        }
+        self.calls.retain(|call| call.run_id != run.run_id);
+        self.runs.remove(index);
+        self.archived_runs += 1;
+        Ok(())
     }
 
     fn claim(&mut self, id: String) -> Result<Value, String> {
@@ -525,11 +622,16 @@ impl State {
         Ok(json!({"accepted":true,"status":"completed","approved":approved}))
     }
 
-    fn transition(&mut self, cmd: Command) -> Result<Value, String> {
+    fn transition(&mut self, tx: &Transaction, cmd: Command) -> Result<Value, String> {
         match cmd {
-            Command::Start { run_id, prompt } => self.start(run_id, prompt, None),
-            Command::RunTools { run_id, tools } => self.start(run_id, String::new(), Some(tools)),
+            Command::Start { run_id, prompt } => self.start(tx, run_id, prompt, None),
+            Command::RunTools { run_id, tools } => {
+                self.start(tx, run_id, String::new(), Some(tools))
+            }
             Command::Cancel { run_id } => {
+                if let Some((status, _)) = self.archived_run(tx, &run_id)? {
+                    return Ok(json!({"run_id":run_id,"status":status}));
+                }
                 let r = self.run(&run_id)?;
                 if self.runs[r].status == Active {
                     self.runs[r].status = Cancelled;
@@ -569,6 +671,9 @@ impl State {
                     .iter()
                     .any(|other| other.execution.as_ref() == Some(&execution))
                 {
+                    return Err("execution identity already in use".into());
+                }
+                if self.archived_runs > 0 && tx.query_row("SELECT EXISTS(SELECT 1 FROM regional_agent_used_execution WHERE tenant=?1 AND name=?2)", [&execution.tenant,&execution.name], |row| row.get::<_,bool>(0)).map_err(error)? {
                     return Err("execution identity already in use".into());
                 }
                 self.calls[c].execution = Some(execution);
@@ -753,6 +858,7 @@ fn error(e: impl std::fmt::Display) -> String {
 const STORAGE_VERSION: i64 = 2;
 const APPROVAL_STORAGE_VERSION: i64 = 3;
 const EXTERNAL_STORAGE_VERSION: i64 = 4;
+const ARCHIVE_STORAGE_VERSION: i64 = 5;
 const INSPECT_VERSION: i64 = 1;
 
 fn load(tx: &Transaction) -> Result<State, String> {
@@ -769,16 +875,30 @@ fn load(tx: &Transaction) -> Result<State, String> {
         .optional()
         .map_err(error)?;
     match data {
-        Some((1 | STORAGE_VERSION | APPROVAL_STORAGE_VERSION | EXTERNAL_STORAGE_VERSION, body)) => {
-            serde_json::from_str(&body).map_err(error)
-        }
+        Some((
+            1
+            | STORAGE_VERSION
+            | APPROVAL_STORAGE_VERSION
+            | EXTERNAL_STORAGE_VERSION
+            | ARCHIVE_STORAGE_VERSION,
+            body,
+        )) => serde_json::from_str(&body).map_err(error),
         Some((_, _)) => Err("unsupported regional agent version".into()),
         None => Err("missing regional agent record".into()),
     }
 }
 
+fn input_digest(input: &Value) -> Result<Vec<u8>, String> {
+    use sha2::{Digest, Sha256};
+    let mut canonical = input.clone();
+    canonical.sort_all_objects();
+    Ok(Sha256::digest(serde_json::to_vec(&canonical).map_err(error)?).to_vec())
+}
+
 fn storage_version(state: &State) -> i64 {
-    if state.runs.iter().any(|r| r.external) {
+    if state.archived_runs > 0 {
+        ARCHIVE_STORAGE_VERSION
+    } else if state.runs.iter().any(|r| r.external) {
         EXTERNAL_STORAGE_VERSION
     } else if state.calls.iter().any(|c| c.kind == "approval") {
         APPROVAL_STORAGE_VERSION
@@ -790,7 +910,7 @@ fn storage_version(state: &State) -> i64 {
 pub fn apply(tx: &Transaction, cmd: &Value) -> Result<Value, String> {
     let command = Command::deserialize(cmd).map_err(error)?;
     let mut state = load(tx)?;
-    let result = state.transition(command)?;
+    let result = state.transition(tx, command)?;
     let body = serde_json::to_string(&state).map_err(error)?;
     tx.execute_batch("CREATE TABLE IF NOT EXISTS regional_agent(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, body TEXT NOT NULL) STRICT").map_err(error)?;
     // Publish the format fence with the body, including for declined claims.
@@ -828,6 +948,25 @@ pub fn has_pending_cleanup(tx: &Transaction) -> Result<bool, String> {
     .map_err(error)
 }
 
+/// Read the retained results or compact archived status of a single run.
+pub fn inspect_run(tx: &Transaction, run_id: &str) -> Result<Option<Value>, String> {
+    let state = load(tx)?;
+    if let Ok(index) = state.run(run_id) {
+        let calls: Vec<_> = state
+            .calls
+            .iter()
+            .filter(|c| c.run_id == run_id)
+            .map(|c| json!({"call_id":c.call_id,"kind":c.kind,"status":c.status,"result":c.result}))
+            .collect();
+        return Ok(Some(
+            json!({"run_id":run_id,"status":state.runs[index].status,"archived":false,"calls":calls}),
+        ));
+    }
+    Ok(state
+        .archived_run(tx, run_id)?
+        .map(|(status, _)| json!({"run_id":run_id,"status":status,"archived":true,"calls":[]})))
+}
+
 pub fn inspect(tx: &Transaction) -> Result<Value, String> {
     let mut state = serde_json::to_value(load(tx)?).map_err(error)?;
     state["version"] = json!(INSPECT_VERSION);
@@ -859,9 +998,43 @@ mod tests {
     }
 
     #[test]
+    fn full_archive_refuses_new_ids_but_still_recognizes_retries() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let tx = conn.transaction().unwrap();
+        let mut state = State::default();
+        for n in 0..MAX_ARCHIVED_RUNS + MAX_RUNS {
+            let id = format!("r{n}");
+            state.start(&tx, id.clone(), "work".into(), None).unwrap();
+            state
+                .transition(&tx, Command::Cancel { run_id: id })
+                .unwrap();
+        }
+        assert_eq!(storage_version(&state), ARCHIVE_STORAGE_VERSION);
+        assert_eq!(state.archived_runs, MAX_ARCHIVED_RUNS);
+        assert_eq!(
+            state
+                .start(&tx, "new".into(), "work".into(), None)
+                .unwrap_err(),
+            "archived run limit exceeded"
+        );
+        assert_eq!(
+            state.start(&tx, "r0".into(), "work".into(), None).unwrap()["status"],
+            "cancelled"
+        );
+        assert_eq!(
+            state
+                .start(&tx, "r0".into(), "other".into(), None)
+                .unwrap_err(),
+            "run_id conflict"
+        );
+    }
+
+    #[test]
     fn exhausted_run_can_finish_without_new_tools() {
         let mut s = State::default();
-        s.start("r".into(), "prompt".into(), None).unwrap();
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let tx = conn.transaction().unwrap();
+        s.start(&tx, "r".into(), "prompt".into(), None).unwrap();
         for round in 0..31 {
             let model = format!("r:{}", round * 2 + 1);
             s.claim(model.clone()).unwrap();

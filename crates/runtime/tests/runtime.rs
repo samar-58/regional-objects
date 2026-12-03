@@ -735,3 +735,66 @@ fn shared_worker_is_released_and_reopen_reads_new_authority() {
     );
     drop(rt);
 }
+
+#[test]
+fn commit_metrics_cover_commands_rejections_and_alarms_across_handlers() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("authority.sqlite");
+    let rt = Runtime::open_with(&path, config()).unwrap();
+    let peer = Runtime::open_with(&path, config()).unwrap();
+    let count = |name| {
+        peer.commit_metrics()
+            .stages
+            .into_iter()
+            .find(|stage| stage.stage == name)
+            .unwrap()
+            .count
+    };
+
+    rt.send(AP, "request", request(100)).unwrap();
+    let first = peer.commit_metrics();
+    for stage in first.stages {
+        assert_eq!(stage.count, 1, "{}", stage.stage);
+        for (bound, count) in regional_runtime::COMMIT_STAGE_BOUNDS_NS
+            .into_iter()
+            .zip(stage.cumulative_buckets)
+        {
+            assert_eq!(count, u64::from(stage.nanoseconds_total <= bound));
+        }
+    }
+    assert!(first.snapshot_read_bytes_total > 0);
+    assert_eq!(
+        first.snapshot_read_bytes_total,
+        first.publish_attempt_bytes_total
+    );
+    assert_eq!(first.restored_bytes_total, 0);
+
+    rt.send(AP, "request", request(100)).unwrap();
+    rt.inspect(AP).unwrap();
+    assert_eq!(count("local_stage"), 2);
+    assert_eq!(count("apply"), 1);
+    assert_eq!(count("sqlite_commit"), 1);
+    assert_eq!(
+        peer.commit_metrics().snapshot_read_bytes_total,
+        first.snapshot_read_bytes_total
+    );
+
+    assert!(matches!(
+        rt.send("counter/acme/test", "reject", json!({"fail": "rejected"})),
+        Err(Error::Rejected { .. })
+    ));
+    assert_eq!(rt.tick(100).unwrap(), 1);
+    assert_eq!(count("apply"), 3);
+    assert_eq!(count("pending"), 3);
+    assert_eq!(count("sqlite_commit"), 3);
+    assert_eq!(count("snapshot_read"), 3);
+    assert_eq!(count("publish_attempt"), 3);
+    assert!(peer.commit_metrics().snapshot_read_bytes_total > first.snapshot_read_bytes_total);
+
+    let cold = Runtime::open_worker(&path, config()).unwrap();
+    cold.send(AP, "request", request(100)).unwrap();
+    let cold_metrics = cold.commit_metrics();
+    assert!(cold_metrics.restored_bytes_total > 0);
+    assert_eq!(cold_metrics.snapshot_read_bytes_total, 0);
+    assert_eq!(cold_metrics.publish_attempt_bytes_total, 0);
+}

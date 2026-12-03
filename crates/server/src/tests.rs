@@ -1304,3 +1304,123 @@ async fn external_tool_access_is_per_credential_and_cannot_publish_results() {
         StatusCode::FORBIDDEN
     );
 }
+
+#[tokio::test]
+async fn operator_metrics_export_bounded_commit_stage_totals() {
+    let (_d, app, api) = setup();
+    let post = call(
+        &api,
+        Method::POST,
+        "/v1/agent/job/events",
+        A,
+        r#"{"event_id":"private-event","command":{"op":"start","run_id":"private-run","prompt":"private-prompt"}}"#,
+    )
+    .await;
+    assert_eq!(post.status(), StatusCode::OK);
+    let metrics = call(&api, Method::GET, "/operator/metrics", O, "").await;
+    assert_eq!(metrics.status(), StatusCode::OK);
+    let body = to_bytes(metrics.into_body(), 65536).await.unwrap();
+    let body = std::str::from_utf8(&body).unwrap();
+    assert!(body.lines().any(|line| line == "regional_admitted_total 2"));
+    let snapshot = app.runtime.commit_metrics();
+    assert!(body.contains("# TYPE regional_commit_stage_nanoseconds histogram"));
+    for stage in snapshot.stages {
+        assert!(body.lines().any(|line| line
+            == format!(
+                "regional_commit_stage_nanoseconds_bucket{{stage=\"{}\",le=\"+Inf\"}} {}",
+                stage.stage, stage.count
+            )));
+        for (bound, count) in COMMIT_STAGE_BOUNDS_NS
+            .into_iter()
+            .zip(stage.cumulative_buckets)
+        {
+            assert!(body.lines().any(|line| line
+                == format!(
+                "regional_commit_stage_nanoseconds_bucket{{stage=\"{}\",le=\"{bound}\"}} {count}",
+                stage.stage
+            )));
+        }
+        assert!(body.lines().any(|line| line
+            == format!(
+                "regional_commit_stage_nanoseconds_count{{stage=\"{}\"}} {}",
+                stage.stage, stage.count
+            )));
+        assert!(body.lines().any(|line| line
+            == format!(
+                "regional_commit_stage_nanoseconds_sum{{stage=\"{}\"}} {}",
+                stage.stage, stage.nanoseconds_total
+            )));
+    }
+    assert!(snapshot.publish_attempt_bytes_total > 0);
+    assert!(body.lines().any(|line| line
+        == format!(
+            "regional_commit_publish_attempt_bytes_total {}",
+            snapshot.publish_attempt_bytes_total
+        )));
+    assert!(!body.contains("private-"));
+}
+
+#[tokio::test]
+async fn run_inspection_returns_only_the_requested_snapshot_and_enforces_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = r#"[
+        {"tenant":"a","objects":[{"kind":"agent","name":"job"},{"kind":"agent","name":"unused"},{"kind":"approval","name":"job"}]},
+        {"tenant":"b","objects":[{"kind":"agent","name":"job"}]}
+    ]"#;
+    let app = open_app(dir.path(), Some(policy));
+    let api = router(app.clone());
+    let run = "/v1/agent/job/runs/r.1";
+    let body = r#"{"event_id":"run","command":{"op":"run_tools","run_id":"r.1","tools":[{"op":"write_file","path":"one.txt","content":"hello"},{"op":"read_file","path":"one.txt"}]}}"#;
+    assert_eq!(
+        call(&api, Method::POST, "/v1/agent/job/events", A2, body)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    for (event, call_id) in [("write", "r.1:1"), ("read", "r.1:2")] {
+        app.runtime
+            .send(
+                "agent/a/job",
+                event,
+                json!({"op":"claim","call_id":call_id}),
+            )
+            .unwrap();
+    }
+    app.runtime
+        .send(
+            "agent/a/job",
+            "other",
+            json!({"op":"start","run_id":"other","prompt":"unrelated"}),
+        )
+        .unwrap();
+
+    let (status, body) = read_json(call(&api, Method::GET, run, A, "").await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({"run_id":"r.1","status":"completed","archived":false,"calls":[
+            {"call_id":"r.1:1","kind":"tool","status":"completed","result":{"ok":true}},
+            {"call_id":"r.1:2","kind":"tool","status":"completed","result":{"ok":true,"content":"hello"}}
+        ]})
+    );
+
+    for (path, token, status) in [
+        (run, "bad", StatusCode::UNAUTHORIZED),
+        (run, O, StatusCode::FORBIDDEN),
+        (run, B, StatusCode::NOT_FOUND),
+        ("/v1/agent/denied/runs/r.1", A, StatusCode::FORBIDDEN),
+        ("/v1/agent/unused/runs/r.1", A, StatusCode::NOT_FOUND),
+        ("/v1/agent/job/runs/missing", A, StatusCode::NOT_FOUND),
+        ("/v1/agent/job/runs/r%2f1", A, StatusCode::BAD_REQUEST),
+        ("/v1/agent/job/runs/r:1", A, StatusCode::BAD_REQUEST),
+        ("/v1/approval/job/runs/r.1", A, StatusCode::NOT_FOUND),
+    ] {
+        assert_eq!(
+            call(&api, Method::GET, path, token, "").await.status(),
+            status,
+            "{path}"
+        );
+    }
+    assert!(app.runtime.inspect("agent/a/unused").unwrap().is_none());
+    assert!(app.runtime.inspect("agent/b/job").unwrap().is_none());
+}

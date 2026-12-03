@@ -105,3 +105,38 @@ Because of this encoding, `due_keys(-1)` returns exactly the objects awaiting a 
 - **Scans:** `tick` scans `due_keys` up to four times. The regional backend lists populated shards out of 4,096 possible shards. Each process verifies shard metadata on cold start and reuses wake hints when listing validators match the previous read. A changed or unverifiable shard needs another read.
 - **Reads:** Inspection, receipt, history, evidence and wake-state reads validate a cached revision against the authority. The worker copies the confirmed SQLite file for each read so the handler sees a stable view. Cold or busy slots can require a full download.
 - **Snapshots:** the whole object file is the snapshot, bounded by `max_state_bytes` (default 8 MiB). There are no delta checkpoints yet.
+
+## Commit-path metrics
+
+`Runtime::commit_metrics()` returns cumulative totals for one worker, shared by
+handles that share that worker. Totals start at zero on worker creation. The
+runtime uses fixed-size relaxed atomic counters with no per-object allocation
+or labels. A concurrent scrape can observe different fields at slightly
+different points in time.
+
+Each stage records elapsed nanoseconds from a monotonic clock as a count, sum
+and fixed histogram. Inclusive bucket bounds are 10 µs, 100 µs, 1 ms, 5 ms,
+10 ms, 25 ms, 100 ms, 250 ms and 1 s, with an overflow bucket. Counts include invocations that return
+errors. Commands and alarm turns use the same stages across all handler types.
+Duplicate commands and idle alarm checks contribute to the stages they reach.
+Read-only operations such as inspection and receipt lookup are outside this
+path.
+
+| Stage | Measured work |
+| --- | --- |
+| `slot_wait` | Waiting for the per-object lock after admission |
+| `acquire` | Acquiring ownership when required, including backend retries |
+| `head` | Checking or loading the published head and restoring it locally when required |
+| `local_stage` | Opening SQLite and staging the turn, including receipt checks, handler work, rollback and local commit |
+| `apply`, `pending` | Handler callbacks within local staging |
+| `sqlite_commit` | SQLite transaction commit within local staging |
+| `snapshot_read`, `snapshot_hash` | Reading the committed local SQLite file and computing its publication operation ID |
+| `publish` | Publishing one staged snapshot, including retry backoff and any uncertainty check |
+| `publish_attempt` | One call to the publication backend, including calls that fail or are fenced |
+
+Nested stage times overlap. An outer retry after fencing may stage and publish
+again. The byte totals count SQLite snapshot bytes successfully restored on the
+turn path, bytes read from local snapshots, and bytes passed to the backend per
+publish attempt. The last total includes repeated submissions of the same
+snapshot and represents logical payload bytes. Wire, WAL and filesystem I/O
+volume depend on the backend and operating system.

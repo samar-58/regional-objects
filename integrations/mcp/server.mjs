@@ -24,8 +24,8 @@ const tool = z.discriminatedUnion("op", [
   z.object({ op: z.literal("request_approval"), prompt: bounded.min(1) }).strict(),
 ]);
 
-async function request(body) {
-  const response = await fetch(body ? root.href + "/events" : root, {
+async function request(resource, body) {
+  const response = await fetch(root.href + resource, {
     method: body ? "POST" : "GET",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
     body: body ? JSON.stringify(body) : undefined,
@@ -46,7 +46,7 @@ server.registerTool("regional_run", {
   description: "Queue 1–8 ordered tools in this object's durable workspace. Use a fresh run_id for new work and the same ID and tools to retry. Put approval last. Use regional_status for results.",
   inputSchema: { run_id: id, tools: z.array(tool).min(1).max(8) },
 }, async ({ run_id, tools }) => {
-  const receipt = await request({ event_id: run_id, command: { op: "run_tools", run_id, tools } });
+  const receipt = await request("/events", { event_id: run_id, command: { op: "run_tools", run_id, tools } });
   return reply(receipt.reply);
 });
 
@@ -54,12 +54,7 @@ server.registerTool("regional_status", {
   description: "Read one run and its ordered tool results. An awaiting approval or an unknown outcome needs a decision before progress can continue.",
   inputSchema: { run_id: id },
 }, async ({ run_id }) => {
-  const state = await request();
-  const run = state.runs.find((r) => r.run_id === run_id);
-  if (!run) throw new Error("Unknown run ID in this object.");
-  const calls = state.calls.filter((c) => c.run_id === run_id).map(
-    ({ call_id, kind, status, result }) => ({ call_id, kind, status, result }));
-  return reply({ run_id, status: run.status, calls });
+  return reply(await request(`/runs/${run_id}`));
 });
 
 await server.connect(new StdioServerTransport());

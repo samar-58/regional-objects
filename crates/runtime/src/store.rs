@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::alarms;
+use crate::commit_metrics::{CommitMetrics, Stage};
 use crate::error::{Error, Result};
 use crate::handler::Handler;
 use crate::hint;
@@ -217,6 +218,7 @@ pub(crate) struct Turn<'a> {
     pub prev: i64,
     pub handler: &'a dyn Handler,
     pub limits: &'a Limits,
+    pub metrics: &'a CommitMetrics,
 }
 
 fn guarded<T>(what: &str, f: impl FnOnce() -> T) -> Result<T> {
@@ -268,7 +270,9 @@ fn finalize(
     if out_of_range {
         return Err(Ok("alarm time out of range".into()));
     }
-    let pending = match guarded("pending", || t.handler.pending(&tx)) {
+    let pending = match t.metrics.time(Stage::Pending, || {
+        guarded("pending", || t.handler.pending(&tx))
+    }) {
         Ok(Ok(p)) => p,
         Ok(Err(m)) => return Err(Ok(format!("pending: {m}"))),
         Err(e) => return Err(Err(e)),
@@ -303,7 +307,9 @@ fn finalize(
             t.limits.max_state_bytes
         )));
     }
-    tx.commit().or_else(hard)?;
+    t.metrics
+        .time(Stage::SqliteCommit, || tx.commit())
+        .or_else(hard)?;
     Ok(Staged::Committed {
         receipt: Stored {
             event_id: event_id.into(),
@@ -345,13 +351,15 @@ pub(crate) fn stage_event(
                 "UPDATE rt_meta SET revision = revision + 1 WHERE id = 1",
                 [],
             )?;
-            tx.commit()?;
+            t.metrics.time(Stage::SqliteCommit, || tx.commit())?;
             return Ok(Staged::Committed {
                 receipt: existing,
                 hint: hint::encode(pending.is_some(), next),
             });
         }
-        match guarded("apply", || t.handler.apply(&tx, command))? {
+        match t.metrics.time(Stage::Apply, || {
+            guarded("apply", || t.handler.apply(&tx, command))
+        })? {
             Ok(reply) => {
                 let body = reply.to_string();
                 let limit_error = if body.len() > t.limits.max_reply_bytes {

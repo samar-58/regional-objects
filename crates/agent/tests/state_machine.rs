@@ -331,3 +331,79 @@ fn legacy_claim_can_plan_and_cancel_before_submission() {
     assert!(!cleanup_ready(&mut db));
     assert_eq!(state(&mut db)["runs"][0]["status"], "cancelled");
 }
+
+#[test]
+fn archive_preserves_uncertainty_cleanup_and_provider_identity() {
+    let mut db = Connection::open_in_memory().unwrap();
+    let plan = |id: &str| json!({"op":"sandbox_plan","call_id":id,"execution":{"tenant":"a","name":"reserved"}});
+    let exec =
+        |id: &str| json!({"op":"run_tools","run_id":id,"tools":[{"op":"exec","command":"hello"}]});
+    send(&mut db, exec("clean"));
+    send(&mut db, claim("clean:1"));
+    send(&mut db, plan("clean:1"));
+    send(
+        &mut db,
+        json!({"op":"sandbox_result","call_id":"clean:1","exit_code":0,"text":"ok"}),
+    );
+    start(&mut db);
+    send(&mut db, claim("r:1"));
+    send(&mut db, json!({"op":"cancel","run_id":"r"}));
+    for i in 0..35 {
+        let run = format!("file{i}");
+        send(
+            &mut db,
+            json!({"op":"run_tools","run_id":run,"tools":[{"op":"read_file","path":"a"}]}),
+        );
+        send(&mut db, claim(&format!("{run}:1")));
+    }
+    let inspect_one = |db: &mut Connection, id: &str| {
+        regional_agent::inspect_run(&db.transaction().unwrap(), id)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(inspect_one(&mut db, "clean")["archived"], false);
+    assert_eq!(inspect_one(&mut db, "r")["calls"][0]["status"], "unknown");
+    assert_eq!(
+        inspect_one(&mut db, "file0"),
+        json!({"run_id":"file0","status":"completed","archived":true,"calls":[]})
+    );
+    send(&mut db, json!({"op":"sandbox_cleaned","call_id":"clean:1"}));
+    send(&mut db, exec("another"));
+    send(&mut db, claim("another:1"));
+    assert_eq!(inspect_one(&mut db, "clean")["archived"], true);
+    let tx = db.transaction().unwrap();
+    assert_eq!(
+        apply(&tx, &plan("another:1")).unwrap_err(),
+        "execution identity already in use"
+    );
+}
+
+#[test]
+fn archive_and_format_fence_roll_back_with_the_new_run() {
+    let mut db = Connection::open_in_memory().unwrap();
+    let start = |n| json!({"op":"start","run_id":format!("r{n}"),"prompt":"work"});
+    for n in 0..32 {
+        send(&mut db, start(n));
+        send(&mut db, json!({"op":"cancel","run_id":format!("r{n}")}));
+    }
+    {
+        let tx = db.transaction().unwrap();
+        apply(&tx, &start(32)).unwrap();
+        assert_eq!(
+            regional_agent::inspect_run(&tx, "r0").unwrap().unwrap()["archived"],
+            true
+        );
+        tx.rollback().unwrap();
+    }
+    let version = |db: &Connection| {
+        db.query_row("SELECT version FROM regional_agent", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(version(&db), 2);
+    assert!(state(&mut db).get("archived_runs").is_none());
+    send(&mut db, start(32));
+    assert_eq!(version(&db), 5);
+    assert_eq!(state(&mut db)["archived_runs"], 1);
+}

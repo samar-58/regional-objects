@@ -8,13 +8,15 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use regional_runtime::Runtime;
+use regional_runtime::{Runtime, COMMIT_STAGE_BOUNDS_NS};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
-    env, io,
+    env,
+    fmt::Write as _,
+    io,
     net::SocketAddr,
     path::PathBuf,
     sync::{
@@ -494,6 +496,25 @@ async fn inspect(
     })
     .await
 }
+async fn inspect_run(
+    State(app): State<Arc<App>>,
+    Extension(a): Extension<Access>,
+    Extension(l): Extension<Leases>,
+    Path((kind, name, run_id)): Path<(String, String, String)>,
+) -> Api<Json<Value>> {
+    let key = key(&a, &kind, &name)?;
+    if kind != "agent" {
+        return Err(ApiError::not_found(
+            "run inspection is only available for agents",
+        ));
+    }
+    work(app, l, move |r| {
+        r.inspect_agent_run(&key, &run_id)
+            .map_err(ApiError::from_runtime)?
+            .ok_or_else(|| ApiError::not_found("run not found"))
+    })
+    .await
+}
 async fn receipt(
     State(app): State<Arc<App>>,
     Extension(a): Extension<Access>,
@@ -660,6 +681,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/v1/{kind}/{name}", get(inspect))
         .route("/v1/{kind}/{name}/events", post(send).get(events))
         .route("/v1/{kind}/{name}/receipts/{id}", get(receipt))
+        .route("/v1/{kind}/{name}/runs/{run_id}", get(inspect_run))
         .route(
             "/operator/v1/interrupted-calls",
             get(recovery::list_interrupted_calls),
@@ -688,8 +710,36 @@ fn router(app: Arc<App>) -> Router {
 }
 async fn metrics(State(a): State<Arc<App>>) -> impl IntoResponse {
     let load = |v: &AtomicU64| v.load(Ordering::Relaxed);
-    format!("regional_admitted_total {}\nregional_limited_total {}\nregional_runtime_errors_total {}\nregional_wake_success_total {}\nregional_alarms_fired_total {}\nregional_alarm_failures_total {}\n",
-        load(&a.admitted),load(&a.limited),load(&a.failures),load(&a.ticks),load(&a.alarms_fired),load(&a.alarm_failures))
+    let mut body = format!("regional_admitted_total {}\nregional_limited_total {}\nregional_runtime_errors_total {}\nregional_wake_success_total {}\nregional_alarms_fired_total {}\nregional_alarm_failures_total {}\n",
+        load(&a.admitted),load(&a.limited),load(&a.failures),load(&a.ticks),load(&a.alarms_fired),load(&a.alarm_failures));
+    let commit = a.runtime.commit_metrics();
+    body.push_str("# TYPE regional_commit_stage_nanoseconds histogram\n");
+    for stage in commit.stages {
+        for (bound, count) in COMMIT_STAGE_BOUNDS_NS
+            .into_iter()
+            .zip(stage.cumulative_buckets)
+        {
+            writeln!(
+                body,
+                "regional_commit_stage_nanoseconds_bucket{{stage=\"{}\",le=\"{bound}\"}} {count}",
+                stage.stage,
+            )
+            .unwrap();
+        }
+        writeln!(
+            body,
+            "regional_commit_stage_nanoseconds_bucket{{stage=\"{0}\",le=\"+Inf\"}} {1}\nregional_commit_stage_nanoseconds_count{{stage=\"{0}\"}} {1}\nregional_commit_stage_nanoseconds_sum{{stage=\"{0}\"}} {2}",
+            stage.stage, stage.count, stage.nanoseconds_total,
+        )
+        .unwrap();
+    }
+    writeln!(
+        body,
+        "regional_commit_restored_bytes_total {}\nregional_commit_snapshot_read_bytes_total {}\nregional_commit_publish_attempt_bytes_total {}",
+        commit.restored_bytes_total, commit.snapshot_read_bytes_total, commit.publish_attempt_bytes_total,
+    )
+    .unwrap();
+    body
 }
 
 async fn wake(app: Arc<App>, mut stop: tokio::sync::watch::Receiver<bool>) {

@@ -25,6 +25,10 @@ curl --fail-with-body http://127.0.0.1:8080/v1/agent/session \
   -H "Authorization: Bearer $TOKEN"
 ```
 
+Use `GET /v1/agent/{name}/runs/{run_id}` to read a single run from one published snapshot. The same tenant credentials and object grants apply as for object inspection. Run IDs are 1–64 characters from `[A-Za-z0-9._-]`. A missing object or run returns 404.
+
+The response contains `run_id`, `status`, `archived`, and an ordered `calls` array. Each retained call contains `call_id`, `kind`, `status`, and `result` (null until a result is recorded). Archived runs return their final status with `archived: true` and an empty `calls` array. The endpoint does not publish a revision or acquire ownership.
+
 Page through committed revisions with `GET /v1/{kind}/{name}/events?after=0&limit=50`. The default limit is 50 and the maximum is 100. Use the returned `next_after` as the next exclusive cursor. History only exposes revisions and public event IDs.
 
 A lost or timed-out response may follow a committed write. Retry with the original event ID and identical command. The agent handler accepts public start, cancellation and approval-decision commands. A client credential with `"external_tools":true` may also submit a [model-independent tool batch](../../integrations/mcp/README.md) with `run_tools`. To resume a parked run, send `{"op":"decide_approval","call_id":"run1:2","approved":true}` using the call ID from inspection and a new event ID. Running model and sandbox calls requires a separate driver.
@@ -133,6 +137,17 @@ This resolves an unknown model call with a text response. Include an integer `ex
 
 Error responses return JSON `{"error":"<code>","message":"<text>","retryable":<bool>}`. Handler rejections (`422`) also include `"receipt"` carrying the caller's own durable rejection receipt with the internal `event_id` prefix stripped. Operator credentials also have access to process-wide aggregate counters at `GET /operator/metrics`.
 
+The endpoint exports the `regional_commit_stage_nanoseconds` histogram for each fixed
+[runtime stage](../runtime/README.md#commit-path-metrics). These cumulative
+counters cover commands and alarms across the worker's tenants and object
+types. Bucket boundaries (`le`) and sums are in nanoseconds. The only
+application label is `stage`. Divide the change in `_sum` by the change in
+`_count` to get mean elapsed nanoseconds per stage invocation over an interval.
+
+- `regional_commit_restored_bytes_total` counts snapshot bytes restored locally during turns.
+- `regional_commit_snapshot_read_bytes_total` counts bytes read from committed local snapshots.
+- `regional_commit_publish_attempt_bytes_total` counts logical snapshot bytes submitted to the backend, including repeat attempts.
+
 `GET /health` checks process liveness. `GET /ready` returns 503 during drain or after a failed scheduler pass. The scheduler runs once per second on its own blocking task. Operator metrics include the number of alarms fired and the count of individual key failures reported by successful scans. Failed scans increment the runtime error counter. SIGTERM and Ctrl-C close admission, finish active work and stop the scheduler.
 
 Each tenant shares a burst of 40 requests, replenished at 20 requests per second, across its credentials. Two requests per tenant and eight requests process-wide can hold admission slots concurrently. Excess demand receives 429 immediately. JSON bodies are capped at 32 KiB. A 30-second request timeout includes body reading. A blocking SQLite operation keeps its slots until it finishes even if the client disconnects. Limits and metrics apply to one daemon process.
@@ -152,7 +167,7 @@ The historical development default leaves object names unbounded when `REGIONAL_
 export REGIONAL_OBJECT_GRANTS='[{"tenant":"demo","objects":[{"kind":"agent","name":"session"},{"kind":"approval","name":"review"}]}]'
 ```
 
-List every credentialed tenant exactly once. Each list contains 0–1,024 distinct, case-sensitive kind/name pairs. An empty list denies all object access for that tenant. The daemon rejects malformed policies, missing or extra tenants, duplicate grants, unsupported kinds and invalid names at startup. Every credential for a tenant shares its list, including operators. An authenticated request for a valid, unlisted object receives 403 before object dispatch on commands, inspection, history, receipts, operator evidence and operator actions. Bounded interrupted-call discovery at `GET /operator/v1/interrupted-calls` scans only the authenticated tenant's granted `agent` names and returns `501` when `REGIONAL_OBJECT_GRANTS` is unset.
+List every credentialed tenant exactly once. Each list contains 0–1,024 distinct, case-sensitive kind/name pairs. An empty list denies all object access for that tenant. The daemon rejects malformed policies, missing or extra tenants, duplicate grants, unsupported kinds and invalid names at startup. Every credential for a tenant shares its list, including operators. An authenticated request for a valid, unlisted object receives 403 before object dispatch on commands, object and run inspection, history, receipts, operator evidence and operator actions. Bounded interrupted-call discovery at `GET /operator/v1/interrupted-calls` scans only the authenticated tenant's granted `agent` names and returns `501` when `REGIONAL_OBJECT_GRANTS` is unset.
 
 With a fresh authority and identical fixed grants on all ingress servers, each tenant can address at most the number of pairs on its list across replicas and restarts. This guarantee covers HTTP ingress. Direct runtime or storage writers require separate controls. Servers validate their own copy of the policy. Pin the same configuration revision across the deployment and drain servers with obsolete grants before enabling traffic. Removing or rotating grants leaves earlier objects and scheduled work in storage. Over time the cumulative set can include every previously granted pair.
 

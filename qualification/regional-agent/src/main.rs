@@ -87,7 +87,7 @@ fn parse() -> R<Args> {
         }
     }
     if !(1..=64).contains(&a.agents) || a.history > 30 {
-        return Err("agents 1..=64, history 0..=30 (32 lifetime runs per agent)".into());
+        return Err("agents 1..=64, history 0..=30 (bounded benchmark matrix)".into());
     }
     Ok(a)
 }

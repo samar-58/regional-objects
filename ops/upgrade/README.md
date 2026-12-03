@@ -26,12 +26,7 @@ not require the historical commit.
 ## Downgrade barrier
 
 The published handler accepts storage version 1 and silently ignores newer call
-fields in that format. The current handler reads storage versions 1, 2 and 3. It writes version 3 only for an agent whose ledger holds an approval call, which version 2 handlers reject before rewriting. Other agents keep version 2. Its
-first successful apply, including a declined claim, writes the body and storage
-version 2 in the same transaction. The published handler rejects version 2
-before rewriting it. Inspection leaves the stored version untouched and
-continues to return response schema version 1. A drained agent still retains
-provider identities and audit history, and its database remains fenced.
+fields in that format. The current handler reads storage versions 1 through 5. Ordinary runs write v2, approval records require at least v3, and external tool batches require at least v4. Once an object first archives a run, each later write preserves v5 and the indexed archived run and execution identities. Older handlers reject that object. Whole-object inspection leaves the database untouched and continues to return API version 1. The historical drill below exercises the v1/v2 boundary.
 
 Fence dispatchers and writers before rollback. Use the current handler to
 resolve in-flight work and clear provider cleanup obligations, then close and

@@ -11,6 +11,7 @@ use rusqlite::Transaction;
 use serde_json::{json, Value};
 
 use crate::backend::{Backend, BackendError, Head, HeadCheck, SqliteAuthority};
+use crate::commit_metrics::{CommitMetrics, CommitMetricsSnapshot, Stage};
 use crate::error::{Error, Result};
 use crate::handler::{unknown_type, Handler, Registry};
 use crate::hint;
@@ -124,6 +125,7 @@ struct Worker {
     owns_dir: bool,
     slots: Mutex<HashMap<String, Arc<Slot>>>,
     inflight: AtomicUsize,
+    commit_metrics: CommitMetrics,
     scratch: AtomicU64,
     /// Slot generation counter and LRU clock.
     clock: AtomicU64,
@@ -176,6 +178,7 @@ impl Worker {
             owns_dir,
             slots: Mutex::new(HashMap::new()),
             inflight: AtomicUsize::new(0),
+            commit_metrics: CommitMetrics::default(),
             scratch: AtomicU64::new(0),
             clock: AtomicU64::new(0),
             tick_cursor: Mutex::new(None),
@@ -419,6 +422,11 @@ impl Runtime {
         })
     }
 
+    /// Commit-path totals shared by handles on this worker.
+    pub fn commit_metrics(&self) -> CommitMetricsSnapshot {
+        self.worker.commit_metrics.snapshot()
+    }
+
     pub fn limits(&self) -> &Limits {
         &self.limits
     }
@@ -512,6 +520,31 @@ impl Runtime {
         let (k, handler) = self.resolve(key)?;
         let _admit = self.admit()?;
         self.read_published(&k, |tx, _, _| handler.inspect(tx).map_err(Error::Handler))
+    }
+
+    /// Read one agent run from the published head. Returns `None` when
+    /// either the object or the run is absent from that snapshot.
+    #[cfg(feature = "agent")]
+    pub fn inspect_agent_run(&self, key: &str, run_id: &str) -> Result<Option<Value>> {
+        let (k, _) = self.resolve(key)?;
+        if k.kind() != "agent" {
+            return Err(Error::InvalidKey(
+                "run inspection requires an agent key".into(),
+            ));
+        }
+        if !(1..=64).contains(&run_id.len())
+            || !run_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        {
+            return Err(Error::InvalidCommand("invalid run_id".into()));
+        }
+        let _admit = self.admit()?;
+        Ok(self
+            .read_published(&k, |tx, _, _| {
+                regional_agent::inspect_run(tx, run_id).map_err(Error::Handler)
+            })?
+            .flatten())
     }
 
     /// Read the handler view, wake hint and latest receipt at a single published revision.
@@ -768,7 +801,8 @@ impl Runtime {
         if queued > self.limits.max_waiters_per_key {
             return Err(Error::Overloaded("per-object queue limit"));
         }
-        let mut st = lock(&slot.state);
+        let metrics = &self.worker.commit_metrics;
+        let mut st = metrics.time(Stage::SlotWait, || lock(&slot.state));
         let path = slot.path.clone();
 
         for attempt in 0..self.limits.max_publish_attempts.max(1) {
@@ -778,30 +812,41 @@ impl Runtime {
             let epoch = match st.epoch {
                 Some(e) => e,
                 None => {
-                    let e = self.call(|b| b.acquire(key))?;
+                    let e = metrics.time(Stage::Acquire, || self.call(|b| b.acquire(key)))?;
                     st.epoch = Some(e);
                     e
                 }
             };
             // `st.rev` is only ever a confirmed published revision, so a
             // present copy at that revision needs no snapshot transfer.
-            let prev = match st.rev.filter(|_| path.exists()) {
-                Some(rev) => match self.call(|b| b.load_changed(key, rev))? {
-                    HeadCheck::Unchanged => rev,
-                    HeadCheck::Changed(head) => restore_head(&mut st, &path, head)?,
-                },
-                None => restore_head(&mut st, &path, self.call(|b| b.load(key))?)?,
-            };
+            let prev = metrics.time(Stage::Head, || {
+                let head = match st.rev.filter(|_| path.exists()) {
+                    Some(rev) => match self.call(|b| b.load_changed(key, rev))? {
+                        HeadCheck::Unchanged => return Ok(rev),
+                        HeadCheck::Changed(head) => head,
+                    },
+                    None => self.call(|b| b.load(key))?,
+                };
+                let bytes = head.as_ref().map_or(0, |(_, bytes, _)| bytes.len());
+                let rev = restore_head(&mut st, &path, head)?;
+                if bytes > 0 {
+                    metrics
+                        .restored_bytes
+                        .fetch_add(bytes as u64, Ordering::Relaxed);
+                }
+                Ok::<_, Error>(rev)
+            })?;
             let turn = Turn {
                 key,
                 prev,
                 handler,
                 limits: &self.limits,
+                metrics,
             };
-            let staged = {
+            let staged = metrics.time(Stage::LocalTransaction, || {
                 let mut conn = store::open_local(&path)?;
-                stage(&mut conn, &turn)
-            };
+                Ok::<_, Error>(stage(&mut conn, &turn))
+            })?;
             let (receipt, due) = match staged {
                 Err(e) => {
                     st.rev = None;
@@ -812,7 +857,10 @@ impl Runtime {
                 Ok(Staged::Committed { receipt, hint }) => (receipt, hint),
             };
             st.rev = None; // local copy is now ahead of the head until published
-            let bytes = fs::read(&path)?;
+            let bytes = metrics.time(Stage::SnapshotRead, || fs::read(&path))?;
+            metrics
+                .snapshot_read_bytes
+                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
             if bytes.len() > self.limits.max_state_bytes {
                 return Err(Error::TooLarge {
                     what: "object state",
@@ -820,8 +868,13 @@ impl Runtime {
                     actual: bytes.len(),
                 });
             }
-            let op = format!("{epoch}-{prev}-{}", &store::hex(&bytes)[..32]);
-            match self.publish(key, epoch, prev, &bytes, due, &op) {
+            let op = metrics.time(Stage::SnapshotHash, || {
+                format!("{epoch}-{prev}-{}", &store::hex(&bytes)[..32])
+            });
+            let published = metrics.time(Stage::Publish, || {
+                self.publish(key, epoch, prev, &bytes, due, &op)
+            });
+            match published {
                 Published::Clean => {
                     st.rev = Some(prev + 1);
                     st.due = due;
@@ -869,7 +922,14 @@ impl Runtime {
             if attempt > 0 {
                 backoff(attempt + 1);
             }
-            match backend.publish(key, epoch, prev, bytes, due, op) {
+            let metrics = &self.worker.commit_metrics;
+            metrics
+                .publish_attempt_bytes
+                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            let result = metrics.time(Stage::PublishAttempt, || {
+                backend.publish(key, epoch, prev, bytes, due, op)
+            });
+            match result {
                 Ok(true) if attempt == 0 => return Published::Clean,
                 // Accepted only on a replay of an attempt whose outcome we did
                 // not observe: some other reader may already have acted on it.
