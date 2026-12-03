@@ -60,7 +60,7 @@ Point a stdio server entry at the absolute bridge path. Supply `REGIONAL_TOKEN` 
 }
 ```
 
-`regional_run` queues a batch. `regional_status` reads `GET /v1/agent/{name}/runs/{run_id}` and returns the run status and ordered call results. An archived run returns its final status with `archived: true` and an empty call list. A client can reconnect with the same object and run ID. To confine a Claude Code run to this workspace, launch it with the bridge as its only MCP server and disable built-in tools, as in the live demo. Other tools enabled in the client keep their own permissions.
+`regional_run` queues a batch. `regional_status` reads `GET /v1/agent/{name}/runs/{run_id}` and returns the run status and ordered call results. An archived run returns its final status with `archived: true` and an empty call list. A client can reconnect with the same object and run ID. To stop a run, call `regional_cancel` with e.g. `{"run_id":"sort1","event_id":"cancel-sort1"}`. Choose an event ID unused on this object and reuse it for retries. Pending and awaiting calls become cancelled. A started external call becomes unknown and can require operator reconciliation. A completed run retains its final status. To confine a Claude Code run to this workspace, launch it with the bridge as its only MCP server and disable built-in tools, as in the live demo. Other tools enabled in the client keep their own permissions.
 
 ### Direct HTTP
 
@@ -72,7 +72,7 @@ curl --fail-with-body -H "Authorization: Bearer $REGIONAL_TOKEN" \
   "$REGIONAL_URL/v1/agent/$REGIONAL_OBJECT"
 ```
 
-The POST acknowledges admission. Inspect the named run and its calls to get the exit code, text, or file contents. Replay the original event ID and identical command after a lost reply. Tool batches allow one to eight entries, including `list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, `exec` and a final `request_approval`. An approval parks the run for an authenticated decision. An external run ends after its batch. The next batch uses a new run ID and sees the same files. Cancellation and approval are available through the existing HTTP API. Choose per-agent object grants and grant `external_tools` only to credentials allowed to submit tool batches.
+The POST acknowledges admission. Inspect the named run and its calls to get the exit code, text, or file contents. Replay the original event ID and identical command after a lost reply. Tool batches allow one to eight entries, including `list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, `exec` and a final `request_approval`. An approval parks the run for an authenticated decision. An external run ends after its batch. The next batch uses a new run ID and sees the same files. Human approval decisions use the HTTP API. Choose per-agent object grants and grant `external_tools` only to credentials allowed to submit tool batches.
 
 ### List and edit workspace files
 

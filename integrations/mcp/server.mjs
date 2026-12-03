@@ -68,4 +68,13 @@ server.registerTool("regional_status", {
   return reply(await request(`/runs/${run_id}`));
 });
 
+server.registerTool("regional_cancel", {
+  description: "Cancel a named run. Supply a fresh event_id distinct from the run ID and reuse that event_id when retrying the cancellation. Already-started external actions may need reconciliation.",
+  inputSchema: { run_id: id, event_id: id },
+}, async ({ run_id, event_id }) => {
+  if (event_id === run_id) throw new Error("Use a cancellation event_id distinct from the run_id.");
+  const receipt = await request("/events", { event_id, command: { op: "cancel", run_id } });
+  return reply(receipt.reply);
+});
+
 await server.connect(new StdioServerTransport());

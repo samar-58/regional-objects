@@ -14,7 +14,7 @@ async function call(name, args) {
   return JSON.parse(result.content[0].text);
 }
 try {
-  assert.deepEqual((await client.listTools()).tools.map(t => t.name).sort(), ["regional_run","regional_status"]);
+  assert.deepEqual((await client.listTools()).tools.map(t => t.name).sort(), ["regional_cancel","regional_run","regional_status"]);
   const run_id = "sdk-sort";
   const batch = {run_id, tools: [
     {op:"write_file",path:"names.txt",content:"pear\napple\n"},
@@ -36,6 +36,23 @@ try {
     assert.ok(state.status === "active" && Date.now() < deadline, JSON.stringify(state));
     await new Promise(resolve => setTimeout(resolve, 400));
   }
+  const parked = "sdk-approval";
+  await call("regional_run", {
+    run_id: parked, tools: [{ op: "request_approval", prompt: "Proceed with the edit?" }],
+  });
+  const waiting = await call("regional_status", { run_id: parked });
+  assert.equal(waiting.status, "active");
+  assert.equal(waiting.calls[0].status, "awaiting");
+  const cancel = { run_id: parked, event_id: "sdk-approval-cancel" };
+  const cancelled = await call("regional_cancel", cancel);
+  assert.deepEqual(cancelled, { run_id: parked, status: "cancelled" });
+  assert.deepEqual(await call("regional_cancel", cancel), cancelled);
+  const stopped = await call("regional_status", { run_id: parked });
+  assert.equal(stopped.status, "cancelled");
+  assert.equal(stopped.calls[0].status, "cancelled");
+  const finished = await call("regional_cancel", { run_id, event_id: "cancel-finished-sort" });
+  assert.equal(finished.status, "completed");
+  console.log("PASS external MCP client cancelled a parked run and replayed its decision");
 } finally {
   await client.close();
 }

@@ -85,6 +85,10 @@ def run(with_claude):
         )
         state = request(port, "/v1/agent/demo", token)
         assert state["files"]["sorted.txt"] == "apple\npear\n"
+        cancelled = request(port, "/v1/agent/demo/runs/sdk-approval", token)
+        assert cancelled["status"] == "cancelled" and cancelled["calls"][0]["status"] == "cancelled"
+        receipt = request(port, "/v1/agent/demo/receipts/sdk-approval-cancel", token)
+        assert receipt["reply"] == {"run_id": "sdk-approval", "status": "cancelled"}
         if with_claude:
             assert state["files"]["reverse.txt"] == "pear\napple\n"
         print(
