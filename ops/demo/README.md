@@ -23,6 +23,7 @@ The script checks that:
   a final text response. The file and read result appear in the durable state.
 - An unauthenticated receipt request gets HTTP 401. The other tenant gets HTTP
   404 for the same object and receipt paths.
+- An external client writes, lists, edits and reads its durable workspace using four host calls. After a restart it replays the original request and recovers the same receipt and ordered results.
 - After SIGKILL and restart, the client reads the same state and receipts from
   the original authority.
 - An online snapshot taken while the processes are up can be restored to a

@@ -157,7 +157,7 @@ def verify(port, tenant, other, approval, approved, started, agent):
 def smoke(workdir, server_exe, worker_exe):
     tenant, other = secrets.token_hex(32), secrets.token_hex(32)
     credentials = json.dumps([
-        {"tenant": "demo", "token": tenant},
+        {"tenant": "demo", "token": tenant, "external_tools": True},
         {"tenant": "other", "token": other},
     ])
     db = workdir / "authority.db"
@@ -196,6 +196,30 @@ def smoke(workdir, server_exe, worker_exe):
         verify(port, tenant, other, approval, approved, started, agent)
         print("PASS approval, scripted agent, and tenant isolation", flush=True)
 
+        workspace = "/v1/agent/host-workspace"
+        batch = {"op": "run_tools", "run_id": "edit", "tools": [
+            {"op": "write_file", "path": "note.txt", "content": "before"},
+            {"op": "list_files"},
+            {"op": "edit_file", "path": "note.txt", "old_text": "before", "new_text": "after"},
+            {"op": "read_file", "path": "note.txt"},
+        ]}
+        admitted = send(port, tenant, workspace, "edit-request", batch)
+        status_path = workspace + "/runs/edit"
+
+        def workspace_completed():
+            run_state = request(port, status_path, tenant)
+            if run_state["status"] != "completed":
+                return None
+            calls = run_state["calls"]
+            require(len(calls) == 4 and all(c["kind"] == "tool" and c["status"] == "completed" for c in calls),
+                    "expected four completed host tools")
+            require(calls[1]["result"] == {"ok": True, "paths": ["note.txt"]},
+                    "unexpected workspace listing")
+            require(calls[3]["result"] == {"ok": True, "content": "after"},
+                    "expected the edited workspace contents")
+            return run_state
+
+        completed = wait_for("native workspace edit", workspace_completed, [("server", server), ("worker", worker)])
         review_path = "/v1/agent/parked-review"
         send(port, tenant, review_path, "review-start", {
             "op": "start", "run_id": "review", "prompt": "demo:approval",
@@ -217,6 +241,10 @@ def smoke(workdir, server_exe, worker_exe):
         port, server = start_server(stack, server_exe, workdir, db, credentials, tenant)
         restarted = stack.enter_context(child([worker_exe], workdir, env=worker_env))
         verify(port, tenant, other, approval, approved, started, agent)
+        require(send(port, tenant, workspace, "edit-request", batch) == admitted,
+                "lost original workspace receipt on restart")
+        require(request(port, status_path, tenant) == completed, "workspace call results changed after replay")
+        print("PASS four host-only workspace calls and original receipt after restart", flush=True)
         require(awaiting_decision() == parked, "approval changed during restart")
         request(port, review_path, other, expected=404)
         decision = {"op": "decide_approval", "call_id": parked["call_id"], "approved": True}
