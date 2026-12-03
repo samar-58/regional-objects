@@ -28,6 +28,175 @@ fn answer(tools: Value) -> Value {
     json!({"op":"model_result","call_id":"r:1","text":"ok","tools":tools})
 }
 
+fn edit(path: &str, old_text: &str, new_text: &str) -> Value {
+    json!({"op":"edit_file","path":path,"old_text":old_text,"new_text":new_text})
+}
+
+fn version(db: &Connection) -> i64 {
+    db.query_row("SELECT version FROM regional_agent", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn native_workspace_claims_are_ordered_atomic_and_replay_safe() {
+    let mut db = Connection::open_in_memory().unwrap();
+    start(&mut db);
+    send(&mut db, claim("r:1"));
+    let tools = answer(json!([
+        {"op":"list_files"},
+        {"op":"write_file","path":"z","content":""},
+        {"op":"write_file","path":"a/note","content":"前🦀後"},
+        {"op":"list_files"},
+        edit("a/note", "🦀", "🦀é"),
+    ]));
+    assert_eq!(send(&mut db, tools.clone())["accepted"], true);
+    assert_eq!(send(&mut db, tools)["accepted"], false);
+    assert_eq!(send(&mut db, claim("r:5")), json!({"claimed":false}));
+    assert_eq!(
+        send(&mut db, claim("r:2"))["result"],
+        json!({"ok":true,"paths":[]})
+    );
+    send(&mut db, claim("r:3"));
+    send(&mut db, claim("r:4"));
+    assert_eq!(
+        send(&mut db, claim("r:5")),
+        json!({"claimed":true,"kind":"tool","run_id":"r","call_id":"r:5",
+               "result":{"ok":true,"paths":["a/note","z"]}})
+    );
+
+    let before = state(&mut db);
+    let tx = db.transaction().unwrap();
+    let receipt = apply(&tx, &claim("r:6")).unwrap();
+    assert_eq!(receipt["result"], json!({"ok":true}));
+    let after = inspect(&tx).unwrap();
+    assert_eq!(after["files"]["a/note"], "前🦀é後");
+    assert_eq!(after["calls"][5]["status"], "completed");
+    assert_eq!(after["calls"][5]["result"], receipt["result"]);
+    assert_eq!(
+        after["runs"][0]["transcript"][6],
+        json!({"role":"tool","call_id":"r:6","result":receipt["result"]})
+    );
+    assert_eq!(after["calls"][6]["kind"], "model");
+    tx.rollback().unwrap();
+    assert_eq!(state(&mut db), before);
+    assert_eq!(send(&mut db, claim("r:6")), receipt);
+    assert_eq!(send(&mut db, claim("r:6")), json!({"claimed":false}));
+    assert_eq!(state(&mut db), after);
+}
+
+#[test]
+fn edit_errors_complete_without_changing_files_and_size_is_in_bytes() {
+    let mut db = Connection::open_in_memory().unwrap();
+    // Removing the four-byte crab leaves room for four bytes at the limit.
+    let content = format!("{}🦀aaab--ab", "é".repeat(2042));
+    assert_eq!(content.len(), 4096);
+    let run = json!({"op":"run_tools","run_id":"r","tools":[
+        {"op":"write_file","path":"a","content":content},
+        edit("b", "a", "x"),
+        edit("a", "absent", "x"),
+        edit("a", "ab", "x"),
+        edit("a", "aa", "x"),
+        edit("a", "🦀", "é🦀"),
+        edit("a", "🦀", "界!"),
+        edit("a", "界!", ""),
+    ]});
+    send(&mut db, run.clone());
+    send(&mut db, claim("r:1"));
+    for (i, error) in [
+        "missing_file",
+        "match_not_found",
+        "ambiguous_match",
+        "ambiguous_match",
+        "file_too_large",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let id = format!("r:{}", i + 2);
+        let expected = json!({"ok":false,"error":error});
+        assert_eq!(send(&mut db, claim(&id))["result"], expected);
+        let snapshot = state(&mut db);
+        assert_eq!(snapshot["files"], json!({"a":content}));
+        assert_eq!(snapshot["calls"][i + 1]["result"], expected);
+        assert_eq!(snapshot["calls"][i + 1]["status"], "completed");
+    }
+    assert_eq!(send(&mut db, claim("r:7"))["result"], json!({"ok":true}));
+    assert_eq!(state(&mut db)["files"]["a"], content.replace('🦀', "界!"));
+    assert_eq!(send(&mut db, claim("r:8"))["result"], json!({"ok":true}));
+    assert_eq!(state(&mut db)["files"]["a"], content.replace('🦀', ""));
+    assert_eq!(send(&mut db, run)["status"], "completed");
+}
+
+#[test]
+fn legacy_workspace_upgrades_only_on_committed_admission() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        r#"CREATE TABLE regional_agent(id INTEGER PRIMARY KEY, version INTEGER, body TEXT);
+        INSERT INTO regional_agent VALUES(1,1,'{"runs":[],"calls":[],"files":{"legacy":"old"}}');"#,
+    )
+    .unwrap();
+    assert_eq!(state(&mut db)["files"], json!({"legacy":"old"}));
+    start(&mut db);
+    send(&mut db, claim("r:1"));
+    for invalid in [
+        json!({"op":"list_files","path":"a"}),
+        json!({"op":"edit_file","path":"a","old_text":"x"}),
+        edit("../a", "x", ""),
+        edit("a", "", "x"),
+        edit("a", &"é".repeat(2049), ""),
+        edit("a", "x", &"é".repeat(2049)),
+    ] {
+        let tx = db.transaction().unwrap();
+        assert!(apply(&tx, &answer(json!([{"op":"list_files"},invalid]))).is_err());
+        tx.commit().unwrap();
+    }
+    let cmd = answer(json!([edit("legacy", "old", "new")]));
+    let tx = db.transaction().unwrap();
+    apply(&tx, &cmd).unwrap();
+    assert_eq!(version(&tx), 7);
+    tx.rollback().unwrap();
+    assert_eq!(version(&db), 2);
+    assert_eq!(state(&mut db)["calls"][0]["status"], "started");
+    send(&mut db, cmd);
+    assert_eq!(version(&db), 7);
+    assert_eq!(send(&mut db, claim("r:2"))["result"], json!({"ok":true}));
+    assert_eq!(state(&mut db)["files"], json!({"legacy":"new"}));
+}
+
+#[test]
+fn workspace_format_fence_survives_github_intents_and_archiving() {
+    let mut db = Connection::open_in_memory().unwrap();
+    let github = |id| json!({"op":"run_tools","run_id":id,"tools":[{"op":"github_create_branch"}]});
+    send(&mut db, github("first"));
+    send(&mut db, json!({"op":"cancel","run_id":"first"}));
+    assert_eq!(version(&db), 6);
+    let list = json!({"op":"run_tools","run_id":"workspace","tools":[{"op":"list_files"}]});
+    send(&mut db, list.clone());
+    assert_eq!(version(&db), 7);
+    send(&mut db, claim("workspace:1"));
+    send(&mut db, github("next"));
+    assert_eq!(version(&db), 7);
+    send(&mut db, json!({"op":"cancel","run_id":"next"}));
+    for i in 0..32 {
+        let id = format!("other-{i}");
+        send(&mut db, json!({"op":"start","run_id":id,"prompt":"work"}));
+        send(&mut db, json!({"op":"cancel","run_id":id}));
+    }
+    assert_eq!(
+        regional_agent::inspect_run(&db.transaction().unwrap(), "workspace")
+            .unwrap()
+            .unwrap(),
+        json!({"run_id":"workspace","status":"completed","archived":true,"calls":[]})
+    );
+    assert_eq!(send(&mut db, list)["status"], "completed");
+    let changed = json!({"op":"run_tools","run_id":"workspace","tools":[edit("a","a","b")]});
+    assert_eq!(
+        apply(&db.transaction().unwrap(), &changed).unwrap_err(),
+        "run_id conflict"
+    );
+    assert_eq!(version(&db), 7);
+}
+
 #[test]
 fn committed_claim_survives_lost_reply_and_concurrent_takeover() {
     let dir = tempdir().unwrap();

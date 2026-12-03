@@ -117,6 +117,12 @@ pub enum Tool {
     ReadFile {
         path: String,
     },
+    ListFiles {},
+    EditFile {
+        path: String,
+        old_text: String,
+        new_text: String,
+    },
     DeleteFile {
         path: String,
     },
@@ -151,7 +157,11 @@ impl Tool {
             | Self::GithubCreateBranch { .. }
             | Self::GithubWriteFile { .. }
             | Self::GithubOpenPr { .. } => "github",
-            Self::WriteFile { .. } | Self::ReadFile { .. } | Self::DeleteFile { .. } => "tool",
+            Self::WriteFile { .. }
+            | Self::ReadFile { .. }
+            | Self::ListFiles {}
+            | Self::EditFile { .. }
+            | Self::DeleteFile { .. } => "tool",
         }
     }
 
@@ -174,6 +184,19 @@ impl Tool {
                 path
             }
             Self::ReadFile { path } | Self::DeleteFile { path } => path,
+            Self::ListFiles {} => return Ok(()),
+            Self::EditFile {
+                path,
+                old_text,
+                new_text,
+            } => {
+                if old_text.is_empty() {
+                    return Err("empty old_text".into());
+                }
+                bounded(old_text, MAX_TEXT)?;
+                bounded(new_text, MAX_TEXT)?;
+                path
+            }
             Self::GithubReadFile { path } => return github_path(path, false),
             Self::GithubChecks { sha } => {
                 return if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -216,6 +239,28 @@ impl Tool {
                 None => json!({"ok":false,"error":"missing_file"}),
             },
             Self::DeleteFile { path } => json!({"ok":true,"removed":files.remove(path).is_some()}),
+            Self::ListFiles {} => json!({"ok":true,"paths":files.keys().collect::<Vec<_>>()}),
+            Self::EditFile {
+                path,
+                old_text,
+                new_text,
+            } => {
+                let Some(content) = files.get_mut(path) else {
+                    return Ok(json!({"ok":false,"error":"missing_file"}));
+                };
+                let Some(start) = content.find(old_text) else {
+                    return Ok(json!({"ok":false,"error":"match_not_found"}));
+                };
+                // Searching from both ends also detects overlapping occurrences.
+                if content.rfind(old_text) != Some(start) {
+                    return Ok(json!({"ok":false,"error":"ambiguous_match"}));
+                }
+                if content.len() - old_text.len() + new_text.len() > MAX_TEXT {
+                    return Ok(json!({"ok":false,"error":"file_too_large"}));
+                }
+                content.replace_range(start..start + old_text.len(), new_text);
+                json!({"ok":true})
+            }
             Self::GithubReadFile { .. }
             | Self::GithubChecks { .. }
             | Self::GithubCreateBranch { .. }
@@ -401,7 +446,8 @@ impl Call {
 #[derive(Default, Serialize, Deserialize)]
 struct State {
     #[serde(skip)]
-    github_format: bool,
+    // v6 and later keep their format fence even after all affected runs are archived.
+    format_floor: i64,
     #[serde(default, skip_serializing_if = "is_zero")]
     archived_runs: usize,
     runs: Vec<Run>,
@@ -419,7 +465,11 @@ impl State {
         let ordinal = self.calls.iter().filter(|c| c.run_id == *id).count() + 1;
         let approval = matches!(tool, Some(Tool::RequestApproval { .. }));
         let kind = tool.as_ref().map_or("model", Tool::kind);
-        self.github_format |= kind == "github";
+        if matches!(tool, Some(Tool::ListFiles {} | Tool::EditFile { .. })) {
+            self.format_floor = WORKSPACE_TOOLS_STORAGE_VERSION;
+        } else if kind == "github" {
+            self.format_floor = self.format_floor.max(GITHUB_STORAGE_VERSION);
+        }
         self.calls.push(Call {
             call_id: format!("{id}:{ordinal}"),
             run_id: id.clone(),
@@ -1067,6 +1117,7 @@ const APPROVAL_STORAGE_VERSION: i64 = 3;
 const EXTERNAL_STORAGE_VERSION: i64 = 4;
 const ARCHIVE_STORAGE_VERSION: i64 = 5;
 const GITHUB_STORAGE_VERSION: i64 = 6;
+const WORKSPACE_TOOLS_STORAGE_VERSION: i64 = 7;
 const INSPECT_VERSION: i64 = 1;
 
 fn load(tx: &Transaction) -> Result<State, String> {
@@ -1089,11 +1140,14 @@ fn load(tx: &Transaction) -> Result<State, String> {
             | APPROVAL_STORAGE_VERSION
             | EXTERNAL_STORAGE_VERSION
             | ARCHIVE_STORAGE_VERSION
-            | GITHUB_STORAGE_VERSION),
+            | GITHUB_STORAGE_VERSION
+            | WORKSPACE_TOOLS_STORAGE_VERSION),
             body,
         )) => {
             let mut state: State = serde_json::from_str(&body).map_err(error)?;
-            state.github_format = version == GITHUB_STORAGE_VERSION;
+            if version >= GITHUB_STORAGE_VERSION {
+                state.format_floor = version;
+            }
             Ok(state)
         }
         Some((_, _)) => Err("unsupported regional agent version".into()),
@@ -1109,8 +1163,8 @@ fn input_digest(input: &Value) -> Result<Vec<u8>, String> {
 }
 
 fn storage_version(state: &State) -> i64 {
-    if state.github_format {
-        GITHUB_STORAGE_VERSION
+    if state.format_floor >= GITHUB_STORAGE_VERSION {
+        state.format_floor
     } else if state.archived_runs > 0 {
         ARCHIVE_STORAGE_VERSION
     } else if state.runs.iter().any(|r| r.external) {
@@ -1202,6 +1256,12 @@ mod tests {
         for i in 0..MAX_FILES {
             assert_eq!(write(i).execute(&mut files).unwrap(), json!({"ok":true}));
         }
+        let mut paths: Vec<_> = (0..MAX_FILES).map(|i| i.to_string()).collect();
+        paths.sort();
+        assert_eq!(
+            (Tool::ListFiles {}).execute(&mut files).unwrap(),
+            json!({"ok":true,"paths":paths})
+        );
         assert_eq!(write(0).execute(&mut files).unwrap()["ok"], true);
         assert_eq!(
             write(MAX_FILES).execute(&mut files).unwrap()["error"],

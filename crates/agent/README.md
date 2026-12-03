@@ -10,7 +10,7 @@ pub fn inspect(tx: &rusqlite::Transaction) -> Result<serde_json::Value, String>;
 pub fn is_internal(cmd: &serde_json::Value) -> bool;
 ```
 
-Use rusqlite 0.32. The caller supplies a write transaction (prefer BEGIN IMMEDIATE), commits the runtime receipt with the effect record, and publishes the object before acting on the response. Roll back on Err. Inspect is read-only and returns response schema version 1, including for an empty object. The persisted format has its own version. The current agent reads storage versions 1 through 6. It writes the body on every successful apply, including a declined claim. The agent uses version 6 once it admits a GitHub intent, version 5 when it first archives a run, version 4 while it retains an external run, and version 3 while it retains an approval call. Other objects use version 2. Both entry points reject unknown stored versions, so older agents reject an upgraded record before rewriting it.
+Use rusqlite 0.32. The caller supplies a write transaction (prefer BEGIN IMMEDIATE), commits the runtime receipt with the effect record, and publishes the object before acting on the response. Roll back on Err. Inspect is read-only and returns response schema version 1, including for an empty object. The persisted format has its own version. The current agent reads storage versions 1 through 7. It writes the body on every successful apply, including a declined claim. Admitting a `list_files` or `edit_file` intent sets the storage version to 7. The fence persists across later GitHub calls and archiving. For objects that have never admitted either intent, the agent uses version 6 once it admits a GitHub intent, version 5 when it first archives a run, version 4 while it retains an external run, and version 3 while it retains an approval call. Other objects use version 2. Both entry points reject unknown stored versions, so older agents reject an upgraded record before rewriting it.
 
 ## Commands and receipts
 
@@ -52,6 +52,24 @@ Call IDs consist of the run ID, a colon and a decimal ordinal starting at 1. The
 A missing call ID returns Err. A second claim, a claim on a cancelled run, or a claim that would skip an unfinished earlier effect returns claimed=false. Only a **fresh, durably published** model, sandbox or GitHub claim authorizes dispatch. The runtime must distinguish fresh commits from replayed event receipts. A replay can contain the original claimed=true body. Check tenant sandbox capability before claiming or dispatching exec. Submit at most once per claim and supply provider limits, cancellation and credentials in the executor. This crate makes no provider calls.
 
 Model result accepts a started model request. It atomically records the assistant text and ordered tool intents. An empty tools array completes the run. A host file claim executes the edit or read and records its result in the same transaction. Write returns `{"ok":true}`, read returns `{"ok":true,"content":"hello"}`, and delete returns `{"ok":true,"removed":true}` (false if absent). File quota and missing reads return `{"ok":false,"error":"file_limit"}` and `{"ok":false,"error":"missing_file"}`. A sandbox result records `{"ok":true,"text":"finished","exit_code":0}` with ok false for nonzero exit. Finishing the last tool enqueues the next model request.
+
+Model and external batches can also list and edit the logical workspace directly. Both intents complete on claim with `kind:"tool"` and require no VM.
+
+```jsonl
+{"op":"list_files"}
+{"op":"edit_file","path":"docs/a","old_text":"hello","new_text":"hello world"}
+```
+
+`list_files` takes no arguments and returns `{"ok":true,"paths":["docs/a","notes"]}`. The array contains every full workspace key in lexicographic order, up to the existing 64-file limit. An empty workspace returns an empty array.
+
+`edit_file` requires a valid workspace path and two strings of at most 4,096 UTF-8 bytes each. Empty `old_text` rejects the batch. Empty `new_text` removes the matched text and retains the file. The claim replaces exactly one case-sensitive literal occurrence and returns `{"ok":true}`. A failed edit completes the call with `{"ok":false,"error":"<code>"}` and preserves the workspace.
+
+| Error code | Condition |
+| --- | --- |
+| `missing_file` | The workspace has no file at the given path. |
+| `match_not_found` | The file contains zero occurrences of `old_text`. |
+| `ambiguous_match` | The file contains multiple occurrences, including overlaps. |
+| `file_too_large` | The replacement would grow the file past 4,096 UTF-8 bytes. |
 
 Successful result and resolution receipts are `{"accepted":true,"status":"completed"}`. Duplicate, premature, late and superseded results for the correct call kind return `{"accepted":false,"status":"completed"}` with the actual call status. Mark unknown changes started to unknown and returns `{"status":"unknown"}` with the actual resulting status. After a lost claim reply or provider outcome, inspect the ledger. Resume pending calls. For a started call whose dispatch owner has stopped, mark unknown and reconcile with the provider using the scoped call identity. Resolve records the operator identity, reason and confirmed outcome. On an active run this has the same continuation as a successful result. On a cancelled run the ledger records the outcome alone and a model resolution requires empty tools. A second resolution cannot replace the first.
 
@@ -119,4 +137,4 @@ The call ledger records `kind:"github"`. Only a fresh, durably published claim r
 
 Before the standard worker contacts GitHub, it commits an internal `github_bind` with the call ID and the configured repository and base. The ledger accepts one binding per started call and enforces the same target throughout the run. The two result commands are internal. Both accept any JSON value up to 16,384 bytes when serialized compactly, with at most 32 values along any path from the root. A normal result requires a started GitHub call on an active run. Resolution requires an unknown GitHub call and records actor and reason under the operator audit rules. A result for the wrong call kind returns an error. A result or resolution for an ineligible state returns `{"accepted":false,"status":"<current call status>"}`. An accepted result or resolution returns `{"accepted":true,"status":"completed"}`.
 
-On an active run, either completion records a tool transcript entry and unblocks the next tool. The final tool completes an external run or enqueues the next model call for a model-driven run. An unknown call blocks later calls in the run until resolution or cancellation. Cancellation changes pending GitHub calls to cancelled and started calls to unknown. Reconciling an unknown call on a cancelled run records the outcome and audit on the call while the run stays cancelled. GitHub calls create no sandbox cleanup obligations and use the existing transcript, history, and audit retention rules. Each run can admit up to 16 GitHub calls within its overall 64-call limit. The storage format stays at v6 after the first admitted GitHub intent, including after its run is archived.
+On an active run, either completion records a tool transcript entry and unblocks the next tool. The final tool completes an external run or enqueues the next model call for a model-driven run. An unknown call blocks later calls in the run until resolution or cancellation. Cancellation changes pending GitHub calls to cancelled and started calls to unknown. Reconciling an unknown call on a cancelled run records the outcome and audit on the call while the run stays cancelled. GitHub calls create no sandbox cleanup obligations and use the existing transcript, history, and audit retention rules. Each run can admit up to 16 GitHub calls within its overall 64-call limit. The storage format stays at v6 or higher after the first admitted GitHub intent, including after its run is archived.
