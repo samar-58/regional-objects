@@ -366,3 +366,129 @@ fn agent_run_inspection_reads_the_published_head_once_even_when_absent() {
     );
     assert_eq!(backend.take(), (0, 1));
 }
+
+/// Driver topology: the worker that claimed a model call polls the published
+/// head (as the driver's `stop` callback does every 100 ms while a provider
+/// request is in flight) and a different worker cancels the run.
+#[cfg(all(feature = "regional-store", feature = "agent"))]
+#[test]
+fn claim_owner_model_poll_checks_revision_and_sees_cross_owner_cancel() {
+    use object_store::memory::InMemory;
+    use regional_runtime::RegionalStoreBackend;
+    use regional_store::RegionalStore;
+
+    struct Counted {
+        inner: RegionalStoreBackend,
+        loads: AtomicUsize,
+        checks: AtomicUsize,
+    }
+    impl Counted {
+        fn take(&self) -> (usize, usize) {
+            (self.loads.swap(0, Relaxed), self.checks.swap(0, Relaxed))
+        }
+    }
+    impl Backend for Counted {
+        fn acquire(&self, key: &str) -> BackendResult<i64> {
+            self.inner.acquire(key)
+        }
+        fn load(&self, key: &str) -> BackendResult<Option<Head>> {
+            self.loads.fetch_add(1, Relaxed);
+            self.inner.load(key)
+        }
+        fn load_changed(&self, key: &str, cached: i64) -> BackendResult<HeadCheck> {
+            self.checks.fetch_add(1, Relaxed);
+            self.inner.load_changed(key, cached)
+        }
+        fn publish(
+            &self,
+            key: &str,
+            epoch: i64,
+            prev: i64,
+            snap: &[u8],
+            due: Option<i64>,
+            op: &str,
+        ) -> BackendResult<bool> {
+            self.inner.publish(key, epoch, prev, snap, due, op)
+        }
+        fn due_keys(&self, now: i64) -> BackendResult<Vec<String>> {
+            self.inner.due_keys(now)
+        }
+    }
+
+    // Same lookup as the driver's stop callback: (run status, call status).
+    fn poll(rt: &Runtime, key: &str) -> (String, String) {
+        let state = rt.inspect(key).unwrap().unwrap();
+        assert_eq!(state["version"], 1);
+        let status = |list: &str, field: &str, id: &str| {
+            state[list]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v[field] == id)
+                .unwrap()["status"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        (
+            status("runs", "run_id", "r"),
+            status("calls", "call_id", "r:1"),
+        )
+    }
+
+    const POLLS: usize = 50; // 5 s of in-flight provider time at 100 ms
+    let dir = tempdir().unwrap();
+    let store = RegionalStore::new(Arc::new(InMemory::new()), "driver-poll").unwrap();
+    let backend = Arc::new(Counted {
+        inner: RegionalStoreBackend::new(store.clone(), 2, 16).unwrap(),
+        loads: AtomicUsize::new(0),
+        checks: AtomicUsize::new(0),
+    });
+    let driver = Runtime::open_with_backend(backend.clone(), dir.path(), config()).unwrap();
+    let api = Runtime::open_with_backend(backend.clone(), dir.path(), config()).unwrap();
+    let key = "agent/acme/poll";
+    api.send(key, "s1", json!({"op":"start","run_id":"r","prompt":"x"}))
+        .unwrap();
+    // The driver claims: it becomes owner with a confirmed local copy.
+    let (fresh, claim) = driver
+        .send_fresh(key, "c1", json!({"op":"claim","call_id":"r:1"}))
+        .unwrap();
+    assert!(fresh && claim["reply"]["claimed"] == true);
+    backend.take();
+    let reads = store.snapshot_reads();
+
+    for _ in 0..POLLS {
+        assert_eq!(poll(&driver, key), ("active".into(), "started".into()));
+    }
+    let unchanged = (backend.take(), store.snapshot_reads() - reads);
+    eprintln!(
+        "unchanged: {POLLS} polls -> (full loads, revision checks) = {:?}, snapshot GETs = {}",
+        unchanged.0, unchanged.1
+    );
+    assert_eq!(
+        unchanged,
+        ((0, POLLS), 0),
+        "unchanged polls only check the revision"
+    );
+
+    // Another worker cancels: it acquires a new epoch and publishes revision 3.
+    api.send(key, "x1", json!({"op":"cancel","run_id":"r"}))
+        .unwrap();
+    backend.take();
+    let reads = store.snapshot_reads();
+    let (run, call) = poll(&driver, key);
+    assert_eq!(run, "cancelled", "the next poll observes the cancel");
+    assert_eq!(call, "unknown", "the started call becomes unknown");
+    let changed = (backend.take(), store.snapshot_reads() - reads);
+    for _ in 0..POLLS {
+        assert_eq!(poll(&driver, key).0, "cancelled");
+    }
+    let after = (backend.take(), store.snapshot_reads() - reads);
+    eprintln!("cancel poll -> {:?}, snapshot GETs = {}; then {POLLS} polls -> {:?}, snapshot GETs total = {}", changed.0, changed.1, after.0, after.1);
+    assert_eq!(
+        changed,
+        ((0, 1), 1),
+        "changed head fetched once via the check"
+    );
+    assert_eq!(after, ((0, POLLS), 1), "new head is warm again");
+}
