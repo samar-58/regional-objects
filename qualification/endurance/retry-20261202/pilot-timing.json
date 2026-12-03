@@ -1,0 +1,33 @@
+{
+  "command": [
+    "/Library/Frameworks/Python.framework/Versions/3.14/bin/python3",
+    "/private/tmp/regional-endurance-6tbfztdb/run.py",
+    "--server-bin",
+    "/private/tmp/regional-endurance-6tbfztdb/regional-server",
+    "--duration",
+    "5",
+    "--rate",
+    "0.2",
+    "--peer-rate",
+    "0.1",
+    "--concurrency",
+    "3",
+    "--hot-keys",
+    "128",
+    "--cold-keys",
+    "512",
+    "--hot-percent",
+    "10"
+  ],
+  "start_utc": "2026-12-02T20:13:18.559895+00:00",
+  "status": "finished",
+  "updated_utc": "2026-12-02T20:13:24.629929+00:00",
+  "wall_seconds": 6.9536778926849365,
+  "monotonic_seconds": 6.953688792069443,
+  "peak_sampled_fixture_bytes": 921376,
+  "minimum_sampled_free_bytes": 30209626112,
+  "max_wall_gap_seconds": 1.0142130851745605,
+  "end_utc": "2026-12-02T20:13:25.514648+00:00",
+  "exit_code": 0,
+  "guard_error": null
+}
