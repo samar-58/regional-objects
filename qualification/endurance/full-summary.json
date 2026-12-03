@@ -1,0 +1,71 @@
+{
+  "command": [
+    "/Library/Frameworks/Python.framework/Versions/3.14/bin/python3",
+    "/private/tmp/regional-endurance-out5dsy_/run.py",
+    "--server-bin",
+    "/private/tmp/regional-endurance-out5dsy_/regional-server",
+    "--full",
+    "--rate",
+    "0.2",
+    "--peer-rate",
+    "0.1",
+    "--concurrency",
+    "3",
+    "--hot-keys",
+    "128",
+    "--cold-keys",
+    "512",
+    "--hot-percent",
+    "10"
+  ],
+  "start_utc": "2026-12-01T20:07:06.909983+00:00",
+  "status": "finished",
+  "updated_utc": "2026-12-02T17:49:46.724290+00:00",
+  "wall_seconds": 78161.63622307777,
+  "monotonic_seconds": 47974.090987750096,
+  "peak_sampled_fixture_bytes": 183871808,
+  "minimum_sampled_free_bytes": 19950915584,
+  "max_wall_gap_seconds": 27527.26240992546,
+  "end_utc": "2026-12-02T17:49:48.546170+00:00",
+  "exit_code": 1,
+  "guard_error": "disk_reserve",
+  "harness_passed": false,
+  "harness_failure": "interrupted",
+  "os_sleep": {
+    "status": "log_read",
+    "events": [
+      {
+        "utc": "2026-12-01T23:00:52+00:00",
+        "event": "sleep"
+      },
+      {
+        "utc": "2026-12-02T06:39:31+00:00",
+        "event": "wake"
+      },
+      {
+        "utc": "2026-12-02T14:04:43+00:00",
+        "event": "sleep"
+      },
+      {
+        "utc": "2026-12-02T14:07:29+00:00",
+        "event": "wake"
+      },
+      {
+        "utc": "2026-12-02T14:15:29+00:00",
+        "event": "sleep"
+      },
+      {
+        "utc": "2026-12-02T14:24:36+00:00",
+        "event": "wake"
+      },
+      {
+        "utc": "2026-12-02T17:16:09+00:00",
+        "event": "sleep"
+      },
+      {
+        "utc": "2026-12-02T17:49:46+00:00",
+        "event": "wake"
+      }
+    ]
+  }
+}
