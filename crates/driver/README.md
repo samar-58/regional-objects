@@ -53,7 +53,12 @@ reconciled result. Expose only `start(run_id, prompt)` and `cancel(run_id)`
 to public callers. The runtime must enforce the call-state guard when
 applying results to handle cancellation racing with publication.
 
-ChatModel advertises read_file, write_file and delete_file by default. Set
+ChatModel advertises `list_files`, `read_file`, `write_file`, `edit_file` and
+`delete_file` by default. `{"op":"list_files"}` returns `ok` and a sorted
+`paths` array of full workspace-relative paths. `edit_file(path,old_text,new_text)`
+replaces a nonempty literal that occurs exactly once in the file. An empty
+`new_text` deletes that match. Each text and the edited file can contain up
+to 4096 UTF-8 bytes. Set
 `ChatModel::with_sandbox_tools(true)` and attach `Driver::with_sandbox`
 only for tenants with that capability. If a model requests exec while the
 driver has no sandbox, the driver finishes that run with an explanatory

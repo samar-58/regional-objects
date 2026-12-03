@@ -16,6 +16,9 @@ if (!token || base.username || base.password || base.search || base.hash ||
 const root = new URL(`/v1/agent/${object}`, base);
 const path = z.string().min(1).max(240);
 const bounded = z.string().max(4096);
+const editText = (minLength) => bounded.min(minLength).refine(
+  text => Buffer.byteLength(text, "utf8") <= 4096, "Expected at most 4096 UTF-8 bytes",
+);
 const tool = z.discriminatedUnion("op", [
   z.object({ op: z.literal("github_read_file"), path }).strict(),
   z.object({ op: z.literal("github_checks"), sha: z.string().regex(/^[0-9a-fA-F]{40}$/) }).strict(),
@@ -24,6 +27,9 @@ const tool = z.discriminatedUnion("op", [
   z.object({ op: z.literal("github_open_pr"), title: z.string().min(1).max(256), body: bounded }).strict(),
   z.object({ op: z.literal("exec"), command: bounded.min(1) }).strict(),
   z.object({ op: z.literal("write_file"), path, content: bounded }).strict(),
+  z.object({ op: z.literal("list_files") }).strict().describe("List sorted workspace-relative file paths"),
+  z.object({ op: z.literal("edit_file"), path, old_text: editText(1), new_text: editText(0) }).strict()
+    .describe("Replace one unique literal match. Each text may use up to 4096 UTF-8 bytes. An empty replacement deletes the match."),
   z.object({ op: z.literal("read_file"), path }).strict(),
   z.object({ op: z.literal("delete_file"), path }).strict(),
   z.object({ op: z.literal("request_approval"), prompt: bounded.min(1) }).strict(),

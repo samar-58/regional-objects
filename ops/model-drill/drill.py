@@ -24,7 +24,8 @@ spec.loader.exec_module(sandbox_drill)
 
 PATH = "/v1/chat/completions"
 MODEL = "drill-model"
-NOTE = "notes.txt"
+NOTE = "notes/current.txt"
+INDEX = "index.txt"
 
 
 class Fixture(BaseHTTPRequestHandler):
@@ -59,8 +60,10 @@ class Fixture(BaseHTTPRequestHandler):
             system, user = body["messages"]
             check(system["role"] == "system" and user["role"] == "user", "message roles")
             advertised = system["content"]
-            check(all(t in advertised for t in ("read_file", "write_file", "delete_file", "request_approval"))
-                  and "exec" not in advertised, "advertised tools")
+            signatures = ("list_files()", "read_file(path)", "write_file(path,content)",
+                          "edit_file(path,old_text,new_text)", "delete_file(path)", "request_approval(prompt)")
+            check(all(t in advertised for t in signatures) and "exec(" not in advertised
+                  and "github_" not in advertised, "advertised tools")
             transcript = json.loads(user["content"])
             prompt = transcript[0]["text"]
             scenario = prompt.split()[0]
@@ -69,8 +72,11 @@ class Fixture(BaseHTTPRequestHandler):
             f.failure = f"{type(exc).__name__}: {exc}"
             return self.respond(400, {})
         if scenario == "drill:files" and len(transcript) == 1:
-            return self.completion("Writing the note", [
-                {"op": "write_file", "path": NOTE, "content": f.canary},
+            return self.completion("Updating the note", [
+                {"op": "write_file", "path": NOTE, "content": "Draft: " + f.canary},
+                {"op": "write_file", "path": INDEX, "content": NOTE},
+                {"op": "list_files"},
+                {"op": "edit_file", "path": NOTE, "old_text": "Draft: ", "new_text": ""},
                 {"op": "read_file", "path": NOTE}])
         if scenario == "drill:files":
             return self.completion("Note verified", [])
@@ -171,15 +177,17 @@ def drill(d, target):
 
         wait("model -> file tools -> final model", lambda: state("files")["runs"][0]["status"] == "completed")
         files = state("files")
-        smoke.require(files["files"] == {NOTE: fixture.canary}, "durable file effect")
-        smoke.require([c["kind"] for c in files["calls"]] == ["model", "tool", "tool", "model"] and
+        smoke.require(files["files"] == {INDEX: NOTE, NOTE: fixture.canary}, "durable file effect")
+        smoke.require([c["kind"] for c in files["calls"]] == ["model"] + ["tool"] * 5 + ["model"] and
                       all(c["status"] == "completed" for c in files["calls"]), "call sequence")
         final = files["runs"][0]["transcript"]
         smoke.require(final[-1]["text"] == "Note verified", "final completion recorded")
         first, second = fixture.seen["drill:files"]
         smoke.require(len(first) == 1 and second == final[:-1], "second request carried the committed transcript")
-        smoke.require({"ok": True, "content": fixture.canary} in [e.get("result") for e in second],
-                      "read_file result in transcript")
+        results = [e["result"] for e in second if "result" in e]
+        smoke.require(results[2] == {"ok": True, "paths": [INDEX, NOTE]}, "sorted full paths in transcript")
+        smoke.require(results[3]["ok"] and results[4] == {"ok": True, "content": fixture.canary},
+                      "edit and subsequent read in transcript")
 
         def unknown(name):
             calls = state(name)["calls"]
@@ -220,7 +228,7 @@ def drill(d, target):
             smoke.require(fixture.token.encode() not in data and fixture.canary.encode() not in data,
                           f"credential or transcript leaked into {log.name}")
         print("PASS: real worker ChatModel over TLS; bearer only to pinned origin (307 not followed, decoy 0 hits); "
-              "file-only tools advertised; model -> write/read -> final model committed; "
+              "workspace tools and approval advertised; model -> write/list/edit/read -> final model committed; "
               "500, malformed and redirect completions durable unknown with one request each and no replay "
               "after worker restart; driver-audited reasons; token absent from ledger, token and transcript absent "
               "from server/worker logs; legacy env bound by REGIONAL_MODEL_TENANT and per-tenant REGIONAL_MODEL_CONFIG "
@@ -228,7 +236,7 @@ def drill(d, target):
 
 
 if __name__ == "__main__":
-    target = ROOT / "target/model-drill"
+    target = (ROOT / os.environ.get("CARGO_TARGET_DIR", "target/model-drill")).resolve()
     env = {k: v for k, v in os.environ.items() if not k.startswith(("REGIONAL_", "SSL_CERT"))}
     subprocess.run(["cargo", "build", "--locked", "--offline", "--target-dir", target, "-p", "regional-server",
                     "-p", "regional-worker", "--features", "regional-worker/http-model"],

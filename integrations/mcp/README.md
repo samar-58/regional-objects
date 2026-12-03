@@ -14,6 +14,8 @@ python3 -B ops/demo/external_agent.py
 
 The bundled external client writes `names.txt`, sorts it in Linux, reads the result through MCP, and checks it again after a server restart. The command uses a disposable database and needs no model account. To also run a signed-in Claude Code client against the two MCP tools, add `--claude`. That option uses the configured Claude account and requests Opus 5.5 High with a $1 CLI budget.
 
+To check the bridge on its own after installing its dependencies, run `node --test integrations/mcp/workspace.test.mjs` from the repository root. The fixture starts the stdio bridge, captures its outgoing batch on loopback and checks that invalid tool arguments fail before any HTTP submission.
+
 ## Connect to a persistent workspace
 
 Start the HTTP server and worker with the **same absolute** `REGIONAL_DB` path. The following single-shell example binds the service to loopback and provisions access to one object. Set `REGIONAL_TOKEN` in the shell that starts your agent client.
@@ -70,7 +72,17 @@ curl --fail-with-body -H "Authorization: Bearer $REGIONAL_TOKEN" \
   "$REGIONAL_URL/v1/agent/$REGIONAL_OBJECT"
 ```
 
-The POST acknowledges admission. Inspect the named run and its calls to get the exit code, text, or file contents. Replay the original event ID and identical command after a lost reply. Tool batches allow one to eight entries, including `write_file`, `read_file`, `delete_file`, `exec` and a final `request_approval`. An approval parks the run for an authenticated decision. An external run ends after its batch. The next batch uses a new run ID and sees the same files. Cancellation and approval are available through the existing HTTP API. Choose per-agent object grants and grant `external_tools` only to credentials allowed to submit tool batches.
+The POST acknowledges admission. Inspect the named run and its calls to get the exit code, text, or file contents. Replay the original event ID and identical command after a lost reply. Tool batches allow one to eight entries, including `list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, `exec` and a final `request_approval`. An approval parks the run for an authenticated decision. An external run ends after its batch. The next batch uses a new run ID and sees the same files. Cancellation and approval are available through the existing HTTP API. Choose per-agent object grants and grant `external_tools` only to credentials allowed to submit tool batches.
+
+### List and edit workspace files
+
+Pass this batch to `regional_run` to list the files in the object, then replace one literal in an existing file.
+
+```json
+{"run_id":"revise-note","tools":[{"op":"list_files"},{"op":"edit_file","path":"docs/note.txt","old_text":"Status: draft","new_text":"Status: ready"}]}
+```
+
+`regional_status` returns the list result as `{"ok":true,"paths":["docs/note.txt"]}` for a workspace containing just that file. Paths include directories and appear in sorted order. An edit requires a nonempty `old_text` that occurs exactly once. An empty `new_text` deletes the match. Each text and the resulting file are limited to 4096 UTF-8 bytes. A successful edit returns `{"ok":true}`. Read the file in a subsequent call to get its updated contents.
 
 ## Commit and recovery
 
