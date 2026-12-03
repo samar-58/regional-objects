@@ -18,7 +18,7 @@ cargo test --workspace --all-features --locked
 
 ## Connect an external agent
 
-Use the [external agent guide](integrations/mcp/README.md) to connect an MCP or HTTP client, including Claude Code. Each tenant-authorized shell runs in a disposable offline Unkernel guest. File changes and the tool result publish together. The guide includes a local end-to-end demo with an optional live Claude Code run.
+Use the [external agent guide](integrations/mcp/README.md) to connect an MCP or HTTP client, including Claude Code. Each tenant-authorized shell runs in a disposable offline Unkernel guest. File changes and the tool result publish together. The guide includes a local end-to-end demo with an optional live Claude Code run. Named agents can also read GitHub files and checks, commit changes to a run branch, and open or recover a pull request through the [native GitHub tools](crates/worker/README.md#native-github-tools). Those tools require no shell or VM.
 
 ## Run a service
 

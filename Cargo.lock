@@ -1169,6 +1169,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "regional-github"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "reqwest",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "regional-objects"
 version = "0.1.0"
 dependencies = [
@@ -1240,9 +1250,11 @@ name = "regional-worker"
 version = "0.1.0"
 dependencies = [
  "agent-driver",
+ "axum",
  "getrandom 0.3.4",
  "libc",
  "regional-agent",
+ "regional-github",
  "regional-runtime",
  "regional-sandbox",
  "regional-store",
@@ -1250,6 +1262,7 @@ dependencies = [
  "serde_json",
  "signal-hook",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

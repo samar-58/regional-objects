@@ -72,6 +72,9 @@ fn guidance(agent: &str, kind: &str, status: &str) -> String {
         "started" => format!(
             "Confirm the worker is stopped, call POST /operator/v1/agent/{agent}/mark-unknown, verify the provider outcome independently, then call POST /operator/v1/agent/{agent}/resolve. Do not automatically replay."
         ),
+        "unknown" if kind == "github" => format!(
+            "For a pull request, use regional-worker recover-github-pr with the object key and call ID. For other GitHub calls, verify the repository outcome and submit its result to POST /operator/v1/agent/{agent}/resolve."
+        ),
         "unknown" if kind == "sandbox" => format!(
             "Verify the sandbox execution outcome independently using the recorded provider identifiers, then call POST /operator/v1/agent/{agent}/resolve with exit_code. Timeout or deletion does not prove non-execution; do not automatically replay."
         ),
@@ -135,7 +138,7 @@ fn redact_result_summary(kind: &str, result: &Value) -> Value {
             .get("ok")
             .and_then(Value::as_bool)
             .map_or(Value::Null, |ok| json!({"ok": ok})),
-        "model" => json!({"present": true}),
+        "model" | "github" => json!({"present": true}),
         _ => Value::Null,
     }
 }
@@ -196,6 +199,9 @@ fn redact_call(
         "allowed_actions": allowed_actions(status),
     });
     if include_evidence_fields {
+        if kind == "github" {
+            out["github_target"] = call["github_target"].clone();
+        }
         out["resolution"] = resolution;
         out["result_summary"] = redact_result_summary(kind, &call["result"]);
         out["reconciliation_guidance"] = Value::String(guidance(agent, kind, status));

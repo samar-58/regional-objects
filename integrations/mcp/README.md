@@ -81,3 +81,13 @@ The current workspace supports 64 UTF-8 files of up to 4 KiB each. The default s
 ## Running a CLI binary inside Linux
 
 The optional [Claude Code guest qualification](../../qualification/guest-cli/README.md) runs a pinned Linux Claude Code CLI under a non-root guest user. It exercises the CLI's Read and Write tools against a synthetic Messages endpoint with a single in-memory route. This experiment has a separate guest image and memory budget. The live Claude Code demo above uses the host CLI and the production shell protocol.
+
+## GitHub from an external agent
+
+Grant the named object a repository in the [worker configuration](../../crates/worker/README.md#native-github-tools). With `REGIONAL_MODEL=external` the client can submit the following arguments to `regional_run` and poll `regional_status` for the same run ID. GitHub credentials stay on the worker. This batch creates a real branch, commit and pull request when connected to GitHub.
+
+```json
+{"run_id":"docs-change-1","tools":[{"op":"github_create_branch"},{"op":"github_write_file","path":"docs/agent-note.md","content":"Updated by the agent.\n","message":"Add agent note"},{"op":"github_open_pr","title":"Add agent note","body":"A small documentation update."}]}
+```
+
+`github_read_file` and `github_checks` provide base-branch file reads and commit check summaries. These actions work independently of the optional shell.

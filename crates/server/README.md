@@ -131,7 +131,7 @@ Reuse the existing audited endpoints; neither performs automatic replay:
 {"event_id":"resolution1","call_id":"run1:1","reason":"Verified provider record 123","text":"Recovered provider response"}
 ```
 
-This resolves an unknown model call with a text response. Include an integer `exit_code` (0–255) to resolve a sandbox call using its recovered output. The endpoint constructs one of these two handler commands.
+This resolves an unknown model call with a text response. Include an integer `exit_code` (0–255) to resolve a sandbox call using its recovered output. For a GitHub call, supply a JSON object in `result` containing the verified provider outcome and omit `text` and `exit_code`. The evidence response includes the bound repository and base in `github_target`. For an interrupted pull request, the worker can look up the result directly. See the [worker guide](../worker/README.md#native-github-tools).
 
 #### Error responses and metrics
 

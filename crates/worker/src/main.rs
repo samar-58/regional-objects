@@ -1,4 +1,5 @@
 mod effects;
+mod github;
 mod guest;
 mod schedule;
 #[cfg(test)]
@@ -132,13 +133,18 @@ impl CleanupRetries {
         true
     }
 }
+#[derive(Default, Clone, Copy)]
+struct NativeTools<'a> {
+    guest: Option<&'a guest::Config>,
+    github: Option<&'a Arc<regional_github::Github>>,
+}
 fn turn(
     runtime: &Arc<Runtime>,
     key: &str,
     mode: &Mode,
     service: Arc<Daytona>,
     retries: &CleanupRetries,
-    guest: Option<&guest::Config>,
+    tools: NativeTools,
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
     let tenant = key
@@ -150,7 +156,7 @@ fn turn(
         runtime: runtime.clone(),
         key: key.into(),
     };
-    let guest = guest.filter(|cfg| cfg.tenants.contains(&tenant));
+    let guest = tools.guest.filter(|cfg| cfg.tenants.contains(&tenant));
     let authorized = service.authorized(&tenant) || guest.is_some();
     let mut remote = Remote {
         object: object.clone(),
@@ -200,9 +206,15 @@ fn turn(
     let (max_requests, sandbox_budget) = capability
         .as_ref()
         .map_or((0, None), |c| (c.max_requests, c.max_sandbox_calls));
-    let mut model = mode.model(&remote.tenant, authorized)?;
+    let mut model = mode.model(&remote.tenant, authorized, tools.github.is_some())?;
     model.shutdown = shutdown.clone();
-    let mut driver = Driver::new(object, model, max_requests, Duration::from_secs(90));
+    let mut driver = Driver::new(object.clone(), model, max_requests, Duration::from_secs(90));
+    if let Some(client) = tools.github {
+        driver = driver.with_github(github::Bound {
+            object,
+            client: client.clone(),
+        });
+    }
     if let Some(limit) = sandbox_budget {
         driver = driver.with_sandbox_budget(limit);
     }
@@ -255,6 +267,19 @@ fn authority(db: &Path) -> Result<Arc<Runtime>> {
 fn run() -> Result<()> {
     let db = PathBuf::from(env::var_os("REGIONAL_DB").unwrap_or_else(|| "authority.sqlite".into()));
     let args: Vec<_> = env::args().skip(1).collect();
+    if let [op, key, call] = args.as_slice() {
+        if op != "recover-github-pr" {
+            return Err("unknown subcommand".into());
+        }
+        let clients = github::load()?;
+        let client = clients.get(key).ok_or("no GitHub grant for this object")?;
+        let mut object = Object {
+            runtime: authority(&db)?,
+            key: key.clone(),
+        };
+        println!("{}", github::recover_pr(&mut object, call, client)?);
+        return Ok(());
+    }
     if let [op, key, call, actor, reason] = args.as_slice() {
         if op != "mark-unknown" {
             return Err("unknown subcommand".into());
@@ -272,7 +297,7 @@ fn run() -> Result<()> {
     }
     if !args.is_empty() {
         return Err(
-            "usage: regional-worker [mark-unknown agent/TENANT/NAME CALL_ID ACTOR REASON]".into(),
+            "usage: regional-worker [mark-unknown agent/TENANT/NAME CALL_ID ACTOR REASON | recover-github-pr agent/TENANT/NAME CALL_ID]".into(),
         );
     }
     let stop = Arc::new(AtomicBool::new(false));
@@ -290,6 +315,7 @@ fn run() -> Result<()> {
     let mode = Mode::load()?;
     let service = service()?;
     let guest = guest::Config::load(&service)?;
+    let github = github::load()?;
     let runtime = authority(&db)?;
     let retries = CleanupRetries::default();
     let mut scheduler = schedule::Schedule::default();
@@ -330,13 +356,16 @@ fn run() -> Result<()> {
                             let tenant = key.split('/').nth(1).unwrap().to_owned();
                             let (runtime, mode, service, retries) =
                                 (&runtime, &mode, service.clone(), &retries);
-                            let guest = guest.as_ref();
+                            let tools = NativeTools {
+                                guest: guest.as_ref(),
+                                github: github.get(&key),
+                            };
                             let shutdown = stop.clone();
                             active.insert(
                                 tenant,
                                 scope.spawn(move || {
                                     if let Err(e) =
-                                        turn(runtime, &key, mode, service, retries, guest, shutdown)
+                                        turn(runtime, &key, mode, service, retries, tools, shutdown)
                                     {
                                         eprintln!("worker turn {key}: {e}");
                                     }

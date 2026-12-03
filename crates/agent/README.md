@@ -10,7 +10,7 @@ pub fn inspect(tx: &rusqlite::Transaction) -> Result<serde_json::Value, String>;
 pub fn is_internal(cmd: &serde_json::Value) -> bool;
 ```
 
-Use rusqlite 0.32. The caller supplies a write transaction (prefer BEGIN IMMEDIATE), commits the runtime receipt with the effect record, and publishes the object before acting on the response. Roll back on Err. Inspect is read-only and returns response schema version 1, including for an empty object. The persisted format has its own version. The current agent reads storage versions 1 through 4. It writes the body on every successful apply, including a declined claim. An object that has admitted an external tool batch uses version 4, an object with approvals uses at least version 3, and other objects use version 2. Both entry points reject unknown stored versions, so older agents reject an upgraded record before rewriting it.
+Use rusqlite 0.32. The caller supplies a write transaction (prefer BEGIN IMMEDIATE), commits the runtime receipt with the effect record, and publishes the object before acting on the response. Roll back on Err. Inspect is read-only and returns response schema version 1, including for an empty object. The persisted format has its own version. The current agent reads storage versions 1 through 6. It writes the body on every successful apply, including a declined claim. The agent uses version 6 once it admits a GitHub intent, version 5 when it first archives a run, version 4 while it retains an external run, and version 3 while it retains an approval call. Other objects use version 2. Both entry points reject unknown stored versions, so older agents reject an upgraded record before rewriting it.
 
 ## Commands and receipts
 
@@ -49,7 +49,7 @@ Call IDs consist of the run ID, a colon and a decimal ordinal starting at 1. The
 {"claimed":true,"kind":"sandbox","run_id":"r","call_id":"r:5","command":"job"}
 ```
 
-A missing call ID returns Err. A second claim, a claim on a cancelled run, or a claim that would skip an unfinished earlier effect returns claimed=false. Only a **fresh, durably published** model or sandbox claim authorizes dispatch. The runtime must distinguish fresh commits from replayed event receipts. A replay can contain the original claimed=true body. Check tenant sandbox capability before claiming or dispatching exec. Submit at most once per claim and supply provider limits, cancellation and credentials in the executor. This crate makes no provider calls.
+A missing call ID returns Err. A second claim, a claim on a cancelled run, or a claim that would skip an unfinished earlier effect returns claimed=false. Only a **fresh, durably published** model, sandbox or GitHub claim authorizes dispatch. The runtime must distinguish fresh commits from replayed event receipts. A replay can contain the original claimed=true body. Check tenant sandbox capability before claiming or dispatching exec. Submit at most once per claim and supply provider limits, cancellation and credentials in the executor. This crate makes no provider calls.
 
 Model result accepts a started model request. It atomically records the assistant text and ordered tool intents. An empty tools array completes the run. A host file claim executes the edit or read and records its result in the same transaction. Write returns `{"ok":true}`, read returns `{"ok":true,"content":"hello"}`, and delete returns `{"ok":true,"removed":true}` (false if absent). File quota and missing reads return `{"ok":false,"error":"file_limit"}` and `{"ok":false,"error":"missing_file"}`. A sandbox result records `{"ok":true,"text":"finished","exit_code":0}` with ok false for nonzero exit. Finishing the last tool enqueues the next model request.
 
@@ -66,13 +66,13 @@ Successful result and resolution receipts are `{"accepted":true,"status":"comple
 }
 ```
 
-Arrays are in admission order. Call kind is model, tool, sandbox or approval. Call status is pending, awaiting, started, completed, unknown or cancelled. Tool contains the typed tool arguments on file, sandbox and approval calls. Result contains the accepted assistant message or tool result. For a model reconciled after cancellation it contains only the confirmed text. Resolution contains actor and reason after adjudication. Assistant transcript entries have role, call_id, text and tools (an array of objects with call_id and tool). Tool transcript entries have role, call_id and result.
+Arrays are in admission order. Call kind is model, tool, sandbox, approval or github. Call status is pending, awaiting, started, completed, unknown or cancelled. Tool contains the typed tool arguments on file, sandbox, approval and GitHub calls. Result contains the accepted assistant message or tool result. For a model reconciled after cancellation it contains only the confirmed text. Resolution contains actor and reason after adjudication. Assistant transcript entries have role, call_id, text and tools (an array of objects with call_id and tool). Tool transcript entries have role, call_id and result.
 
 The object retains detailed history for up to 32 runs and stores up to 64 workspace files. When a new run needs space, the same transaction archives the oldest eligible terminal run. Active approvals, unsettled calls, cleanup obligations, and operator-audited calls keep their detailed records. If all 32 runs require retention, a new run is rejected. The workspace persists independently of runs.
 
 Each archived run keeps its ID, terminal status and SHA-256 digest of its original input in an indexed SQLite table. Previously used sandbox execution identities remain reserved. Archiving discards the transcript and detailed results for eligible runs. Whole-object inspection shows the detailed runs and, once archiving starts, an `archived_runs` count. A single-run lookup returns the archived status with `archived:true` and an empty calls array. Archive capacity is 4,096 summaries per object. A full archive rejects new work that would evict another run. The runtime's independent object-size and receipt limits still apply.
 
-A retained event ID replays its original receipt. A new event ID for the same archived run and identical initial input returns its terminal status without creating work. Different input with that run ID conflicts. Cancel of an archived run returns its terminal status. Detailed call operations on an archived call ID return an unknown-call error. Format v5 is first written when a run is archived, at which point older binaries refuse the object.
+A retained event ID replays its original receipt. A new event ID for the same archived run and identical initial input returns its terminal status without creating work. Different input with that run ID conflicts. Cancel of an archived run returns its terminal status. Detailed call operations on an archived call ID return an unknown-call error. Archiving requires format v5 or higher.
 
 Each run admits at most 64 calls, including follow-up model requests. Each model result admits at most 8 tool intents. Prompts, approval prompts, model text, file content, sandbox commands and sandbox output are capped at 4096 UTF-8 bytes each. Operator reasons are capped at 1024 bytes. Exit codes are unsigned integers from 0 to 255. Run IDs, actor IDs and individual path segments accept 1 to 64 ASCII letters, digits, dots, underscores or hyphens. Relative file keys have at most 240 bytes with slash-separated segments. Empty segments and the path components dot and double dot are rejected. Workspace keys are flat strings with logical prefixes.
 
@@ -94,3 +94,29 @@ Inspect returns the recorded fields on each call. Provider identity segments all
 Cleanup remains due even when allocation was ambiguous and no sandbox ID was recorded. The worker uses the plan to reconcile absence. A live started call holds its cleanup obligation while executing. The scheduler can probe `has_pending_cleanup(tx)` for terminal or unknown calls through the transactionally maintained readiness table. On provider failures the scheduler owns retry backoff. Version 1 objects without lifecycle fields load with no recorded obligations.
 
 The internal `operator_mark_unknown` command takes call_id, actor and reason. The first transition from started to unknown stores immutable evidence in unknown_audit. A later operator resolution stores its own evidence in resolution.
+
+## Durable GitHub dispatch
+
+Both model tool batches and public `run_tools` batches accept these flat intents.
+
+```jsonl
+{"op":"github_read_file","path":"docs/a"}
+{"op":"github_checks","sha":"0123456789abcdef0123456789abcdef01234567"}
+{"op":"github_create_branch"}
+{"op":"github_write_file","path":"docs/a","content":"replacement","message":"Update docs"}
+{"op":"github_open_pr","title":"Update docs","body":""}
+```
+
+All fields shown are required. Extra fields are rejected. Paths follow the relative file key rules above. Checks require exactly 40 ASCII hexadecimal digits. Content and PR bodies allow empty strings and are capped at 4,096 UTF-8 bytes. Commit messages and PR titles must be nonblank, contain no NUL, and fit within 1,024 and 256 UTF-8 bytes respectively. The host supplies repository identity, authorization, and execution scope.
+
+The call ledger records `kind:"github"`. Only a fresh, durably published claim receipt authorizes dispatch. A repeated claim returns `{"claimed":false}`. A replay of the outer transaction receipt can carry the original claim body and supplies no new dispatch authority.
+
+```jsonl
+{"claimed":true,"kind":"github","run_id":"r","call_id":"r:1","tool":{"op":"github_create_branch"}}
+{"op":"github_result","call_id":"r:1","result":{"ok":true}}
+{"op":"resolve_github","call_id":"r:1","actor":"ops","reason":"verified remotely","result":{"ok":true}}
+```
+
+Before the standard worker contacts GitHub, it commits an internal `github_bind` with the call ID and the configured repository and base. The ledger accepts one binding per started call and enforces the same target throughout the run. The two result commands are internal. Both accept any JSON value up to 16,384 bytes when serialized compactly, with at most 32 values along any path from the root. A normal result requires a started GitHub call on an active run. Resolution requires an unknown GitHub call and records actor and reason under the operator audit rules. A result for the wrong call kind returns an error. A result or resolution for an ineligible state returns `{"accepted":false,"status":"<current call status>"}`. An accepted result or resolution returns `{"accepted":true,"status":"completed"}`.
+
+On an active run, either completion records a tool transcript entry and unblocks the next tool. The final tool completes an external run or enqueues the next model call for a model-driven run. An unknown call blocks later calls in the run until resolution or cancellation. Cancellation changes pending GitHub calls to cancelled and started calls to unknown. Reconciling an unknown call on a cancelled run records the outcome and audit on the call while the run stays cancelled. GitHub calls create no sandbox cleanup obligations and use the existing transcript, history, and audit retention rules. Each run can admit up to 16 GitHub calls within its overall 64-call limit. The storage format stays at v6 after the first admitted GitHub intent, including after its run is archived.

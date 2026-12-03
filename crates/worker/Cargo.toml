@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 regional-agent = { path = "../agent" }
+regional-github = { path = "../github" }
 libc = "0.2"
 agent-driver = { path = "../driver" }
 regional-runtime = { path = "../runtime" }
@@ -21,4 +22,7 @@ s3 = ["dep:regional-store", "regional-runtime/regional-store"]
 http-model = ["agent-driver/http-model"]
 
 [dev-dependencies]
+regional-github = { path = "../github", features = ["loopback-test"] }
 tempfile = "3"
+axum = "0.8"
+tokio = { version = "1", features = ["rt", "net", "sync"] }

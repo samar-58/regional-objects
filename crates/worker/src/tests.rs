@@ -38,7 +38,7 @@ fn published_runs_through_driver() {
         let key = format!("agent/t/{name}");
         let mut d = Driver::new(
             Object::open(&db, &key).unwrap(),
-            Mode::Demo.model("t", true).unwrap(),
+            Mode::Demo.model("t", true, false).unwrap(),
             16,
             Duration::from_secs(10),
         )
@@ -91,7 +91,7 @@ fn replay_and_active_claim_are_inert() {
         &Mode::Demo,
         svc,
         &CleanupRetries::default(),
-        None,
+        NativeTools::default(),
         Default::default(),
     )
     .unwrap();
@@ -135,7 +135,7 @@ fn denied_tenant_finishes_without_scheduling_sandbox() {
             &Mode::Demo,
             svc.clone(),
             &CleanupRetries::default(),
-            None,
+            NativeTools::default(),
             Default::default(),
         )
         .unwrap();
@@ -188,7 +188,7 @@ fn revoked_capability_cancels_queued_exec_before_claim() {
     let object = Object::open(&dir.path().join("authority.sqlite"), key).unwrap();
     let mut driver = Driver::new(
         object,
-        Mode::Demo.model("t", true).unwrap(),
+        Mode::Demo.model("t", true, false).unwrap(),
         16,
         Duration::from_secs(10),
     )
@@ -203,7 +203,7 @@ fn revoked_capability_cancels_queued_exec_before_claim() {
         &Mode::Demo,
         service,
         &Default::default(),
-        None,
+        NativeTools::default(),
         Default::default(),
     )
     .unwrap();
@@ -264,7 +264,7 @@ fn reconciles_lost_submit_reply_before_cleanup_even_after_cancellation() {
         let object = Object::open(&dir.path().join("authority.sqlite"), key).unwrap();
         let mut driver = Driver::new(
             object.clone(),
-            Mode::Demo.model("t", true).unwrap(),
+            Mode::Demo.model("t", true, false).unwrap(),
             16,
             Duration::from_secs(10),
         )
@@ -363,7 +363,7 @@ mod tenant_models {
             &mode,
             svc.clone(),
             &CleanupRetries::default(),
-            None,
+            NativeTools::default(),
             Default::default(),
         )
         .unwrap();
@@ -382,7 +382,7 @@ mod tenant_models {
             &mode,
             svc,
             &CleanupRetries::default(),
-            None,
+            NativeTools::default(),
             Default::default(),
         )
         .unwrap();
@@ -405,7 +405,7 @@ mod tenant_models {
         let object = Object::open(&dir.path().join("authority.sqlite"), key).unwrap();
         let mut driver = Driver::new(
             object.clone(),
-            Mode::Demo.model("other", true).unwrap(),
+            Mode::Demo.model("other", true, false).unwrap(),
             16,
             Duration::from_secs(10),
         )
@@ -431,7 +431,7 @@ mod tenant_models {
             &http_mode("https://127.0.0.1:9/v1/chat/completions"),
             Arc::new(Daytona::new(HashMap::new()).unwrap()),
             &retries,
-            None,
+            NativeTools::default(),
             Default::default(),
         )
         .unwrap();

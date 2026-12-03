@@ -407,3 +407,242 @@ fn archive_and_format_fence_roll_back_with_the_new_run() {
     assert_eq!(version(&db), 5);
     assert_eq!(state(&mut db)["archived_runs"], 1);
 }
+
+#[test]
+fn github_external_calls_dispatch_once_in_order_and_finish_without_a_model() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("agent.db");
+    let mut db = Connection::open(&path).unwrap();
+    let tools = json!([
+        {"op":"github_read_file","path":"docs/a"},
+        {"op":"github_checks","sha":"0123456789abcdef0123456789abcdef01234567"},
+        {"op":"github_create_branch"},
+        {"op":"github_write_file","path":"docs/a","content":"new","message":"Update docs"},
+        {"op":"github_open_pr","title":"Update docs","body":""}
+    ]);
+    let run = json!({"op":"run_tools","run_id":"r","tools":tools});
+    assert!(!is_internal(&run));
+    send(&mut db, run.clone());
+    assert_eq!(send(&mut db, claim("r:2")), json!({"claimed":false}));
+    for (i, tool) in tools.as_array().unwrap().iter().enumerate() {
+        let id = format!("r:{}", i + 1);
+        let report = json!({"op":"github_result","call_id":id,"result":{"index":i}});
+        assert!(is_internal(&report));
+        assert_eq!(send(&mut db, report.clone())["status"], "pending");
+        assert_eq!(
+            send(&mut db, claim(&id)),
+            json!({"claimed":true,"kind":"github","run_id":"r","call_id":id,"tool":tool})
+        );
+        db = Connection::open(&path).unwrap();
+        assert_eq!(send(&mut db, claim(&id)), json!({"claimed":false}));
+        assert_eq!(send(&mut db, report.clone())["accepted"], true);
+        assert_eq!(send(&mut db, report)["accepted"], false);
+    }
+    let snapshot = state(&mut db);
+    assert_eq!(snapshot["calls"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        snapshot["runs"][0]["transcript"].as_array().unwrap().len(),
+        6
+    );
+    assert_eq!(snapshot["files"], json!({}));
+    assert_eq!(send(&mut db, run)["status"], "completed");
+
+    for n in 0..32 {
+        let id = format!("next-{n}");
+        send(&mut db, json!({"op":"start","run_id":id,"prompt":"work"}));
+        send(&mut db, json!({"op":"cancel","run_id":id}));
+    }
+    assert_eq!(state(&mut db)["archived_runs"], 1);
+    let version: i64 = db
+        .query_row("SELECT version FROM regional_agent", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 6);
+}
+
+#[test]
+fn github_results_and_audited_resolutions_are_fenced_by_call_and_run_status() {
+    let mut db = Connection::open_in_memory().unwrap();
+    start(&mut db);
+    send(&mut db, claim("r:1"));
+    let report = json!({"op":"github_result","call_id":"r:2","result":{"ok":true}});
+    let resolve = json!({"op":"resolve_github","call_id":"r:2","actor":"ops","reason":"confirmed","result":{"branch":"observed"}});
+    assert!(is_internal(&resolve));
+    let mut wrong_kind = report.clone();
+    wrong_kind["call_id"] = json!("r:1");
+    assert!(apply(&db.transaction().unwrap(), &wrong_kind).is_err());
+    send(
+        &mut db,
+        answer(
+            json!([{"op":"github_create_branch"},{"op":"github_open_pr","title":"Docs","body":""}]),
+        ),
+    );
+    send(&mut db, claim("r:2"));
+    assert_eq!(send(&mut db, resolve.clone())["status"], "started");
+    send(
+        &mut db,
+        json!({"op":"operator_mark_unknown","call_id":"r:2","actor":"reviewer","reason":"lost reply"}),
+    );
+    assert_eq!(send(&mut db, report)["status"], "unknown");
+    assert_eq!(send(&mut db, claim("r:2")), json!({"claimed":false}));
+    assert_eq!(send(&mut db, claim("r:3")), json!({"claimed":false}));
+    assert_eq!(send(&mut db, resolve.clone())["accepted"], true);
+    assert_eq!(send(&mut db, resolve)["accepted"], false);
+    send(&mut db, claim("r:3"));
+    send(
+        &mut db,
+        json!({"op":"github_result","call_id":"r:3","result":[1,true,null]}),
+    );
+    let continuation = send(&mut db, claim("r:4"));
+    assert_eq!(
+        continuation["transcript"][2]["result"],
+        json!({"branch":"observed"})
+    );
+    assert_eq!(
+        continuation["transcript"][3]["result"],
+        json!([1, true, null])
+    );
+    let snapshot = state(&mut db);
+    assert_eq!(snapshot["calls"][1]["unknown_audit"]["actor"], "reviewer");
+    assert_eq!(snapshot["calls"][1]["resolution"]["actor"], "ops");
+    assert!(!regional_agent::has_pending_cleanup(&db.transaction().unwrap()).unwrap());
+
+    send(&mut db, json!({"op":"cancel","run_id":"r"}));
+    send(
+        &mut db,
+        json!({"op":"run_tools","run_id":"cancel","tools":[{"op":"github_create_branch"},{"op":"github_create_branch"}]}),
+    );
+    send(&mut db, claim("cancel:1"));
+    send(&mut db, json!({"op":"cancel","run_id":"cancel"}));
+    assert_eq!(
+        send(
+            &mut db,
+            json!({"op":"github_result","call_id":"cancel:1","result":true})
+        )["status"],
+        "unknown"
+    );
+    assert_eq!(send(&mut db, claim("cancel:2")), json!({"claimed":false}));
+    assert_eq!(
+        send(
+            &mut db,
+            json!({"op":"resolve_github","call_id":"cancel:1","actor":"ops","reason":"verified","result":true})
+        )["accepted"],
+        true
+    );
+    let snapshot = state(&mut db);
+    assert_eq!(snapshot["runs"][1]["status"], "cancelled");
+    assert_eq!(
+        snapshot["runs"][1]["transcript"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(snapshot["calls"][4]["result"], true);
+    assert_eq!(snapshot["calls"][5]["status"], "cancelled");
+}
+
+#[test]
+fn github_validates_intent_fields_and_bounds_results_before_recording_them() {
+    let mut db = Connection::open_in_memory().unwrap();
+    for tool in [
+        json!({"op":"github_read_file","path":"../private"}),
+        json!({"op":"github_read_file","path":"dir/.git/config"}),
+        json!({"op":"github_write_file","path":".GitHub/WorkFlows/test.yml","message":"edit","content":"abc"}),
+        json!({"op":"github_checks","sha":"main"}),
+        json!({"op":"github_create_branch","branch":"override"}),
+        json!({"op":"github_write_file","path":"docs/a","content":"", "message":" "}),
+        json!({"op":"github_write_file","path":"docs/a","content":"x".repeat(4097),"message":"ok"}),
+        json!({"op":"github_open_pr","title":"x".repeat(257),"body":""}),
+        json!({"op":"github_open_pr","title":"Docs","body":"x".repeat(4097)}),
+    ] {
+        let cmd = json!({"op":"run_tools","run_id":"r","tools":[tool]});
+        assert!(apply(&db.transaction().unwrap(), &cmd).is_err(), "{cmd}");
+    }
+    start(&mut db);
+    send(&mut db, claim("r:1"));
+    assert!(apply(
+        &db.transaction().unwrap(),
+        &answer(json!([{"op":"github_checks","sha":"main"}]))
+    )
+    .is_err());
+    send(&mut db, answer(json!([{"op":"github_create_branch"}])));
+    send(&mut db, claim("r:2"));
+    let too_deep = (0..32).fold(json!(0), |v, _| json!([v]));
+    for result in [json!("x".repeat(16383)), too_deep] {
+        let cmd = json!({"op":"github_result","call_id":"r:2","result":result});
+        assert!(apply(&db.transaction().unwrap(), &cmd).is_err());
+    }
+    assert_eq!(state(&mut db)["calls"][1]["status"], "started");
+    let result = json!("x".repeat(16382));
+    assert_eq!(
+        send(
+            &mut db,
+            json!({"op":"github_result","call_id":"r:2","result":result})
+        )["accepted"],
+        true
+    );
+}
+
+#[test]
+fn github_model_budget_rejects_excess_intents_without_consuming_the_model_call() {
+    let mut db = Connection::open_in_memory().unwrap();
+    start(&mut db);
+    let batch = vec![json!({"op":"github_create_branch"}); 8];
+    for first in [1, 10] {
+        let model = format!("r:{first}");
+        send(&mut db, claim(&model));
+        send(
+            &mut db,
+            json!({"op":"model_result","call_id":model,"text":"","tools":batch}),
+        );
+        for ordinal in (first + 1)..=(first + 8) {
+            let id = format!("r:{ordinal}");
+            send(&mut db, claim(&id));
+            send(
+                &mut db,
+                json!({"op":"github_result","call_id":id,"result":true}),
+            );
+        }
+    }
+    send(&mut db, claim("r:19"));
+    let extra = json!({"op":"model_result","call_id":"r:19","text":"","tools":[batch[0]]});
+    assert_eq!(
+        apply(&db.transaction().unwrap(), &extra).unwrap_err(),
+        "run GitHub call limit exceeded"
+    );
+    assert_eq!(
+        send(
+            &mut db,
+            json!({"op":"model_result","call_id":"r:19","text":"done","tools":[]})
+        )["accepted"],
+        true
+    );
+}
+
+#[test]
+fn github_target_is_bound_once_and_cannot_change_mid_run() {
+    let mut db = Connection::open_in_memory().unwrap();
+    send(
+        &mut db,
+        json!({"op":"run_tools","run_id":"g","tools":[{"op":"github_create_branch"},{"op":"github_open_pr","title":"Docs","body":""}]}),
+    );
+    let bind = |id: &str, target: &str| json!({"op":"github_bind","call_id":id,"target":target});
+    assert!(is_internal(&bind("g:1", "org/docs@main")));
+    send(&mut db, claim("g:1"));
+    assert_eq!(
+        send(&mut db, bind("g:1", "org/docs@main"))["accepted"],
+        true
+    );
+    assert_eq!(
+        send(&mut db, bind("g:1", "org/docs@main"))["accepted"],
+        false
+    );
+    send(
+        &mut db,
+        json!({"op":"github_result","call_id":"g:1","result":{"branch":"b"}}),
+    );
+    send(&mut db, claim("g:2"));
+    assert!(apply(&db.transaction().unwrap(), &bind("g:2", "org/other@main")).is_err());
+    assert!(state(&mut db)["calls"][1]["github_target"].is_null());
+    assert_eq!(
+        send(&mut db, bind("g:2", "org/docs@main"))["accepted"],
+        true
+    );
+}

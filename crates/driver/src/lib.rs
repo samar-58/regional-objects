@@ -71,6 +71,42 @@ impl Model for Scripted {
     }
 }
 
+/// A synchronous GitHub capability. The adapter must bound blocking time
+/// externally and avoid retrying ambiguous effects.
+pub trait GithubTool {
+    fn execute(&mut self, run_id: &str, call_id: &str, tool: &Value) -> Result<Value>;
+}
+
+const MAX_GITHUB_CALLS: usize = 16;
+
+fn is_github_tool(tool: &Value) -> bool {
+    matches!(
+        tool["op"].as_str(),
+        Some(
+            "github_read_file"
+                | "github_checks"
+                | "github_create_branch"
+                | "github_write_file"
+                | "github_open_pr"
+        )
+    )
+}
+
+fn valid_github_result(result: &Value) -> bool {
+    fn fits_depth(value: &Value, remaining: usize) -> bool {
+        let Some(child_depth) = remaining.checked_sub(1) else {
+            return false;
+        };
+        match value {
+            Value::Array(items) => items.iter().all(|item| fits_depth(item, child_depth)),
+            Value::Object(fields) => fields.values().all(|item| fits_depth(item, child_depth)),
+            _ => true,
+        }
+    }
+
+    fits_depth(result, 32) && serde_json::to_vec(result).is_ok_and(|bytes| bytes.len() <= 16 * 1024)
+}
+
 pub trait Sandbox {
     fn execute(
         &mut self,
@@ -105,6 +141,7 @@ pub struct Driver<R, M> {
     pub runtime: R,
     pub model: M,
     sandbox: Option<Executor>,
+    github: Option<Box<dyn GithubTool>>,
     max_requests: usize,
     max_sandbox_calls: usize,
     timeout: Duration,
@@ -114,6 +151,7 @@ pub enum Step {
     Idle,
     Tool,
     Sandbox,
+    Github,
     Model,
     Unknown,
     Stopped,
@@ -192,6 +230,7 @@ impl<R: Runtime, M: Model> Driver<R, M> {
             max_sandbox_calls: 4,
             timeout,
             sandbox: None,
+            github: None,
         }
     }
     /// Limit sandbox executions per run, counting the persisted call ledger.
@@ -201,6 +240,10 @@ impl<R: Runtime, M: Model> Driver<R, M> {
     }
     pub fn with_sandbox(mut self, sandbox: impl Sandbox + 'static) -> Self {
         self.sandbox = Some(Executor::Remote(Box::new(sandbox)));
+        self
+    }
+    pub fn with_github(mut self, adapter: impl GithubTool + 'static) -> Self {
+        self.github = Some(Box::new(adapter));
         self
     }
     pub fn with_workspace_shell(mut self, shell: impl WorkspaceShell + 'static) -> Self {
@@ -265,32 +308,23 @@ impl<R: Runtime, M: Model> Driver<R, M> {
                     dispatched += 1
                 }
             }
-            match c["kind"].as_str() {
-                Some("tool") => true,
-                Some("sandbox") if self.sandbox.is_none() => {
-                    blocked = Some(Step::Blocked {
-                        call_id: c["call_id"].as_str().unwrap_or_default().into(),
-                        reason: "sandbox capability disabled",
-                    });
-                    false
-                }
-                Some(kind @ ("sandbox" | "model")) => {
-                    let (limit, reason) = if kind == "model" {
-                        (self.max_requests, "model request budget exhausted")
-                    } else {
-                        (self.max_sandbox_calls, "sandbox call budget exhausted")
-                    };
-                    if dispatched < limit {
-                        return true;
-                    }
-                    blocked = Some(Step::Blocked {
-                        call_id: c["call_id"].as_str().unwrap_or_default().into(),
-                        reason,
-                    });
-                    false
-                }
-                _ => false,
+            let (limit, exhausted) = match c["kind"].as_str() {
+                Some("tool") => return true,
+                Some("sandbox") if self.sandbox.is_none() => (0, "sandbox capability disabled"),
+                Some("github") if self.github.is_none() => (0, "github capability disabled"),
+                Some("model") => (self.max_requests, "model request budget exhausted"),
+                Some("sandbox") => (self.max_sandbox_calls, "sandbox call budget exhausted"),
+                Some("github") => (MAX_GITHUB_CALLS, "github call budget exhausted"),
+                _ => return false,
+            };
+            if dispatched < limit {
+                return true;
             }
+            blocked = Some(Step::Blocked {
+                call_id: c["call_id"].as_str().unwrap_or_default().into(),
+                reason: exhausted,
+            });
+            false
         }) else {
             return Ok(blocked.unwrap_or(Step::Idle));
         };
@@ -306,6 +340,10 @@ impl<R: Runtime, M: Model> Driver<R, M> {
         };
         if claim["kind"] != call["kind"] || claim["call_id"] != id || claim["run_id"] != run {
             return Err("claim does not match selected call".into());
+        }
+        if claim["kind"] == "github" && call.get("tool").is_some_and(|tool| tool != &claim["tool"])
+        {
+            return Err("github claim tool does not match selected call".into());
         }
         if claim["kind"] == "tool" {
             return Ok(Step::Tool);
@@ -371,6 +409,19 @@ impl<R: Runtime, M: Model> Driver<R, M> {
                     Err(_) => Err("sandbox execution failed"),
                 },
             }
+        } else if claim["kind"] == "github" {
+            let tool = &claim["tool"];
+            let Some(adapter) = self.github.as_mut().filter(|_| is_github_tool(tool)) else {
+                return uncertain(runtime, id, "invalid github claim or missing capability");
+            };
+            match adapter.execute(run, id, tool) {
+                Ok(result) if valid_github_result(&result) => Ok((
+                    json!({"op":"github_result","call_id":id,"result":result}),
+                    Step::Github,
+                )),
+                Ok(_) => Err("invalid github result"),
+                Err(_) => Err("github execution failed"),
+            }
         } else {
             match self.model.complete(&claim["transcript"], &mut stop) {
                 Ok(r) if self.sandbox.is_none() && r.tools.iter().any(|t| t["op"] == "exec") => {
@@ -379,6 +430,10 @@ impl<R: Runtime, M: Model> Driver<R, M> {
                         Step::Model,
                     ))
                 }
+                Ok(r) if self.github.is_none() && r.tools.iter().any(is_github_tool) => Ok((
+                    json!({"op":"model_result","call_id":id,"text":"Run stopped because the requested GitHub capability is disabled.","tools":[]}),
+                    Step::Model,
+                )),
                 Ok(r) => Ok((
                     json!({"op":"model_result","call_id":id,"text":r.text,"tools":r.tools}),
                     Step::Model,

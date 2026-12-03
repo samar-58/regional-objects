@@ -9,11 +9,16 @@ pub struct ChatModel {
     max_tokens: u32,
     client: Client,
     sandbox_tools: bool,
+    github_tools: bool,
 }
 
 impl ChatModel {
     pub fn with_sandbox_tools(mut self, enabled: bool) -> Self {
         self.sandbox_tools = enabled;
+        self
+    }
+    pub fn with_github_tools(mut self, enabled: bool) -> Self {
+        self.github_tools = enabled;
         self
     }
     pub fn new(endpoint: &str, token: String, model: String, max_tokens: u32) -> Result<Self> {
@@ -46,6 +51,7 @@ impl ChatModel {
             max_tokens,
             client,
             sandbox_tools: false,
+            github_tools: false,
         })
     }
 }
@@ -58,6 +64,9 @@ impl Model for ChatModel {
         let mut instruction=String::from("Continue the supplied conversation transcript. Return a JSON object with text (string) and tools (array). Finish with an empty array. Supported tools: read_file(path), write_file(path,content), delete_file(path), encoded as objects with op and named arguments. To pause for a human decision, put request_approval(prompt) last in tools; the transcript then records a tool result with approved true or false.");
         if self.sandbox_tools {
             instruction.push_str(" You may also request exec(command) in the isolated sandbox.")
+        }
+        if self.github_tools {
+            instruction.push_str(" You may also request github_read_file(path), github_checks(sha), github_create_branch(), github_write_file(path,content,message), and github_open_pr(title,body).");
         }
         let body = json!({"model":self.model,"max_tokens":self.max_tokens,"response_format":{"type":"json_object"},"messages":[
             {"role":"system","content":instruction},

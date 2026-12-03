@@ -537,11 +537,12 @@ async fn receipt(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Resolution {
+    result: Option<Value>,
     exit_code: Option<u8>,
     event_id: String,
     call_id: String,
     reason: String,
-    text: String,
+    text: Option<String>,
 }
 async fn reconcile(
     State(app): State<Arc<App>>,
@@ -555,17 +556,29 @@ async fn reconcile(
     }
     let key = key(&a, "agent", &name)?;
     validate_action(&body.call_id, &body.event_id, &body.reason)?;
-    if body.text.len() > 4096 {
+    if body.text.as_ref().is_some_and(|text| text.len() > 4096) {
         return Err(ApiError::bad_request("resolution text exceeds 4096 bytes"));
     }
     let actor = a
         .actor
         .ok_or_else(|| ApiError::forbidden("operator actor required"))?;
-    let command = match body.exit_code {
-        Some(code) => serde_json::json!({"op":"resolve_sandbox","call_id":body.call_id,
-            "reason":body.reason,"actor":actor,"text":body.text,"exit_code":code}),
-        None => serde_json::json!({"op":"resolve","call_id":body.call_id,"reason":body.reason,
-            "actor":actor,"text":body.text,"tools":[]}),
+    let command = match (body.exit_code, body.text, body.result) {
+        (None, None, Some(result)) => {
+            serde_json::json!({"op":"resolve_github","call_id":body.call_id,"reason":body.reason,"actor":actor,"result":result})
+        }
+        (Some(code), Some(text), None) => {
+            serde_json::json!({"op":"resolve_sandbox","call_id":body.call_id,
+            "reason":body.reason,"actor":actor,"text":text,"exit_code":code})
+        }
+        (None, Some(text), None) => {
+            serde_json::json!({"op":"resolve","call_id":body.call_id,"reason":body.reason,
+            "actor":actor,"text":text,"tools":[]})
+        }
+        _ => {
+            return Err(ApiError::bad_request(
+                "supply a GitHub result or a text resolution",
+            ))
+        }
     };
     work(app, l, move |r| {
         r.send(&key, &format!("operator:{}", body.event_id), command)

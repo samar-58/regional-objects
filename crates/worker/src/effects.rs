@@ -75,7 +75,6 @@ pub struct Capability {
     pub max_sandbox_calls: Option<usize>,
 }
 
-#[cfg(feature = "http-model")]
 pub fn valid_tenant(tenant: &str) -> bool {
     // Matches the server's credential tenant grammar.
     (1..=64).contains(&tenant.len())
@@ -198,7 +197,12 @@ impl Mode {
         }
     }
 
-    pub fn model(&self, _tenant: &str, _sandbox_tools: bool) -> Result<Models> {
+    pub fn model(
+        &self,
+        _tenant: &str,
+        _sandbox_tools: bool,
+        _github_tools: bool,
+    ) -> Result<Models> {
         Ok(Models {
             shutdown: Default::default(),
             inner: match self {
@@ -233,7 +237,7 @@ impl Mode {
                 )),
                 #[cfg(feature = "http-model")]
                 Self::Http(providers) => match providers.get(_tenant) {
-                    Some(p) => Box::new(p.chat(_sandbox_tools)?),
+                    Some(p) => Box::new(p.chat(_sandbox_tools)?.with_github_tools(_github_tools)),
                     // Never reached through the driver: an unconfigured tenant
                     // gets a zero model budget, so no call is ever claimed.
                     None => Box::new(agent_driver::Provider(

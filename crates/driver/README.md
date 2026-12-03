@@ -60,3 +60,43 @@ driver has no sandbox, the driver finishes that run with an explanatory
 message and an empty tool batch. A previously committed sandbox call whose
 capability is now disabled returns `Step::Blocked { call_id, reason }`.
 Pause that work until the policy changes or an operator cancels the run.
+
+## GitHub adapter ABI
+
+For a worker granted this capability, attach `Driver::with_github(adapter)`.
+Implement `GithubTool::execute(&mut self, run_id: &str, call_id: &str,
+tool: &Value) -> Result<Value, String>` on the adapter. Bind repository and
+credential scope into the adapter. The tool object uses an `op` field and
+named arguments:
+
+| Operation | Arguments |
+| --- | --- |
+| `github_read_file` | `path` |
+| `github_checks` | `sha` |
+| `github_create_branch` | None |
+| `github_write_file` | `path`, `content`, `message` |
+| `github_open_pr` | `title`, `body` |
+
+Enable `ChatModel::with_github_tools(true)` when granting GitHub access to
+the model. `with_sandbox_tools(true)` controls `exec` independently. A
+model request for GitHub without an attached adapter produces an explanatory
+reply with an empty tool batch. A queued GitHub call without an adapter
+returns `Step::Blocked`. Each run can dispatch up to 16 GitHub calls,
+counted from the persisted call ledger across worker restarts.
+
+Dispatch requires a newly published `{"claimed":true,"kind":"github",
+"run_id":"…","call_id":"…","tool":{…}}` receipt matching the selected call
+and an inspection confirming it is still started in an active run. A valid
+adapter result is JSON with at most 16 KiB of serialized data and 32 levels
+of nesting. The driver submits it via the internal
+`{"op":"github_result","call_id":"…","result":…}` command and returns
+`Step::Github` on confirmed acceptance. The runtime must apply the command
+only to a started GitHub call in an active run.
+
+The adapter executes synchronously and must put its own time limit on
+blocking I/O. The driver checks cancellation and its deadline before and
+after execution. Cancellation during a request can leave an external effect
+to reconcile. Adapter errors, invalid results and ambiguous publications
+use the same unknown-call handling as other external effects. Use the run
+and call IDs to correlate reconciliation records. Disable retries that could
+repeat an ambiguous external effect.

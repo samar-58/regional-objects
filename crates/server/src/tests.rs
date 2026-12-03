@@ -1424,3 +1424,51 @@ async fn run_inspection_returns_only_the_requested_snapshot_and_enforces_scope()
     assert!(app.runtime.inspect("agent/a/unused").unwrap().is_none());
     assert!(app.runtime.inspect("agent/b/job").unwrap().is_none());
 }
+
+#[tokio::test]
+async fn github_operator_resolution_redacts_provider_result() {
+    let (_dir, app, api) = setup();
+    let key = "agent/a/job";
+    for (id, command) in [
+        (
+            "start",
+            serde_json::json!({"op":"run_tools","run_id":"r","tools":[{"op":"github_read_file","path":"info"}]}),
+        ),
+        ("claim", serde_json::json!({"op":"claim","call_id":"r:1"})),
+        (
+            "bind",
+            serde_json::json!({"op":"github_bind","call_id":"r:1","target":"owner/docs@main"}),
+        ),
+        (
+            "unknown",
+            serde_json::json!({"op":"mark_unknown","call_id":"r:1"}),
+        ),
+    ] {
+        app.runtime.send(key, id, command).unwrap();
+    }
+    let route = "/operator/v1/agent/job/resolve";
+    let body = r#"{"event_id":"confirm","call_id":"r:1","reason":"verified base file","result":{"content":"private-file-contents"}}"#;
+    assert_eq!(
+        call(&api, Method::POST, route, A, body).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(&api, Method::POST, route, O, body).await.status(),
+        StatusCode::OK
+    );
+    let evidence = call(
+        &api,
+        Method::GET,
+        "/operator/v1/agent/job/evidence?call_id=r:1",
+        O,
+        "",
+    )
+    .await;
+    assert_eq!(evidence.status(), StatusCode::OK);
+    let bytes = to_bytes(evidence.into_body(), 65536).await.unwrap();
+    let evidence: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(evidence["call"]["github_target"], "owner/docs@main");
+    assert_eq!(evidence["call"]["result_summary"]["present"], true);
+    assert_eq!(evidence["call"]["resolution"]["actor"], "support");
+    assert!(!evidence.to_string().contains("private-file-contents"));
+}

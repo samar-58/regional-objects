@@ -9,6 +9,9 @@ const MAX_ARCHIVED_RUNS: usize = 4096;
 const MAX_CALLS: usize = 64; // Per run, including model requests.
 const MAX_FILES: usize = 64;
 const MAX_TEXT: usize = 4096;
+const MAX_GITHUB_CALLS: usize = 16;
+const MAX_GITHUB_RESULT: usize = 16 * 1024;
+const MAX_GITHUB_RESULT_DEPTH: usize = 32;
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -66,6 +69,20 @@ pub enum Command {
         text: String,
         exit_code: u8,
     },
+    GithubBind {
+        call_id: String,
+        target: String,
+    },
+    GithubResult {
+        call_id: String,
+        result: Value,
+    },
+    ResolveGithub {
+        call_id: String,
+        actor: String,
+        reason: String,
+        result: Value,
+    },
     OperatorMarkUnknown {
         call_id: String,
         actor: String,
@@ -90,14 +107,54 @@ pub enum Command {
 #[derive(Deserialize, Serialize, Clone)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Tool {
-    Exec { command: String },
-    WriteFile { path: String, content: String },
-    ReadFile { path: String },
-    DeleteFile { path: String },
-    RequestApproval { prompt: String }, // Parks the run; must be the last intent.
+    Exec {
+        command: String,
+    },
+    WriteFile {
+        path: String,
+        content: String,
+    },
+    ReadFile {
+        path: String,
+    },
+    DeleteFile {
+        path: String,
+    },
+    RequestApproval {
+        prompt: String,
+    }, // Parks the run; must be the last intent.
+    GithubReadFile {
+        path: String,
+    },
+    GithubChecks {
+        sha: String,
+    },
+    GithubCreateBranch {},
+    GithubWriteFile {
+        path: String,
+        content: String,
+        message: String,
+    },
+    GithubOpenPr {
+        title: String,
+        body: String,
+    },
 }
 
 impl Tool {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Exec { .. } => "sandbox",
+            Self::RequestApproval { .. } => "approval",
+            Self::GithubReadFile { .. }
+            | Self::GithubChecks { .. }
+            | Self::GithubCreateBranch { .. }
+            | Self::GithubWriteFile { .. }
+            | Self::GithubOpenPr { .. } => "github",
+            Self::WriteFile { .. } | Self::ReadFile { .. } | Self::DeleteFile { .. } => "tool",
+        }
+    }
+
     fn validate(&self) -> Result<(), String> {
         let path = match self {
             Self::Exec { command } => {
@@ -117,6 +174,28 @@ impl Tool {
                 path
             }
             Self::ReadFile { path } | Self::DeleteFile { path } => path,
+            Self::GithubReadFile { path } => return github_path(path, false),
+            Self::GithubChecks { sha } => {
+                return if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    Ok(())
+                } else {
+                    Err("invalid GitHub commit SHA".into())
+                };
+            }
+            Self::GithubCreateBranch { .. } => return Ok(()),
+            Self::GithubWriteFile {
+                path,
+                content,
+                message,
+            } => {
+                bounded(content, MAX_TEXT)?;
+                github_label(message, 1024)?;
+                return github_path(path, true);
+            }
+            Self::GithubOpenPr { title, body } => {
+                github_label(title, 256)?;
+                return bounded(body, MAX_TEXT);
+            }
         };
         validate_path(path)
     }
@@ -137,8 +216,60 @@ impl Tool {
                 None => json!({"ok":false,"error":"missing_file"}),
             },
             Self::DeleteFile { path } => json!({"ok":true,"removed":files.remove(path).is_some()}),
+            Self::GithubReadFile { .. }
+            | Self::GithubChecks { .. }
+            | Self::GithubCreateBranch { .. }
+            | Self::GithubWriteFile { .. }
+            | Self::GithubOpenPr { .. } => return Err("GitHub requires external dispatch".into()),
         })
     }
+}
+
+fn github_path(path: &str, write: bool) -> Result<(), String> {
+    validate_path(path)?;
+    let mut parts = path.split('/');
+    if parts.clone().any(|p| p.eq_ignore_ascii_case(".git")) {
+        return Err("Git metadata is outside the repository file tools".into());
+    }
+    if write
+        && parts
+            .next()
+            .is_some_and(|p| p.eq_ignore_ascii_case(".github"))
+        && parts
+            .next()
+            .is_some_and(|p| p.eq_ignore_ascii_case("workflows"))
+    {
+        return Err("GitHub workflow writes are unavailable".into());
+    }
+    Ok(())
+}
+
+fn github_label(value: &str, max: usize) -> Result<(), String> {
+    if value.trim().is_empty() || value.contains('\0') {
+        return Err("invalid GitHub title or commit message".into());
+    }
+    bounded(value, max)
+}
+
+fn validate_github_result(result: &Value) -> Result<(), String> {
+    fn check_depth(value: &Value, remaining: usize) -> Result<(), String> {
+        let child_depth = remaining
+            .checked_sub(1)
+            .ok_or("GitHub result nesting limit exceeded")?;
+        match value {
+            Value::Array(values) => values.iter().try_for_each(|v| check_depth(v, child_depth)),
+            Value::Object(values) => values
+                .values()
+                .try_for_each(|v| check_depth(v, child_depth)),
+            _ => Ok(()),
+        }
+    }
+
+    check_depth(result, MAX_GITHUB_RESULT_DEPTH)?;
+    if serde_json::to_vec(result).map_err(error)?.len() > MAX_GITHUB_RESULT {
+        return Err("GitHub result size limit exceeded".into());
+    }
+    Ok(())
 }
 
 /// A deterministic revision of the logical workspace contents, independent of JSON encoding.
@@ -240,6 +371,8 @@ fn provider_id(value: &str) -> bool {
 
 #[derive(Serialize, Deserialize)]
 struct Call {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    github_target: Option<String>,
     call_id: String,
     run_id: String,
     kind: String,
@@ -267,6 +400,8 @@ impl Call {
 
 #[derive(Default, Serialize, Deserialize)]
 struct State {
+    #[serde(skip)]
+    github_format: bool,
     #[serde(default, skip_serializing_if = "is_zero")]
     archived_runs: usize,
     runs: Vec<Run>,
@@ -283,16 +418,12 @@ impl State {
         let id = &self.runs[run].run_id;
         let ordinal = self.calls.iter().filter(|c| c.run_id == *id).count() + 1;
         let approval = matches!(tool, Some(Tool::RequestApproval { .. }));
+        let kind = tool.as_ref().map_or("model", Tool::kind);
+        self.github_format |= kind == "github";
         self.calls.push(Call {
             call_id: format!("{id}:{ordinal}"),
             run_id: id.clone(),
-            kind: match &tool {
-                Some(Tool::Exec { .. }) => "sandbox",
-                Some(Tool::RequestApproval { .. }) => "approval",
-                Some(_) => "tool",
-                None => "model",
-            }
-            .into(),
+            kind: kind.into(),
             status: if approval { Awaiting } else { Pending },
             tool,
             result: None,
@@ -300,6 +431,7 @@ impl State {
             execution: None,
             sandbox_id: None,
             command_id: None,
+            github_target: None,
             cleanup_pending: false,
             unknown_audit: None,
         });
@@ -482,6 +614,11 @@ impl State {
             return Ok(receipt);
         }
         if let Some(tool) = &self.calls[c].tool {
+            if self.calls[c].kind == "github" {
+                let receipt = json!({"claimed":true,"kind":"github","run_id":run_id,"call_id":id,"tool":tool});
+                self.calls[c].status = Started;
+                return Ok(receipt);
+            }
             let result = tool.execute(&mut self.files)?;
             self.complete_tool(r, c, &result);
             Ok(json!({"claimed":true,"run_id":run_id,"call_id":id,"kind":"tool","result":result}))
@@ -540,6 +677,31 @@ impl State {
         Ok(json!({"accepted":true,"status":"completed"}))
     }
 
+    fn finish_github(
+        &mut self,
+        id: String,
+        result: Value,
+        resolution: Option<Value>,
+    ) -> Result<Value, String> {
+        let (r, c) = self.call(&id)?;
+        let call = &self.calls[c];
+        if call.kind != "github" {
+            return Err("expected GitHub call".into());
+        }
+        let eligible = if resolution.is_some() {
+            call.status == Unknown && matches!(self.runs[r].status, Active | Cancelled)
+        } else {
+            call.status == Started && self.runs[r].status == Active
+        };
+        if !eligible {
+            return Ok(json!({"accepted":false,"status":call.status}));
+        }
+        validate_github_result(&result)?;
+        self.calls[c].resolution = resolution;
+        self.complete_tool(r, c, &result);
+        Ok(json!({"accepted":true,"status":"completed"}))
+    }
+
     fn finish(
         &mut self,
         id: String,
@@ -565,6 +727,18 @@ impl State {
         let count = self.calls.iter().filter(|x| x.run_id == *run_id).count();
         if !tools.is_empty() && count + tools.len() + 1 > MAX_CALLS {
             return Err("run call limit exceeded".into());
+        }
+        let new_github = tools.iter().filter(|tool| tool.kind() == "github").count();
+        if new_github > 0
+            && self
+                .calls
+                .iter()
+                .filter(|call| call.run_id == *run_id && call.kind == "github")
+                .count()
+                + new_github
+                > MAX_GITHUB_CALLS
+        {
+            return Err("run GitHub call limit exceeded".into());
         }
         let intents: Vec<_> = tools
             .iter()
@@ -783,6 +957,39 @@ impl State {
                 text,
                 exit_code,
             } => self.finish_sandbox(call_id, text, exit_code, Some(audit(actor, reason)?)),
+            Command::GithubBind { call_id, target } => {
+                bounded(&target, 512)?;
+                if target.is_empty() {
+                    return Err("empty GitHub target".into());
+                }
+                let (r, c) = self.call(&call_id)?;
+                let call = &self.calls[c];
+                if self.runs[r].status != Active
+                    || call.kind != "github"
+                    || call.status != Started
+                    || call.github_target.is_some()
+                {
+                    return Ok(json!({"accepted":false}));
+                }
+                if self
+                    .calls
+                    .iter()
+                    .filter(|x| x.run_id == call.run_id)
+                    .filter_map(|x| x.github_target.as_ref())
+                    .any(|previous| previous != &target)
+                {
+                    return Err("GitHub target changed during run".into());
+                }
+                self.calls[c].github_target = Some(target);
+                Ok(json!({"accepted":true}))
+            }
+            Command::GithubResult { call_id, result } => self.finish_github(call_id, result, None),
+            Command::ResolveGithub {
+                call_id,
+                actor,
+                reason,
+                result,
+            } => self.finish_github(call_id, result, Some(audit(actor, reason)?)),
             Command::OperatorMarkUnknown {
                 call_id,
                 actor,
@@ -859,6 +1066,7 @@ const STORAGE_VERSION: i64 = 2;
 const APPROVAL_STORAGE_VERSION: i64 = 3;
 const EXTERNAL_STORAGE_VERSION: i64 = 4;
 const ARCHIVE_STORAGE_VERSION: i64 = 5;
+const GITHUB_STORAGE_VERSION: i64 = 6;
 const INSPECT_VERSION: i64 = 1;
 
 fn load(tx: &Transaction) -> Result<State, String> {
@@ -876,13 +1084,18 @@ fn load(tx: &Transaction) -> Result<State, String> {
         .map_err(error)?;
     match data {
         Some((
-            1
+            version @ (1
             | STORAGE_VERSION
             | APPROVAL_STORAGE_VERSION
             | EXTERNAL_STORAGE_VERSION
-            | ARCHIVE_STORAGE_VERSION,
+            | ARCHIVE_STORAGE_VERSION
+            | GITHUB_STORAGE_VERSION),
             body,
-        )) => serde_json::from_str(&body).map_err(error),
+        )) => {
+            let mut state: State = serde_json::from_str(&body).map_err(error)?;
+            state.github_format = version == GITHUB_STORAGE_VERSION;
+            Ok(state)
+        }
         Some((_, _)) => Err("unsupported regional agent version".into()),
         None => Err("missing regional agent record".into()),
     }
@@ -896,7 +1109,9 @@ fn input_digest(input: &Value) -> Result<Vec<u8>, String> {
 }
 
 fn storage_version(state: &State) -> i64 {
-    if state.archived_runs > 0 {
+    if state.github_format {
+        GITHUB_STORAGE_VERSION
+    } else if state.archived_runs > 0 {
         ARCHIVE_STORAGE_VERSION
     } else if state.runs.iter().any(|r| r.external) {
         EXTERNAL_STORAGE_VERSION

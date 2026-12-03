@@ -64,3 +64,29 @@ REGIONAL_DB=/absolute/path/regional.sqlite regional-worker mark-unknown agent/ac
 Inspect the saved provider identity, command handle and logs if available, then use the server’s authenticated operator resolution endpoint to record the verified outcome. A worker never converts another worker’s started call to unknown during discovery.
 
 Run the local integration suite with `cargo test --manifest-path crates/worker/Cargo.toml --all-features`. The sandbox test fixture supplies a deterministic result in process. Actual provider deployment and network isolation require separate qualification.
+
+## Native GitHub tools
+
+A worker can read a small UTF-8 file on the configured base branch, inspect checks for a commit SHA, create a run branch, commit one text file to that branch, and open a pull request. It calls GitHub's REST API directly. Both model-driven agents and external tool batches can use these operations with the sandbox disabled.
+
+Set `REGIONAL_GITHUB_CONFIG` to the path of a worker-owned JSON file and supply the named token through the worker environment.
+
+```json
+{"agent/acme/reviewer":{"owner":"acme","repo":"docs","base":"main","token_env":"ACME_DOCS_GITHUB_TOKEN"}}
+```
+
+Each grant binds one tenant and named agent to one repository and base. Provision a repository-scoped credential that can read checks and write contents and pull requests. Keep the token in the worker. A run can issue up to 16 GitHub calls, and the adapter returns less than 4 KiB of compact JSON per call. The file tool reads from the base, while writes go to the branch derived from the object key and run ID. Reserve `regional-objects/` branches for this worker fleet. Independent deployments sharing a repository need distinct object keys or run IDs.
+
+The first dispatch records the repository and base in the ledger. If an abandoned call is still started, verify the original worker has stopped, then use the audited mark-unknown command. For an unknown pull request call, use the same authority and grant configuration as the worker:
+
+```sh
+target/debug/regional-worker recover-github-pr agent/acme/reviewer review:6
+```
+
+This looks up the run's branch against the configured head repository, base repository and base branch. A match publishes the PR number, URL and state. An inconclusive lookup leaves the call unknown. Other interrupted GitHub operations can be reconciled with independent evidence through the operator endpoint.
+
+Run the worker workflow locally against a loopback GitHub fixture with Cargo. It exercises all five tools, loses the PR response, reopens the authority, and checks that recovery issues exactly one PR creation request across the entire run.
+
+```sh
+cargo test --locked -p regional-worker model_workflow_recovers_existing_pr_after_reopen_without_a_sandbox
+```
