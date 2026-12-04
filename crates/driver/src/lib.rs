@@ -283,6 +283,16 @@ impl<R: Runtime, M: Model> Driver<R, M> {
     }
     /// Execute at most one pending call. Inspect again after an I/O error.
     pub fn step(&mut self) -> Result<Step> {
+        self.step_selected(None)
+    }
+
+    /// Continue an admitted run with one host file operation. All external
+    /// effects and other runs remain pending for ordinary scheduler admission.
+    pub fn step_host_tool(&mut self, run_id: &str) -> Result<Step> {
+        self.step_selected(Some(run_id))
+    }
+
+    fn step_selected(&mut self, host_run: Option<&str>) -> Result<Step> {
         let state = self.runtime.inspect()?;
         if state["version"] != 1 {
             return Err("unsupported agent inspection version".into());
@@ -292,7 +302,8 @@ impl<R: Runtime, M: Model> Driver<R, M> {
         let mut blocked = None;
         let Some((_, call)) = calls.iter().enumerate().find(|(index, c)| {
             let run = &c["run_id"];
-            if c["status"] != "pending"
+            if host_run.is_some_and(|id| run != id || c["kind"] != "tool")
+                || c["status"] != "pending"
                 || !runs
                     .iter()
                     .any(|r| &r["run_id"] == run && r["status"] == "active")

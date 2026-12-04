@@ -199,3 +199,68 @@ fn http_model_configuration_is_tenant_scoped_and_validated_at_startup() {
         .unwrap();
     assert!(!out.status.success());
 }
+
+#[test]
+fn host_batches_yield_to_a_peer_and_resume_after_process_loss() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("regional.sqlite");
+    let rt = Runtime::open(&db).unwrap();
+    let large = "agent/a/batch";
+    let peer = "agent/b/peer";
+    let mut tools = vec![json!({"op":"write_file","path":"note","content":"0"})];
+    for n in 1..8 {
+        tools.push(json!({"op":"edit_file","path":"note","old_text":(n-1).to_string(),"new_text":n.to_string()}));
+    }
+    let command = json!({"op":"run_tools","run_id":"r","tools":tools});
+    let receipt = rt.send(large, "batch", command.clone()).unwrap();
+    rt.send(
+        peer,
+        "peer",
+        json!({"op":"run_tools","run_id":"r","tools":[{"op":"list_files"}]}),
+    )
+    .unwrap();
+    let spawn = || {
+        Worker(
+            Command::new(env!("CARGO_BIN_EXE_regional-worker"))
+                .env_clear()
+                .env("REGIONAL_DB", &db)
+                .env("REGIONAL_MODEL", "external")
+                .env("REGIONAL_WORKERS", "1")
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let wait_for = |key: &str| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let state = rt.inspect(key).unwrap().unwrap();
+            if state["runs"][0]["status"] == "completed" {
+                return state;
+            }
+            assert!(Instant::now() < deadline, "run stalled");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let first = spawn();
+    wait_for(peer);
+    drop(first); // Kill the worker between admissions of the longer batch.
+    let partial = rt.inspect(large).unwrap().unwrap();
+    let done = partial["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .take_while(|c| c["status"] == "completed")
+        .count();
+    assert!((1..=4).contains(&done));
+    assert_eq!(partial["files"]["note"], (done - 1).to_string());
+    let _replacement = spawn();
+    let finished = wait_for(large);
+    assert_eq!(finished["files"]["note"], "7");
+    assert_eq!(finished["calls"].as_array().unwrap().len(), 8);
+    assert!(finished["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| c["result"]["ok"] == true));
+    assert_eq!(rt.send(large, "batch", command).unwrap(), receipt);
+}

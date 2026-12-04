@@ -482,3 +482,28 @@ mod tenant_models {
         .is_ok());
     }
 }
+
+#[test]
+fn host_continuation_observes_cancellation_and_leaves_other_runs_and_effects_pending() {
+    let dir = tempdir().unwrap();
+    let mut object = Object::open(&dir.path().join("db"), "agent/t/batch").unwrap();
+    let mut driver = Driver::new(
+        object.clone(),
+        Mode::Demo.model("t", true, false).unwrap(),
+        16,
+        Duration::from_secs(5),
+    );
+    object.send("batch",json!({"op":"run_tools","run_id":"first","tools":[{"op":"write_file","path":"a","content":"initial"},{"op":"delete_file","path":"a"}]})).unwrap();
+    assert_eq!(driver.step().unwrap(), Step::Tool);
+    object
+        .send("cancel", json!({"op":"cancel","run_id":"first"}))
+        .unwrap();
+    object.send("next",json!({"op":"run_tools","run_id":"next","tools":[{"op":"list_files"},{"op":"exec","command":"echo hi"}]})).unwrap();
+    assert_eq!(driver.step_host_tool("first").unwrap(), Step::Idle);
+    assert_eq!(object.inspect().unwrap()["files"]["a"], "initial");
+    assert_eq!(driver.step().unwrap(), Step::Tool);
+    assert_eq!(driver.step_host_tool("next").unwrap(), Step::Idle);
+    let state = object.inspect().unwrap();
+    assert_eq!(state["calls"][1]["status"], "cancelled");
+    assert_eq!(state["calls"][3]["status"], "pending");
+}

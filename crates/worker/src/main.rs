@@ -219,11 +219,31 @@ fn turn(
         driver = driver.with_sandbox_budget(limit);
     }
     if let Some(config) = guest {
-        driver = driver.with_workspace_shell(guest::Shell::new(config, shutdown));
+        driver = driver.with_workspace_shell(guest::Shell::new(config, shutdown.clone()));
     } else if authorized {
         driver = driver.with_sandbox(remote);
     }
-    if let agent_driver::Step::Blocked { call_id, reason } = driver.step()? {
+    // Count the first file operation against the budget. Every subsequent
+    // operation still inspects committed state and makes its own fenced claim.
+    let started = Instant::now();
+    let first = driver.step()?;
+    if first == agent_driver::Step::Tool {
+        if let Some(run) = state["runs"]
+            .as_array()
+            .and_then(|runs| runs.iter().find(|r| r["status"] == "active"))
+            .and_then(|r| r["run_id"].as_str())
+        {
+            for _ in 1..4 {
+                if shutdown.load(Ordering::Acquire)
+                    || started.elapsed() >= Duration::from_millis(50)
+                    || driver.step_host_tool(run)? != agent_driver::Step::Tool
+                {
+                    break;
+                }
+            }
+        }
+    }
+    if let agent_driver::Step::Blocked { call_id, reason } = first {
         let reason = if capability.is_none() && reason == "model request budget exhausted" {
             "tenant has no model capability"
         } else {

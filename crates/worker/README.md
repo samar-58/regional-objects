@@ -1,6 +1,6 @@
 # Regional agent worker
 
-Start this companion on the same local authority database as regional-server. The server publishes agent work. The worker reads the authority’s published ready-agent index and runs one driver step per admitted object. Each batch rotates tenants and each tenant’s objects. The default limit is four concurrent tenants and one object per tenant. Set `REGIONAL_WORKERS` to an integer from 1 to 64. Limits apply per process.
+Start this companion on the same local authority database as regional-server. The server publishes agent work. The worker reads the authority’s published ready-agent index and runs one driver step per admitted object. When that step completes a host file tool, it can immediately execute up to three more host file tools for the same active run. The worker checks shutdown and a 50 ms elapsed-time budget before each continuation. Each call still claims and commits separately. An in-progress commit can finish after the time budget. Provider dispatch, shell commands, and other runs require their own admission. Each batch rotates tenants and each tenant’s objects. The default limit is four concurrent tenants and one object per tenant. Set `REGIONAL_WORKERS` to an integer from 1 to 64. Limits apply per process.
 
 ```sh
 REGIONAL_DB=/absolute/path/regional.sqlite REGIONAL_MODEL=scripted \
