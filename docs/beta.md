@@ -63,6 +63,8 @@ If snapshot transfers dominate measured time or bytes, prototype incremental pub
 
 Proposed starting envelope for a reproducible test is 100,000 named objects, 1,000 active keys, 200 admitted one-KiB commands per second, 4 KiB of state per key, and a 24-hour soak. Report hardware, regions, standby placement, retention and payload distribution. Measure same-region p99 admission and admission-to-committed-reply separately. Initial targets are below 100 ms and 250 ms respectively on bounded local handlers. Vary hot-key skew and tenant mix. Report queue age and latency histograms as the system saturates. Slow external providers have their own service-time and waiting-time distributions.
 
+The [local external-agent shell usage drill](../qualification/shell-mix/README.md) measures a fixed one-file edit at three shell usage rates on SQLite.
+
 For the economics test, replay identical agent traces with 0%, 5% and 50% shell use. Compare an on-demand sandbox, a per-session VM with its normal idle policy, and an existing actor platform. Equalize retention, failure guarantees, model usage and output sizes. Record runtime CPU and RSS, database I/O and replicated WAL, artifacts, provider minimum billing, sandbox seconds, cold-start latency and operator time. Report cost per 1,000 completed runs and per million sleeping object-hours separately. A lower VM bill is insufficient if database costs or cold starts erase the gain. If the tradeoff is unfavorable, revise the target workload before building a sandbox engine.
 
 ## Release gates and operator actions
