@@ -24,6 +24,18 @@ Latency starts just before the batch POST and ends when a 100 ms polling loop ob
 
 All 60 runs produced the expected file. There were zero failed shell calls and zero unknown outcomes.
 
+## Bounded host-batch rerun
+
+Worker revision `7f6b56c` used the same harness, host, 500 ms discovery cadence and 100 ms client polling interval. The existing endurance run was active. The committed-build pass ran without a concurrent build.
+
+| Runs using shell | Samples | Median before → after (ms) | p95 before → after (ms) |
+| --- | ---: | ---: | ---: |
+| 0% | 20 per build | 1,538 → 469 | 1,564 → 583 |
+| 5% | 20 per build | 1,550 → 472 | 1,564 → 587 |
+| 50% | 20 per build | 1,544 → 1,024 | 2,073 → 1,589 |
+
+All 60 runs produced the expected file. The worker yielded before external calls. A separate one-slot regression verified that a second tenant ran between admissions of a longer file batch, and killing and replacing the worker preserved the committed prefix and original receipt. [Raw rerun](bounded-batches.json) · [Process test](../../crates/worker/tests/process.rs)
+
 ## Measurement limits
 
 The measurement host was an Apple M2 with 8 GiB of RAM on macOS 26.0.1. The local endurance fixture was running concurrently. The binaries, Node version and machine architecture are identified in the results. This measures a known one-file edit, without model calls or paid sandbox providers. Tail estimates have small samples. Production latency, cloud cost, and the fraction of real tasks that need a shell require separate measurements.
