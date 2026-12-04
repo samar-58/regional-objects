@@ -652,9 +652,7 @@ impl State {
         let run_id = self.runs[r].run_id.clone();
         if self.runs[r].status != Active
             || self.calls[c].status != Pending
-            || self.calls[..c]
-                .iter()
-                .any(|x| x.run_id == run_id && x.status != Completed)
+            || !self.prior_calls_completed(c)
         {
             return Ok(json!({"claimed":false}));
         }
@@ -809,6 +807,14 @@ impl State {
         Ok(json!({"accepted":true,"status":"completed"}))
     }
 
+    fn prior_calls_completed(&self, index: usize) -> bool {
+        let run_id = &self.calls[index].run_id;
+        self.calls[..index]
+            .iter()
+            .filter(|call| &call.run_id == run_id)
+            .all(|call| call.status == Completed)
+    }
+
     fn decide(&mut self, id: String, approved: bool) -> Result<Value, String> {
         let (r, c) = self.call(&id)?;
         if self.calls[c].kind != "approval" {
@@ -825,11 +831,7 @@ impl State {
             Awaiting if self.runs[r].status == Active => {}
             status => return Ok(json!({"accepted":false,"status":status})),
         }
-        let run_id = &self.runs[r].run_id;
-        if self.calls[..c]
-            .iter()
-            .any(|x| x.run_id == *run_id && x.status != Completed)
-        {
+        if !self.prior_calls_completed(c) {
             return Err("approval is not parked yet".into());
         }
         let result = json!({"approved":approved});
@@ -1221,15 +1223,24 @@ pub fn has_pending_cleanup(tx: &Transaction) -> Result<bool, String> {
 pub fn inspect_run(tx: &Transaction, run_id: &str) -> Result<Option<Value>, String> {
     let state = load(tx)?;
     if let Ok(index) = state.run(run_id) {
-        let calls: Vec<_> = state
+        let status = state.runs[index].status;
+        let mut calls = Vec::new();
+        let mut view = json!({"run_id":run_id,"status":status,"archived":false});
+        for (i, call) in state
             .calls
             .iter()
-            .filter(|c| c.run_id == run_id)
-            .map(|c| json!({"call_id":c.call_id,"kind":c.kind,"status":c.status,"result":c.result}))
-            .collect();
-        return Ok(Some(
-            json!({"run_id":run_id,"status":state.runs[index].status,"archived":false,"calls":calls}),
-        ));
+            .enumerate()
+            .filter(|(_, c)| c.run_id == run_id)
+        {
+            calls.push(json!({"call_id":call.call_id,"kind":call.kind,"status":call.status,"result":call.result}));
+            if let Some(Tool::RequestApproval { prompt }) = &call.tool {
+                if status == Active && call.status == Awaiting && state.prior_calls_completed(i) {
+                    view["pending_approval"] = json!({"call_id":call.call_id,"prompt":prompt});
+                }
+            }
+        }
+        view["calls"] = Value::Array(calls);
+        return Ok(Some(view));
     }
     Ok(state
         .archived_run(tx, run_id)?

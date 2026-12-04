@@ -27,7 +27,7 @@ curl --fail-with-body http://127.0.0.1:8080/v1/agent/session \
 
 Use `GET /v1/agent/{name}/runs/{run_id}` to read a single run from one published snapshot. The same tenant credentials and object grants apply as for object inspection. Run IDs are 1–64 characters from `[A-Za-z0-9._-]`. A missing object or run returns 404.
 
-The response contains `run_id`, `status`, `archived`, and an ordered `calls` array. Each retained call contains `call_id`, `kind`, `status`, and `result` (null until a result is recorded). Archived runs return their final status with `archived: true` and an empty `calls` array. The endpoint does not publish a revision or acquire ownership.
+The response contains `run_id`, `status`, `archived`, and an ordered `calls` array. Each retained call contains `call_id`, `kind`, `status`, and `result` (null until a result is recorded). When a human decision can be accepted, the response includes `pending_approval` with the exact `prompt` and `call_id`. This field appears after earlier tools complete and disappears after decision or cancellation. Archived runs return their final status with `archived: true` and an empty `calls` array. The endpoint does not publish a revision or acquire ownership.
 
 Page through committed revisions with `GET /v1/{kind}/{name}/events?after=0&limit=50`. The default limit is 50 and the maximum is 100. Use the returned `next_after` as the next exclusive cursor. History only exposes revisions and public event IDs.
 

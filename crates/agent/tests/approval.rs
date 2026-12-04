@@ -188,3 +188,28 @@ fn external_batch_parks_and_finishes_without_contacting_a_model() {
     assert_eq!(send(&mut db, batch)["status"], "completed");
     assert_eq!(state(&mut db)["calls"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn run_view_exposes_question_only_while_a_decision_is_actionable() {
+    let mut db = Connection::open_in_memory().unwrap();
+    let view = |db: &mut Connection| {
+        regional_agent::inspect_run(&db.transaction().unwrap(), "batch")
+            .unwrap()
+            .unwrap()
+    };
+    send(
+        &mut db,
+        json!({"op":"run_tools","run_id":"batch","tools":[
+        {"op":"write_file","path":"note","content":"draft"},
+        {"op":"request_approval","prompt":"Publish this draft?"}]}),
+    );
+    assert!(view(&mut db).get("pending_approval").is_none());
+    assert!(try_send(&mut db, decide("batch:2", true)).is_err());
+    send(&mut db, json!({"op":"claim","call_id":"batch:1"}));
+    assert_eq!(
+        view(&mut db)["pending_approval"],
+        json!({"call_id":"batch:2","prompt":"Publish this draft?"})
+    );
+    send(&mut db, decide("batch:2", false));
+    assert!(view(&mut db).get("pending_approval").is_none());
+}

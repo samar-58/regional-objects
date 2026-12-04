@@ -62,7 +62,7 @@ server.registerTool("regional_run", {
 });
 
 server.registerTool("regional_status", {
-  description: "Read one run and its ordered tool results. An awaiting approval or an unknown outcome needs a decision before progress can continue.",
+  description: "Read one run and its ordered tool results. When pending_approval is present, show its prompt to the human reviewer. An unknown external outcome requires reconciliation.",
   inputSchema: { run_id: id },
 }, async ({ run_id }) => {
   return reply(await request(`/runs/${run_id}`));

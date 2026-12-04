@@ -43,11 +43,13 @@ try {
   const waiting = await call("regional_status", { run_id: parked });
   assert.equal(waiting.status, "active");
   assert.equal(waiting.calls[0].status, "awaiting");
+  assert.deepEqual(waiting.pending_approval, {call_id: parked + ":1", prompt: "Proceed with the edit?"});
   const cancel = { run_id: parked, event_id: "sdk-approval-cancel" };
   const cancelled = await call("regional_cancel", cancel);
   assert.deepEqual(cancelled, { run_id: parked, status: "cancelled" });
   assert.deepEqual(await call("regional_cancel", cancel), cancelled);
   const stopped = await call("regional_status", { run_id: parked });
+  assert.equal(stopped.pending_approval, undefined);
   assert.equal(stopped.status, "cancelled");
   assert.equal(stopped.calls[0].status, "cancelled");
   const finished = await call("regional_cancel", { run_id, event_id: "cancel-finished-sort" });
