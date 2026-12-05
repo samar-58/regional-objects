@@ -1,0 +1,963 @@
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier};
+use std::thread;
+use std::time::Duration;
+
+use regional_log::{
+    AppendReply, AppendRequest, Entry, Epoch, Hash, Leader, LeaderError, PageDelta, Payload,
+    Replica, ReplicaError, SealReply, Seq, Stored,
+};
+use regional_replica::{server, HttpReplica, SqliteConfig, SqliteReplica};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::runtime::Runtime;
+use tokio::sync::oneshot;
+
+const TEST_TOKEN: &str = "test-replica-secret-token-0123456789";
+
+/// Wrapper allowing generic leader tests to simulate replica outages for any
+/// `Replica` implementation.
+struct ToggleReplica<R> {
+    inner: R,
+    down: AtomicBool,
+}
+
+impl<R> ToggleReplica<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            down: AtomicBool::new(false),
+        }
+    }
+
+    fn set_down(&self, down: bool) {
+        self.down.store(down, Ordering::SeqCst);
+    }
+
+    fn check_up(&self) -> Result<(), ReplicaError> {
+        if self.down.load(Ordering::SeqCst) {
+            Err(ReplicaError::Unavailable("replica down".into()))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl<R: Replica> Replica for ToggleReplica<R> {
+    fn seal(&self, key: &str, epoch: Epoch) -> Result<SealReply, ReplicaError> {
+        self.check_up()?;
+        self.inner.seal(key, epoch)
+    }
+
+    fn append(&self, key: &str, req: &AppendRequest) -> Result<AppendReply, ReplicaError> {
+        self.check_up()?;
+        self.inner.append(key, req)
+    }
+
+    fn read(&self, key: &str, from: Seq, max: usize) -> Result<Vec<Stored>, ReplicaError> {
+        self.check_up()?;
+        self.inner.read(key, from, max)
+    }
+
+    fn due(&self, now: i64, limit: usize) -> Result<Vec<(String, i64)>, ReplicaError> {
+        self.check_up()?;
+        self.inner.due(now, limit)
+    }
+}
+
+/// Manages an in-process axum replica server on a background Tokio runtime so
+/// blocking `HttpReplica` clients run safely on OS threads.
+struct TestServer {
+    addr: SocketAddr,
+    shutdown: Option<oneshot::Sender<()>>,
+    done: Option<std::sync::mpsc::Receiver<()>>,
+}
+
+impl TestServer {
+    fn start(rt: &Runtime, db_path: &Path, bind_addr: SocketAddr, token: &str) -> Self {
+        let replica = Arc::new(SqliteReplica::open(db_path).expect("open sqlite replica"));
+        let token = token.to_owned();
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        rt.spawn(async move {
+            let listener = TcpListener::bind(bind_addr).await.expect("bind listener");
+            let local_addr = listener.local_addr().expect("local addr");
+            let _ = addr_tx.send(local_addr);
+            server::serve(listener, replica, &token, async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+            .expect("serve replica");
+            let _ = done_tx.send(());
+        });
+
+        let addr = addr_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server started");
+        Self {
+            addr,
+            shutdown: Some(shutdown_tx),
+            done: Some(done_rx),
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn stop(mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        if let Some(rx) = self.done.take() {
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("server stopped cleanly");
+        }
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        if let Some(rx) = self.done.take() {
+            let _ = rx.recv_timeout(Duration::from_secs(5));
+        }
+    }
+}
+
+fn bg_runtime() -> Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime")
+}
+
+fn start_entry(seq: Seq, epoch: Epoch) -> Entry {
+    Entry {
+        seq,
+        epoch,
+        payload: Payload::EpochStart,
+    }
+}
+
+fn turn_entry(seq: Seq, epoch: Epoch, tag: u8, due: Option<i64>) -> Entry {
+    Entry {
+        seq,
+        epoch,
+        payload: Payload::Turn {
+            due,
+            delta: PageDelta {
+                page_size: 512,
+                db_pages: 1,
+                pages: vec![(1, vec![tag; 512])],
+            },
+        },
+    }
+}
+
+fn turn_payload(tag: u8) -> Payload {
+    turn_payload_due(tag, None)
+}
+
+fn turn_payload_due(tag: u8, due: Option<i64>) -> Payload {
+    Payload::Turn {
+        due,
+        delta: PageDelta {
+            page_size: 512,
+            db_pages: 1,
+            pages: vec![(1, vec![tag; 512])],
+        },
+    }
+}
+
+fn turn_tags(log: &[Stored]) -> Vec<u8> {
+    log.iter()
+        .filter_map(|s| match &s.entry.payload {
+            Payload::Turn { delta, .. } => Some(delta.pages[0].1[0]),
+            Payload::EpochStart => None,
+        })
+        .collect()
+}
+
+fn append_req(leader: Epoch, prev: Option<&Stored>, entries: Vec<Entry>) -> AppendRequest {
+    AppendRequest {
+        leader_epoch: leader,
+        prev_seq: prev.map_or(0, |s| s.entry.seq),
+        prev_hash: prev.map_or(Hash::GENESIS, |s| s.hash),
+        entries,
+    }
+}
+
+// ============================================================================
+// Generic Replica conformance scenarios (mirrors crates/log/src/replica.rs)
+// ============================================================================
+
+fn run_replica_conformance<R: Replica>(make: impl Fn(&str) -> R) {
+    // 1. fenced_epoch_changes_nothing
+    {
+        let r = make("fenced");
+        assert!(matches!(r.seal("k", 5).unwrap(), SealReply::Sealed { .. }));
+        assert_eq!(
+            r.append("k", &append_req(4, None, vec![start_entry(1, 4)]))
+                .unwrap(),
+            AppendReply::Fenced { promised: 5 }
+        );
+        assert!(r.read("k", 1, 16).unwrap().is_empty());
+        assert_eq!(r.seal("k", 4).unwrap(), SealReply::Fenced { promised: 5 });
+    }
+
+    // 2. duplicate_or_stale_request_never_truncates
+    {
+        let r = make("dup");
+        let first = append_req(1, None, vec![start_entry(1, 1)]);
+        assert_eq!(
+            r.append("k", &first).unwrap(),
+            AppendReply::Ok { matched: 1 }
+        );
+        let one = r.read("k", 1, 16).unwrap()[0].clone();
+        assert_eq!(
+            r.append("k", &append_req(1, Some(&one), vec![start_entry(2, 1)]))
+                .unwrap(),
+            AppendReply::Ok { matched: 2 }
+        );
+        // The first request arrives again after the second.
+        assert_eq!(
+            r.append("k", &first).unwrap(),
+            AppendReply::Ok { matched: 1 }
+        );
+        assert_eq!(r.read("k", 1, 16).unwrap().len(), 2);
+    }
+
+    // 3. conflicting_suffix_is_replaced
+    {
+        let r = make("conflict");
+        r.append(
+            "k",
+            &append_req(1, None, vec![start_entry(1, 1), start_entry(2, 1)]),
+        )
+        .unwrap();
+        let one = r.read("k", 1, 16).unwrap()[0].clone();
+        assert_eq!(
+            r.append("k", &append_req(2, Some(&one), vec![start_entry(2, 2)]))
+                .unwrap(),
+            AppendReply::Ok { matched: 2 }
+        );
+        let entries = r.read("k", 1, 16).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].entry.epoch, 2);
+        assert_eq!(r.seal("k", 1).unwrap(), SealReply::Fenced { promised: 2 });
+    }
+
+    // 4. gap_reports_mismatch_and_keeps_promise
+    {
+        let r = make("mismatch");
+        let ghost = Stored {
+            entry: start_entry(3, 1),
+            hash: Hash([9; 32]),
+        };
+        let reply = r
+            .append("k", &append_req(3, Some(&ghost), vec![start_entry(4, 3)]))
+            .unwrap();
+        assert_eq!(reply, AppendReply::Mismatch { last: None });
+        assert_eq!(r.seal("k", 2).unwrap(), SealReply::Fenced { promised: 3 });
+    }
+
+    // 5. rejects_malformed_requests
+    {
+        let r = make("malformed");
+        assert!(matches!(r.seal("k", 0), Err(ReplicaError::Invalid(_))));
+        assert!(matches!(r.read("k", 0, 10), Err(ReplicaError::Invalid(_))));
+        assert!(matches!(
+            r.append("k", &append_req(1, None, vec![start_entry(2, 1)])),
+            Err(ReplicaError::Invalid(_))
+        ));
+        assert!(matches!(
+            r.append("k", &append_req(1, None, vec![start_entry(1, 2)])),
+            Err(ReplicaError::Invalid(_))
+        ));
+        assert!(matches!(
+            r.append(
+                "k",
+                &append_req(2, None, vec![start_entry(1, 2), start_entry(2, 1)])
+            ),
+            Err(ReplicaError::Invalid(_))
+        ));
+    }
+
+    // 6. due index: tracking, clearing, preserving across EpochStart, recomputation on truncation
+    {
+        let r = make("due");
+        // Key "b" due at 100, key "a" due at 100, key "c" due at 50.
+        r.append(
+            "b",
+            &append_req(1, None, vec![turn_entry(1, 1, 1, Some(100))]),
+        )
+        .unwrap();
+        r.append(
+            "a",
+            &append_req(1, None, vec![turn_entry(1, 1, 2, Some(100))]),
+        )
+        .unwrap();
+        r.append(
+            "c",
+            &append_req(1, None, vec![turn_entry(1, 1, 3, Some(50))]),
+        )
+        .unwrap();
+
+        assert_eq!(
+            r.due(100, 10).unwrap(),
+            vec![("c".into(), 50), ("a".into(), 100), ("b".into(), 100)]
+        );
+        assert_eq!(
+            r.due(100, 2).unwrap(),
+            vec![("c".into(), 50), ("a".into(), 100)]
+        );
+        assert_eq!(r.due(49, 10).unwrap(), vec![]);
+
+        // EpochStart after a Turn must keep the Turn's due.
+        let c1 = r.read("c", 1, 1).unwrap().pop().unwrap();
+        r.append("c", &append_req(2, Some(&c1), vec![start_entry(2, 2)]))
+            .unwrap();
+        assert_eq!(r.due(50, 10).unwrap(), vec![("c".into(), 50)]);
+
+        // A Turn with due=None clears the key from the due index.
+        let c2 = r.read("c", 2, 1).unwrap().pop().unwrap();
+        r.append(
+            "c",
+            &append_req(2, Some(&c2), vec![turn_entry(3, 2, 4, None)]),
+        )
+        .unwrap();
+        assert_eq!(r.due(50, 10).unwrap(), vec![]);
+
+        // Truncating away the due=None turn restores due=50 from seq 1!
+        r.append("c", &append_req(3, Some(&c1), vec![start_entry(2, 3)]))
+            .unwrap();
+        assert_eq!(r.due(50, 10).unwrap(), vec![("c".into(), 50)]);
+
+        // Truncating from seq 1 with EpochStart clears due.
+        r.append("c", &append_req(4, None, vec![start_entry(1, 4)]))
+            .unwrap();
+        assert_eq!(r.due(50, 10).unwrap(), vec![]);
+    }
+
+    // 7. read pagination and bounds
+    {
+        let r = make("read_page");
+        let entries: Vec<Entry> = (1..=5).map(|s| turn_entry(s, 1, s as u8, None)).collect();
+        r.append("k", &append_req(1, None, entries)).unwrap();
+        let first_two = r.read("k", 1, 2).unwrap();
+        assert_eq!(first_two.len(), 2);
+        assert_eq!(first_two[0].entry.seq, 1);
+        assert_eq!(first_two[1].entry.seq, 2);
+
+        let next_three = r.read("k", 3, 10).unwrap();
+        assert_eq!(next_three.len(), 3);
+        assert_eq!(next_three[0].entry.seq, 3);
+        assert_eq!(next_three[2].entry.seq, 5);
+
+        assert!(r.read("k", 6, 10).unwrap().is_empty());
+        assert!(r.read("k", 1, 0).unwrap().is_empty());
+    }
+}
+
+// ============================================================================
+// Generic Leader conformance scenarios (mirrors crates/log/src/leader.rs)
+// ============================================================================
+
+type ToggleCluster<R> = (Vec<Arc<ToggleReplica<R>>>, Vec<Arc<dyn Replica>>);
+
+fn make_toggle_cluster<R: Replica + 'static>(replicas: Vec<R>) -> ToggleCluster<R> {
+    let toggles: Vec<Arc<ToggleReplica<R>>> = replicas
+        .into_iter()
+        .map(|r| Arc::new(ToggleReplica::new(r)))
+        .collect();
+    let dynr: Vec<Arc<dyn Replica>> = toggles
+        .iter()
+        .map(|t| Arc::clone(t) as Arc<dyn Replica>)
+        .collect();
+    (toggles, dynr)
+}
+
+fn run_leader_conformance<R: Replica + 'static>(make_cluster: impl Fn(&str, usize) -> Vec<R>) {
+    // 1. commits_on_majority_and_recovers
+    {
+        let (nodes, reps) = make_toggle_cluster(make_cluster("majority", 3));
+        let mut a = Leader::recover("k", 1, reps.clone()).unwrap();
+        a.append(turn_payload(1)).unwrap();
+        nodes[2].set_down(true);
+        a.append(turn_payload(2)).unwrap();
+        nodes[2].set_down(false);
+        let b = Leader::recover("k", 2, reps).unwrap();
+        assert_eq!(turn_tags(b.log()), vec![1, 2]);
+        assert!(matches!(
+            a.append(turn_payload(3)),
+            Err(LeaderError::Fenced { .. })
+        ));
+    }
+
+    // 2. no_quorum_poisons
+    {
+        let (nodes, reps) = make_toggle_cluster(make_cluster("poison", 3));
+        let mut a = Leader::recover("k", 1, reps).unwrap();
+        nodes[1].set_down(true);
+        nodes[2].set_down(true);
+        assert!(matches!(
+            a.append(turn_payload(1)),
+            Err(LeaderError::NoQuorum(_))
+        ));
+        nodes[1].set_down(false);
+        nodes[2].set_down(false);
+        assert!(a.append(turn_payload(2)).is_err());
+    }
+
+    // 3. uncommitted_entry_on_minority_is_replaced
+    {
+        let (nodes, reps) = make_toggle_cluster(make_cluster("replace", 3));
+        let mut a = Leader::recover("k", 1, reps.clone()).unwrap();
+        a.append(turn_payload(1)).unwrap();
+        nodes[1].set_down(true);
+        nodes[2].set_down(true);
+        assert!(a.append(turn_payload(2)).is_err());
+        nodes[1].set_down(false);
+        nodes[2].set_down(false);
+
+        nodes[0].set_down(true);
+        let mut b = Leader::recover("k", 2, reps.clone()).unwrap();
+        nodes[0].set_down(false);
+        b.append(turn_payload(3)).unwrap();
+
+        let mut c = Leader::recover("k", 3, reps).unwrap();
+        assert_eq!(turn_tags(c.log()), vec![1, 3]);
+        nodes[1].set_down(true);
+        c.append(turn_payload(4)).unwrap();
+        assert_eq!(
+            turn_tags(&nodes[0].inner.read("k", 1, 64).unwrap()),
+            vec![1, 3, 4]
+        );
+    }
+
+    // 4. minority_entry_adopted_when_sealed
+    {
+        let (nodes, reps) = make_toggle_cluster(make_cluster("adopt", 3));
+        let mut a = Leader::recover("k", 1, reps.clone()).unwrap();
+        nodes[1].set_down(true);
+        nodes[2].set_down(true);
+        assert!(a.append(turn_payload(7)).is_err());
+        nodes[1].set_down(false);
+
+        let b = Leader::recover("k", 2, reps).unwrap();
+        assert_eq!(turn_tags(b.log()), vec![7]);
+    }
+
+    // 5. lagging_replica_catches_up
+    {
+        let (nodes, reps) = make_toggle_cluster(make_cluster("catchup", 3));
+        nodes[2].set_down(true);
+        let mut a = Leader::recover("k", 1, reps).unwrap();
+        for t in 1..=5 {
+            a.append(turn_payload(t)).unwrap();
+        }
+        nodes[2].set_down(false);
+        nodes[0].set_down(true);
+        a.append(turn_payload(6)).unwrap();
+        assert_eq!(
+            turn_tags(&nodes[2].inner.read("k", 1, 64).unwrap()),
+            vec![1, 2, 3, 4, 5, 6]
+        );
+    }
+
+    // 6. stale_owner_cannot_commit_after_seal
+    {
+        let (_nodes, reps) = make_toggle_cluster(make_cluster("stale", 3));
+        let mut a = Leader::recover("k", 1, reps.clone()).unwrap();
+        let _b = Leader::recover("k", 2, reps).unwrap();
+        assert!(matches!(
+            a.append(turn_payload(1)),
+            Err(LeaderError::Fenced { promised: 2 })
+        ));
+    }
+}
+
+#[test]
+fn sqlite_replica_conformance() {
+    let dir = TempDir::new().unwrap();
+    run_replica_conformance(|name| {
+        SqliteReplica::open(dir.path().join(format!("{name}.sqlite"))).unwrap()
+    });
+    run_leader_conformance(|name, n| {
+        (0..n)
+            .map(|i| SqliteReplica::open(dir.path().join(format!("{name}-{i}.sqlite"))).unwrap())
+            .collect()
+    });
+}
+
+#[test]
+fn http_replica_conformance() {
+    let dir = TempDir::new().unwrap();
+    let rt = bg_runtime();
+    let mut servers: Vec<TestServer> = Vec::new();
+    let servers_ref = std::cell::RefCell::new(&mut servers);
+
+    run_replica_conformance(|name| {
+        let srv = TestServer::start(
+            &rt,
+            &dir.path().join(format!("http-{name}.sqlite")),
+            "127.0.0.1:0".parse().unwrap(),
+            TEST_TOKEN,
+        );
+        let client = HttpReplica::new(&srv.url(), TEST_TOKEN).unwrap();
+        servers_ref.borrow_mut().push(srv);
+        client
+    });
+
+    run_leader_conformance(|name, n| {
+        (0..n)
+            .map(|i| {
+                let srv = TestServer::start(
+                    &rt,
+                    &dir.path().join(format!("http-leader-{name}-{i}.sqlite")),
+                    "127.0.0.1:0".parse().unwrap(),
+                    TEST_TOKEN,
+                );
+                let client = HttpReplica::new(&srv.url(), TEST_TOKEN).unwrap();
+                servers_ref.borrow_mut().push(srv);
+                client
+            })
+            .collect()
+    });
+
+    for srv in servers {
+        srv.stop();
+    }
+}
+
+#[test]
+fn http_auth_and_error_mapping() {
+    let dir = TempDir::new().unwrap();
+    let rt = bg_runtime();
+    let srv = TestServer::start(
+        &rt,
+        &dir.path().join("auth.sqlite"),
+        "127.0.0.1:0".parse().unwrap(),
+        TEST_TOKEN,
+    );
+
+    // Wrong token -> 401 -> Unavailable on HttpReplica.
+    let bad = HttpReplica::new(&srv.url(), "wrong-token").unwrap();
+    assert!(matches!(
+        bad.seal("k", 1),
+        Err(ReplicaError::Unavailable(_))
+    ));
+
+    // Unreachable server -> Unavailable.
+    let closed_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    let dead = HttpReplica::with_timeout(
+        &format!("http://{closed_port}"),
+        TEST_TOKEN,
+        Duration::from_millis(500),
+    )
+    .unwrap();
+    assert!(matches!(
+        dead.seal("k", 1),
+        Err(ReplicaError::Unavailable(_))
+    ));
+
+    // Good token works.
+    let good = HttpReplica::new(&srv.url(), TEST_TOKEN).unwrap();
+    assert!(matches!(
+        good.seal("k", 1).unwrap(),
+        SealReply::Sealed {
+            promised: 1,
+            last: None
+        }
+    ));
+
+    srv.stop();
+}
+
+// ============================================================================
+// Durability across restart
+// ============================================================================
+
+#[test]
+fn durability_across_restart() {
+    let dir = TempDir::new().unwrap();
+    let paths: Vec<PathBuf> = (0..3)
+        .map(|i| dir.path().join(format!("r{i}.sqlite")))
+        .collect();
+
+    let committed_log: Vec<Stored> = {
+        let replicas: Vec<Arc<dyn Replica>> = paths
+            .iter()
+            .map(|p| Arc::new(SqliteReplica::open(p).unwrap()) as Arc<dyn Replica>)
+            .collect();
+        let mut leader = Leader::recover("obj/durability", 1, replicas).unwrap();
+        for i in 1..=25u8 {
+            let due = if i % 5 == 0 {
+                None
+            } else {
+                Some(1_000 + i64::from(i))
+            };
+            leader.append(turn_payload_due(i, due)).unwrap();
+        }
+        leader.append(turn_payload_due(99, Some(4242))).unwrap();
+        leader.log().to_vec()
+        // Drop leader and all 3 SqliteReplicas here (joins writer threads, closes DBs).
+    };
+
+    // Reopen all 3 replicas from the same files.
+    let reopened: Vec<Arc<SqliteReplica>> = paths
+        .iter()
+        .map(|p| Arc::new(SqliteReplica::open(p).unwrap()))
+        .collect();
+
+    // At least a quorum (2 of 3) must durably have the final due time before recovery
+    // (the lagging minority replica may still be behind when Leader::append returned).
+    let due_before = reopened
+        .iter()
+        .filter(|r| r.due(5000, 10).unwrap() == vec![("obj/durability".into(), 4242)])
+        .count();
+    assert!(
+        due_before >= 2,
+        "expected majority with final due before recovery, got {due_before}"
+    );
+
+    let dyn_reopened: Vec<Arc<dyn Replica>> = reopened
+        .iter()
+        .map(|r| Arc::clone(r) as Arc<dyn Replica>)
+        .collect();
+
+    // Recover with higher epoch 2.
+    let recovered = Leader::recover("obj/durability", 2, dyn_reopened).unwrap();
+    assert_eq!(recovered.log().len(), committed_log.len() + 1);
+    assert_eq!(&recovered.log()[..committed_log.len()], &committed_log[..]);
+    assert_eq!(
+        recovered.log().last().unwrap().entry.payload,
+        Payload::EpochStart
+    );
+    assert_eq!(recovered.log().last().unwrap().entry.epoch, 2);
+
+    // At least a majority must now be fenced at epoch 2 and preserve the due time
+    // across EpochStart.
+    let fenced_with_due = reopened
+        .iter()
+        .filter(|r| {
+            r.seal("obj/durability", 1).unwrap() == SealReply::Fenced { promised: 2 }
+                && r.due(5000, 10).unwrap() == vec![("obj/durability".into(), 4242)]
+        })
+        .count();
+    assert!(
+        fenced_with_due >= 2,
+        "expected majority fenced at epoch 2 with due preserved, got {fenced_with_due}"
+    );
+}
+
+#[test]
+fn group_commit_tx_failure_evicts_cache_and_replies_unavailable() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("tx-fail.sqlite");
+    let cfg = SqliteConfig {
+        max_batch: 64,
+        batch_window: Duration::from_millis(20),
+        idle_linger: Duration::from_millis(20),
+        ..SqliteConfig::default()
+    };
+    let replica = Arc::new(SqliteReplica::open_with(&db_path, cfg).unwrap());
+
+    // Commit seq 1 on key "a" so "a" is populated in the writer's KeyMeta cache.
+    let r1 = replica
+        .append("a", &append_req(1, None, vec![start_entry(1, 1)]))
+        .unwrap();
+    assert_eq!(r1, AppendReply::Ok { matched: 1 });
+    let a1 = replica.read("a", 1, 1).unwrap().pop().unwrap();
+
+    // 1. Deterministic partial-write failure: promises update runs before entries
+    //    insert, which trips the trigger. Rollback must revert the promise on disk
+    //    and evict "a" from the in-memory KeyMeta cache.
+    let admin = rusqlite::Connection::open(&db_path).unwrap();
+    admin
+        .execute_batch(
+            "CREATE TRIGGER fail_a_seq2 BEFORE INSERT ON entries \
+             WHEN NEW.key = 'a' AND NEW.seq = 2 \
+             BEGIN SELECT RAISE(ABORT, 'injected seq2 failure'); END;",
+        )
+        .unwrap();
+    let err = replica.append("a", &append_req(5, Some(&a1), vec![start_entry(2, 5)]));
+    assert!(matches!(err, Err(ReplicaError::Unavailable(_))));
+    admin.execute_batch("DROP TRIGGER fail_a_seq2;").unwrap();
+
+    assert_eq!(
+        replica.seal("a", 2).unwrap(),
+        SealReply::Sealed {
+            promised: 2,
+            last: Some(a1.pos()),
+        }
+    );
+    assert_eq!(replica.read("a", 1, 10).unwrap().len(), 1);
+
+    // 2. Multi-key batch failure: "a" mutates its cached meta (epoch 2 -> 6),
+    //    then "boom" fails in the same batch; both receive Unavailable and "a"'s
+    //    cache is evicted so it reloads promised=2 from disk.
+    admin
+        .execute_batch(
+            "CREATE TRIGGER fail_boom BEFORE INSERT ON entries \
+             WHEN NEW.key = 'boom' \
+             BEGIN SELECT RAISE(ABORT, 'injected batch failure'); END;",
+        )
+        .unwrap();
+
+    let barrier = Arc::new(Barrier::new(2));
+    let r_a = Arc::clone(&replica);
+    let b_a = Arc::clone(&barrier);
+    let a1_clone = a1.clone();
+    let t_a = thread::spawn(move || {
+        b_a.wait();
+        r_a.append(
+            "a",
+            &append_req(6, Some(&a1_clone), vec![start_entry(2, 6)]),
+        )
+    });
+
+    let r_b = Arc::clone(&replica);
+    let b_b = Arc::clone(&barrier);
+    let t_b = thread::spawn(move || {
+        b_b.wait();
+        r_b.append("boom", &append_req(1, None, vec![start_entry(1, 1)]))
+    });
+
+    let res_a = t_a.join().unwrap();
+    let res_b = t_b.join().unwrap();
+    assert!(
+        matches!(res_b, Err(ReplicaError::Unavailable(_))),
+        "expected Unavailable for boom, got {res_b:?}"
+    );
+    admin.execute_batch("DROP TRIGGER fail_boom;").unwrap();
+    drop(admin);
+
+    if res_a.is_err() {
+        assert!(matches!(res_a, Err(ReplicaError::Unavailable(_))));
+        assert_eq!(
+            replica.seal("a", 3).unwrap(),
+            SealReply::Sealed {
+                promised: 3,
+                last: Some(a1.pos()),
+            }
+        );
+        assert_eq!(replica.read("a", 1, 10).unwrap().len(), 1);
+    } else {
+        let mem_entries = replica.read("a", 1, 10).unwrap();
+        drop(replica);
+        let reopened = SqliteReplica::open(&db_path).unwrap();
+        assert_eq!(reopened.read("a", 1, 10).unwrap(), mem_entries);
+    }
+}
+
+// ============================================================================
+// Group commit: concurrent keys & intra-batch same-key ordering
+// ============================================================================
+
+#[test]
+fn group_commit_concurrent_keys_and_reopen() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("group.sqlite");
+    let num_keys = 32usize;
+    let appends_per_key = 20usize;
+
+    let expected: Vec<(String, Vec<Stored>)> = {
+        let cfg = SqliteConfig {
+            max_batch: 64,
+            batch_window: Duration::from_millis(2),
+            idle_linger: Duration::from_millis(1),
+            ..SqliteConfig::default()
+        };
+        let replica = Arc::new(SqliteReplica::open_with(&db_path, cfg).unwrap());
+        let barrier = Arc::new(Barrier::new(num_keys));
+
+        let mut handles = Vec::with_capacity(num_keys);
+        for k in 0..num_keys {
+            let replica = Arc::clone(&replica);
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                let key = format!("key-{k:03}");
+                barrier.wait();
+                let mut prev: Option<Stored> = None;
+                let mut written = Vec::with_capacity(appends_per_key);
+                for step in 1..=appends_per_key {
+                    let entry = turn_entry(
+                        step as u64,
+                        1,
+                        ((k + step) % 251) as u8,
+                        Some((k * 1000 + step) as i64),
+                    );
+                    let req = append_req(1, prev.as_ref(), vec![entry.clone()]);
+                    let reply = replica.append(&key, &req).unwrap();
+                    assert_eq!(
+                        reply,
+                        AppendReply::Ok {
+                            matched: step as u64
+                        }
+                    );
+
+                    let read_back = replica.read(&key, step as u64, 1).unwrap();
+                    assert_eq!(read_back.len(), 1);
+                    assert_eq!(read_back[0].entry, entry);
+                    prev = Some(read_back[0].clone());
+                    written.push(read_back[0].clone());
+                }
+                (key, written)
+            }));
+        }
+
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("worker thread"))
+            .collect()
+    };
+
+    // Reopen from disk and confirm every acknowledged entry survived.
+    let reopened = SqliteReplica::open(&db_path).unwrap();
+    for (key, written) in &expected {
+        let on_disk = reopened.read(key, 1, appends_per_key + 10).unwrap();
+        assert_eq!(&on_disk, written, "mismatch for {key}");
+    }
+    let due = reopened.due(i64::MAX, num_keys + 10).unwrap();
+    assert_eq!(due.len(), num_keys);
+}
+
+#[test]
+fn group_commit_same_key_in_single_batch() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("same-key-batch.sqlite");
+    // Use a longer batch window so concurrent seals on the same key land in one batch.
+    let cfg = SqliteConfig {
+        max_batch: 64,
+        batch_window: Duration::from_millis(5),
+        idle_linger: Duration::from_millis(5),
+        ..SqliteConfig::default()
+    };
+    let replica = Arc::new(SqliteReplica::open_with(&db_path, cfg).unwrap());
+    let n = 16usize;
+    let barrier = Arc::new(Barrier::new(n));
+    let mut handles = Vec::with_capacity(n);
+    for epoch in 1..=(n as u64) {
+        let r = Arc::clone(&replica);
+        let b = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            b.wait();
+            (epoch, r.seal("hot-key", epoch).unwrap())
+        }));
+    }
+    let results: Vec<(u64, SealReply)> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+
+    // The highest epoch MUST succeed, and every fenced reply must report a strictly higher epoch.
+    let highest = results.iter().find(|(e, _)| *e == n as u64).unwrap();
+    assert_eq!(
+        highest.1,
+        SealReply::Sealed {
+            promised: n as u64,
+            last: None
+        }
+    );
+    for (e, reply) in &results {
+        if let SealReply::Fenced { promised } = reply {
+            assert!(*promised > *e);
+        }
+    }
+    drop(replica);
+
+    // After reopen, promised epoch is n.
+    let reopened = SqliteReplica::open(&db_path).unwrap();
+    assert_eq!(
+        reopened.seal("hot-key", (n - 1) as u64).unwrap(),
+        SealReply::Fenced { promised: n as u64 }
+    );
+}
+
+// ============================================================================
+// End-to-end over 3 loopback HTTP replica servers
+// ============================================================================
+
+#[test]
+fn end_to_end_http_cluster_failover_and_catchup() {
+    let dir = TempDir::new().unwrap();
+    let rt = bg_runtime();
+    let paths: Vec<PathBuf> = (0..3)
+        .map(|i| dir.path().join(format!("e2e-{i}.sqlite")))
+        .collect();
+
+    let mut servers: Vec<Option<TestServer>> = paths
+        .iter()
+        .map(|p| {
+            Some(TestServer::start(
+                &rt,
+                p,
+                "127.0.0.1:0".parse().unwrap(),
+                TEST_TOKEN,
+            ))
+        })
+        .collect();
+    let addrs: Vec<SocketAddr> = servers.iter().map(|s| s.as_ref().unwrap().addr).collect();
+
+    let clients: Vec<Arc<HttpReplica>> = addrs
+        .iter()
+        .map(|a| Arc::new(HttpReplica::new(&format!("http://{a}"), TEST_TOKEN).unwrap()))
+        .collect();
+    let dyn_replicas: Vec<Arc<dyn Replica>> = clients
+        .iter()
+        .map(|c| Arc::clone(c) as Arc<dyn Replica>)
+        .collect();
+
+    // Recover epoch 1 and append 200 turns.
+    let mut leader = Leader::recover("obj/e2e", 1, dyn_replicas.clone()).unwrap();
+    for i in 1..=200u32 {
+        leader.append(turn_payload((i % 251) as u8)).unwrap();
+    }
+
+    // Stop server 2 completely.
+    servers[2].take().unwrap().stop();
+
+    // Keep appending 30 more turns while server 2 is down (quorum of 2).
+    for i in 201..=230u32 {
+        leader.append(turn_payload((i % 251) as u8)).unwrap();
+    }
+    let expected_tags: Vec<u8> = (1..=230u32).map(|i| (i % 251) as u8).collect();
+    assert_eq!(turn_tags(leader.log()), expected_tags);
+
+    // Restart server 2 on the same DB file and same loopback address.
+    servers[2] = Some(TestServer::start(&rt, &paths[2], addrs[2], TEST_TOKEN));
+
+    // Recover with a new epoch (epoch 2) and confirm it has the full log.
+    let mut leader2 = Leader::recover("obj/e2e", 2, dyn_replicas.clone()).unwrap();
+    assert_eq!(turn_tags(leader2.log()), expected_tags);
+
+    // Take server 1 down so the next append MUST replicate to restarted server 2.
+    servers[1].take().unwrap().stop();
+    leader2.append(turn_payload(250)).unwrap();
+
+    // Confirm server 2 caught up with the entire log (231 turns + 2 EpochStarts = 233 entries).
+    let mut r2_entries = Vec::new();
+    let mut from = 1;
+    loop {
+        let chunk = clients[2].read("obj/e2e", from, 100).unwrap();
+        if chunk.is_empty() {
+            break;
+        }
+        from += chunk.len() as u64;
+        r2_entries.extend(chunk);
+    }
+    assert_eq!(r2_entries, leader2.log());
+
+    for srv in servers.into_iter().flatten() {
+        srv.stop();
+    }
+}

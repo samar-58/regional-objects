@@ -1196,11 +1196,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "regional-replica"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "regional-log",
+ "reqwest",
+ "rusqlite",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "regional-runtime"
 version = "0.1.0"
 dependencies = [
  "object_store",
  "regional-agent",
+ "regional-log",
  "regional-objects",
  "regional-store",
  "rusqlite",

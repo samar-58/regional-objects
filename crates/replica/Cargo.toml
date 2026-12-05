@@ -1,0 +1,18 @@
+[package]
+name = "regional-replica"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Durable SQLite-backed replica with group commit, HTTP server, and blocking HTTP client for regional-log."
+
+[dependencies]
+axum = "0.8"
+regional-log = { path = "../log" }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+sha2 = "0.10"
+subtle = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = "3"
