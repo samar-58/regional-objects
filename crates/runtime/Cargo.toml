@@ -11,11 +11,14 @@ default = ["agent"]
 agent = ["dep:regional-agent"]
 # Adapter for the async object-store authority in crates/regional-store.
 regional-store = ["dep:regional-store", "dep:tokio"]
+# v2 commit path: page deltas on a replicated log (crates/log).
+replicated-log = ["dep:regional-log"]
 
 [dependencies]
 regional-objects = { path = "../.." }
 regional-agent = { path = "../agent", optional = true }
 regional-store = { path = "../regional-store", optional = true }
+regional-log = { path = "../log", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

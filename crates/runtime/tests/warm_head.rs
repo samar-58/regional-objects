@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 
-use common::{config, worker};
+use common::config;
 use regional_runtime::{
     Backend, BackendError, BackendResult, Error, Head, HeadCheck, Runtime, SqliteAuthority,
 };
@@ -112,7 +112,8 @@ fn warm_turns_check_the_revision_without_loading_the_head() {
 #[test]
 fn stale_copy_after_takeover_is_replaced_by_the_new_head() {
     let (dir, backend, a) = setup();
-    let b = worker(&dir.path().join("authority/a.sqlite"));
+    // Same authority as `a`, which wraps the v1 SQLite backend.
+    let b = Runtime::open_worker(&dir.path().join("authority/a.sqlite"), config()).unwrap();
     a.send(KEY, "a1", json!({"add": 1})).unwrap();
     b.send(KEY, "b1", json!({"add": 10})).unwrap(); // takes over, advances to 2
     backend.take();

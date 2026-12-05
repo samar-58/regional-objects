@@ -11,7 +11,7 @@ const KEY: &str = "agent/acme/helper";
 fn agent_start_makes_it_ready_and_claim_does_not_redispatch() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("a.sqlite");
-    let rt = Runtime::open_worker(&path, Config::default()).unwrap();
+    let rt = common::worker_with(&path, Config::default()).unwrap();
     assert!(rt.ready_agents(0).unwrap().is_empty());
     rt.send(
         KEY,
@@ -59,7 +59,7 @@ fn agent_start_makes_it_ready_and_claim_does_not_redispatch() {
 #[test]
 fn agent_rejection_is_structured() {
     let dir = tempdir().unwrap();
-    let rt = Runtime::open_worker(&dir.path().join("a.sqlite"), Config::default()).unwrap();
+    let rt = common::worker_with(&dir.path().join("a.sqlite"), Config::default()).unwrap();
     let e = rt.send(KEY, "x", json!({"op": "nonsense"})).unwrap_err();
     assert_eq!(e.status(), 422);
 }
@@ -67,7 +67,7 @@ fn agent_rejection_is_structured() {
 #[test]
 fn pending_sibling_wakes_only_after_uncertain_effect_is_resolved() {
     let dir = tempdir().unwrap();
-    let rt = Runtime::open_worker(&dir.path().join("a.sqlite"), Config::default()).unwrap();
+    let rt = common::worker_with(&dir.path().join("a.sqlite"), Config::default()).unwrap();
     for (id, cmd) in [
         ("start", json!({"op":"start","run_id":"r","prompt":"work"})),
         ("model", json!({"op":"claim","call_id":"r:1"})),

@@ -821,7 +821,7 @@ impl Runtime {
             // present copy at that revision needs no snapshot transfer.
             let prev = metrics.time(Stage::Head, || {
                 let head = match st.rev.filter(|_| path.exists()) {
-                    Some(rev) => match self.call(|b| b.load_changed(key, rev))? {
+                    Some(rev) => match self.call(|b| b.turn_head(key, rev))? {
                         HeadCheck::Unchanged => return Ok(rev),
                         HeadCheck::Changed(head) => head,
                     },

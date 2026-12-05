@@ -18,6 +18,8 @@ mod error;
 mod handler;
 pub mod hint;
 mod key;
+#[cfg(feature = "replicated-log")]
+mod log_backend;
 mod runtime;
 mod store;
 
@@ -32,5 +34,7 @@ pub use handler::{
     Registry,
 };
 pub use key::{validate_event_id, ObjectKey, MAX_EVENT_ID, RESERVED_EVENT_PREFIX};
+#[cfg(feature = "replicated-log")]
+pub use log_backend::LogBackend;
 pub use runtime::{Config, Limits, PublishedInspection, Runtime, TickReport};
 pub use store::{OBJECT_FORMAT, RECEIPT_FORMAT};

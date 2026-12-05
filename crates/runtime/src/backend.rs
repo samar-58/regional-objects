@@ -81,6 +81,13 @@ pub trait Backend: Send + Sync + 'static {
     fn load_changed(&self, key: &str, cached: i64) -> BackendResult<HeadCheck> {
         Ok(HeadCheck::compare(self.load(key)?, cached))
     }
+    /// Head check at the start of a turn by the epoch's owner. A turn is
+    /// published only through the fenced `publish`, so an implementation
+    /// that fences publication may answer from its own committed state
+    /// instead of a linearizable read. The default is `load_changed`.
+    fn turn_head(&self, key: &str, cached: i64) -> BackendResult<HeadCheck> {
+        self.load_changed(key, cached)
+    }
     fn publish(
         &self,
         key: &str,
