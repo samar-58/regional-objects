@@ -296,8 +296,13 @@ impl Leader {
 
         let (tx, rx) = mpsc::channel();
         let mut outstanding = 0;
+        // Send only the new entry. A replica that lacks its predecessor
+        // answers Mismatch with its last position, and the rewind below sends
+        // exactly the missing suffix. Resending from a remembered position
+        // instead would grow every request to a replica whose acknowledgements
+        // keep arriving after the quorum.
         for i in 0..n {
-            self.send(i, &tx);
+            self.send(i, target - 1, &tx);
             outstanding += 1;
         }
         let mut rewinds = vec![0u8; n];
@@ -327,13 +332,12 @@ impl Leader {
                     if rewinds[i] <= 2 {
                         // First try the replica's own last entry if it is on
                         // our log, then fall back to sending the whole log.
-                        self.matched[i] = match last {
-                            Some(p) if rewinds[i] == 1 && position_matches(&self.log, &p) => {
-                                Some(p.seq)
-                            }
-                            _ => Some(0),
+                        let from = match last {
+                            Some(p) if rewinds[i] == 1 && position_matches(&self.log, &p) => p.seq,
+                            _ => 0,
                         };
-                        self.send(i, &tx);
+                        self.matched[i] = Some(from);
+                        self.send(i, from, &tx);
                         outstanding += 1;
                     }
                 }
@@ -351,12 +355,10 @@ impl Leader {
         Ok(self.log[target as usize - 1].pos())
     }
 
-    /// Send replica `i` everything after the last position known to match.
-    /// An unknown position optimistically sends only the newest entry; a
-    /// `Mismatch` reply then rewinds.
-    fn send(&self, i: usize, tx: &mpsc::Sender<Reply<AppendReply>>) {
+    /// Send replica `i` every entry after seq `from`.
+    fn send(&self, i: usize, from: Seq, tx: &mpsc::Sender<Reply<AppendReply>>) {
         let len = self.log.len() as u64;
-        let from = self.matched[i].unwrap_or(len - 1).min(len - 1);
+        let from = from.min(len - 1);
         let req = AppendRequest {
             leader_epoch: self.epoch,
             prev_seq: from,
@@ -756,6 +758,55 @@ mod tests {
             fetch_log(&racing, "k", target),
             Err(LeaderError::NoQuorum(_))
         ));
+    }
+
+    #[test]
+    fn a_replica_that_always_answers_last_gets_small_requests() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// Applies every append, but only after the other replicas answered.
+        struct Late {
+            inner: MemReplica,
+            largest: AtomicUsize,
+        }
+        impl Replica for Late {
+            fn seal(&self, k: &str, e: Epoch) -> Result<SealReply, ReplicaError> {
+                self.inner.seal(k, e)
+            }
+            fn append(&self, k: &str, r: &AppendRequest) -> Result<AppendReply, ReplicaError> {
+                self.largest.fetch_max(r.entries.len(), Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(5));
+                self.inner.append(k, r)
+            }
+            fn read(&self, k: &str, from: Seq, max: usize) -> Result<Vec<Stored>, ReplicaError> {
+                self.inner.read(k, from, max)
+            }
+            fn due(&self, now: i64, limit: usize) -> Result<Vec<(String, i64)>, ReplicaError> {
+                self.inner.due(now, limit)
+            }
+        }
+
+        let late = Arc::new(Late {
+            inner: MemReplica::new(),
+            largest: AtomicUsize::new(0),
+        });
+        let reps: Vec<Arc<dyn Replica>> = vec![
+            Arc::new(MemReplica::new()),
+            Arc::new(MemReplica::new()),
+            late.clone(),
+        ];
+        let mut a = Leader::recover("k", 1, reps).unwrap();
+        for t in 0..40 {
+            a.append(turn(t)).unwrap();
+            // Let the late reply land before the next append.
+            thread::sleep(Duration::from_millis(8));
+        }
+        assert_eq!(late.inner.entries("k").len(), 41);
+        assert!(
+            late.largest.load(Ordering::SeqCst) <= 2,
+            "largest request to the late replica had {} entries",
+            late.largest.load(Ordering::SeqCst)
+        );
     }
 
     #[test]
