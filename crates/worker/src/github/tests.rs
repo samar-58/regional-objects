@@ -96,7 +96,9 @@ fn model_workflow_recovers_existing_pr_after_reopen_without_a_sandbox() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("authority.sqlite");
     let open = || Object {
-        runtime: Arc::new(Host::open_worker(&path, Config::default()).unwrap()),
+        runtime: Arc::new(crate::runtime::Local(
+            Host::open_worker(&path, Config::default()).unwrap(),
+        )),
         key: KEY.into(),
     };
     let denied = Arc::new(Daytona::new(HashMap::new()).unwrap());

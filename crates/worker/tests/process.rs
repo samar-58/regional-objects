@@ -34,6 +34,8 @@ fn paused_worker_resumes_and_drains() {
             .env("REGIONAL_BACKEND", "sqlite")
             .env("REGIONAL_MODEL", "scripted")
             .env("REGIONAL_PAUSE_FILE", &pause)
+            .env_remove("REGIONAL_RUNTIME_URL")
+            .env_remove("REGIONAL_WORKER_TOKEN")
             .env_remove("REGIONAL_DAYTONA_CONFIG")
             .spawn()
             .unwrap(),
@@ -168,6 +170,8 @@ fn http_model_configuration_is_tenant_scoped_and_validated_at_startup() {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_regional-worker"));
         cmd.env("REGIONAL_DB", dir.path().join("db.sqlite"))
             .env("REGIONAL_MODEL", "http")
+            .env_remove("REGIONAL_RUNTIME_URL")
+            .env_remove("REGIONAL_WORKER_TOKEN")
             .env_remove("REGIONAL_DAYTONA_CONFIG");
         for k in [
             "REGIONAL_MODEL_CONFIG",
@@ -263,4 +267,155 @@ fn host_batches_yield_to_a_peer_and_resume_after_process_loss() {
         .iter()
         .all(|c| c["result"]["ok"] == true));
     assert_eq!(rt.send(large, "batch", command).unwrap(), receipt);
+}
+
+const WORKER_TOKEN: &str = "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww";
+const TENANT_TOKEN: &str = "tttttttttttttttttttttttttttttttt";
+
+#[test]
+fn partial_remote_configuration_fails_before_opening_a_backend() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("worker.sqlite");
+    for (name, value) in [
+        ("REGIONAL_WORKER_TOKEN", WORKER_TOKEN),
+        ("REGIONAL_RUNTIME_URL", "http://127.0.0.1:9"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_regional-worker"))
+            .env_clear()
+            .env("REGIONAL_DB", &db)
+            .env(name, value)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("must be set together"));
+        assert!(!db.exists());
+    }
+}
+
+async fn remote_worker_run(runtime: Runtime, dir: &std::path::Path) {
+    use regional_server::{router, App, Limits};
+    use serde_json::Value;
+    const OPERATOR: &str = "oooooooooooooooooooooooooooooooo";
+    let entries = serde_json::from_value(json!([
+        {"tenant":"tenant","token":TENANT_TOKEN},
+        {"tenant":"tenant","token":OPERATOR,"operator":true,"actor":"ops"}
+    ]))
+    .unwrap();
+    let app = App::new(
+        runtime,
+        entries,
+        Limits::default(),
+        None,
+        Some(WORKER_TOKEN),
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router(app)).await.unwrap() });
+    let client = reqwest::Client::new();
+    let object = format!("{url}/v1/agent/demo");
+    client.post(format!("{object}/events")).bearer_auth(TENANT_TOKEN)
+        .json(&json!({"event_id":"start","command":{"op":"start","run_id":"run","prompt":"demo:file"}}))
+        .send().await.unwrap().error_for_status().unwrap();
+
+    // There is exactly one object in this runtime, so the process histogram
+    // measures acquisitions for this agent alone. Public ingress took it once.
+    let acquisitions = || async {
+        let metrics = client
+            .get(format!("{url}/operator/metrics"))
+            .bearer_auth(OPERATOR)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        metrics
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix(r#"regional_commit_stage_nanoseconds_count{stage="acquire"} "#)
+            })
+            .expect("missing acquire stage")
+            .parse::<u64>()
+            .unwrap()
+    };
+    assert_eq!(acquisitions().await, 1);
+    let db = dir.join("unused-worker-db");
+    let mut worker = Worker(
+        Command::new(env!("CARGO_BIN_EXE_regional-worker"))
+            .env_clear()
+            .env("REGIONAL_RUNTIME_URL", &url)
+            .env("REGIONAL_WORKER_TOKEN", WORKER_TOKEN)
+            .env("REGIONAL_MODEL", "scripted")
+            .env("REGIONAL_BACKEND", "must-never-open")
+            .env("REGIONAL_DB", &db)
+            .spawn()
+            .unwrap(),
+    );
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            assert!(
+                worker.0.try_wait().unwrap().is_none(),
+                "remote worker exited"
+            );
+            let state: Value = client
+                .get(&object)
+                .bearer_auth(TENANT_TOKEN)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if state["runs"][0]["status"] == "completed" {
+                assert_eq!(state["files"]["demo.txt"], "hello");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .expect("remote worker did not finish the scripted run");
+    assert_eq!(
+        acquisitions().await,
+        1,
+        "agent ownership moved during effect execution"
+    );
+    assert!(!db.exists());
+    drop(worker);
+    server.abort();
+}
+
+#[tokio::test]
+async fn remote_worker_completes_scripted_run_on_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::open(&dir.path().join("owner.sqlite")).unwrap();
+    remote_worker_run(runtime, dir.path()).await;
+}
+
+#[tokio::test]
+async fn remote_worker_completes_scripted_run_on_log_with_one_takeover() {
+    use regional_runtime::{LogBackend, SqliteAuthority};
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let epochs = SqliteAuthority::open(&dir.path().join("epochs"), 1).unwrap();
+    let replicas = (0..3)
+        .map(|n| {
+            Arc::new(
+                regional_replica::SqliteReplica::open(dir.path().join(format!("replica-{n}")))
+                    .unwrap(),
+            ) as Arc<_>
+        })
+        .collect();
+    let runtime = Runtime::open_with_backend(
+        Arc::new(LogBackend::new(Arc::new(epochs), replicas)),
+        &dir.path().join("cache"),
+        Default::default(),
+    )
+    .unwrap();
+    remote_worker_run(runtime, dir.path()).await;
 }
