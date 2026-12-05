@@ -3,9 +3,9 @@
 use std::fmt;
 use std::sync::mpsc;
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::dispatch::Dispatcher;
 use crate::entry::{chain, Base, Entry, Epoch, Hash, LogPos, Payload, Seq, Stored};
 use crate::replica::{
     AppendReply, AppendRequest, InstallReply, InstallRequest, Replica, ReplicaError, SealReply,
@@ -78,6 +78,10 @@ pub struct Leader {
     /// Highest seq known to match our log on each replica. `None`: unknown.
     matched: Vec<Option<Seq>>,
     timeout: Duration,
+    dispatcher: Arc<Dispatcher>,
+    /// Per-leader ordering lane so successive appends to one replica execute
+    /// in FIFO order and cannot overtake earlier in-flight appends.
+    lane: u64,
     poisoned: Option<LeaderError>,
 }
 
@@ -114,6 +118,24 @@ impl Leader {
         replicas: Vec<Arc<dyn Replica>>,
         timeout: Duration,
     ) -> Result<Leader, LeaderError> {
+        Self::recover_with_dispatcher(
+            key,
+            epoch,
+            replicas,
+            timeout,
+            Arc::clone(Dispatcher::global()),
+        )
+    }
+
+    /// Same as [`Leader::recover_with`], using a caller-supplied [`Dispatcher`]
+    /// for all replica calls made during recovery and by the returned `Leader`.
+    pub fn recover_with_dispatcher(
+        key: &str,
+        epoch: Epoch,
+        replicas: Vec<Arc<dyn Replica>>,
+        timeout: Duration,
+        dispatcher: Arc<Dispatcher>,
+    ) -> Result<Leader, LeaderError> {
         if replicas.is_empty() {
             return Err(LeaderError::Corrupt("no replicas configured".into()));
         }
@@ -127,8 +149,8 @@ impl Leader {
 
         let (tx, rx) = mpsc::channel();
         for (i, r) in replicas.iter().enumerate() {
-            let (r, key) = (Arc::clone(r), Arc::clone(&key));
-            call(&tx, i, move || r.seal(&key, epoch));
+            let key = Arc::clone(&key);
+            dispatcher.submit(r, i, &tx, move |r| r.seal(&key, epoch));
         }
         drop(tx);
         let mut sealed: Vec<(usize, Option<LogPos>)> = Vec::new();
@@ -173,7 +195,7 @@ impl Leader {
                     .collect();
                 let mut fetched = Err(LeaderError::NoQuorum("no source".into()));
                 for i in sources {
-                    fetched = fetch_state_until(Arc::clone(&replicas[i]), &key, target, deadline);
+                    fetched = fetch_state_until(&dispatcher, &replicas[i], &key, target, deadline);
                     if fetched.is_ok() {
                         break;
                     }
@@ -194,6 +216,7 @@ impl Leader {
             None => (None, None),
         };
 
+        let lane = dispatcher.next_lane();
         let mut leader = Leader {
             key,
             epoch,
@@ -205,6 +228,8 @@ impl Leader {
             retain_window: DEFAULT_RETAIN_WINDOW,
             matched: vec![None; n],
             timeout,
+            dispatcher,
+            lane,
             poisoned: None,
         };
         for (i, last) in &sealed {
@@ -301,8 +326,9 @@ impl Leader {
         let deadline = Instant::now() + self.timeout;
         let (tx, rx) = mpsc::channel();
         for (i, r) in self.replicas.iter().enumerate() {
-            let (r, key, epoch) = (Arc::clone(r), Arc::clone(&self.key), self.epoch);
-            call(&tx, i, move || r.seal(&key, epoch));
+            let (key, epoch) = (Arc::clone(&self.key), self.epoch);
+            self.dispatcher
+                .submit(r, i, &tx, move |r| r.seal(&key, epoch));
         }
         drop(tx);
         let mut confirmed = 0;
@@ -566,8 +592,11 @@ impl Leader {
                 .collect(),
             commit: self.commit,
         };
-        let (r, key) = (Arc::clone(&self.replicas[i]), Arc::clone(&self.key));
-        call(tx, i, move || r.append(&key, &req));
+        let key = Arc::clone(&self.key);
+        self.dispatcher
+            .submit_ordered(&self.replicas[i], self.lane, i, tx, move |r| {
+                r.append(&key, &req)
+            });
     }
 
     /// Fetch a base from another replica whose position is on our committed
@@ -592,7 +621,7 @@ impl Leader {
         let key = Arc::clone(&self.key);
         let epoch = self.epoch;
         let commit = self.commit;
-        let target_replica = Arc::clone(&self.replicas[i]);
+        let dispatcher = Arc::clone(&self.dispatcher);
         let others: Vec<Arc<dyn Replica>> = self
             .replicas
             .iter()
@@ -602,78 +631,86 @@ impl Leader {
             .collect();
         let tail = self.log.clone();
 
-        call(tx, i, move || {
-            if others.is_empty() {
-                return Err(ReplicaError::Unavailable(
-                    "no other replica available to source a base".into(),
-                ));
-            }
-            let (btx, brx) = mpsc::channel();
-            for (idx, peer) in others.iter().enumerate() {
-                let (peer, key) = (Arc::clone(peer), Arc::clone(&key));
-                call(&btx, idx, move || peer.base(&key));
-            }
-            drop(btx);
+        self.dispatcher.submit_ordered(
+            &self.replicas[i],
+            self.lane,
+            i,
+            tx,
+            move |target_replica| {
+                if others.is_empty() {
+                    return Err(ReplicaError::Unavailable(
+                        "no other replica available to source a base".into(),
+                    ));
+                }
+                let (btx, brx) = mpsc::channel();
+                for (idx, peer) in others.iter().enumerate() {
+                    let key = Arc::clone(&key);
+                    dispatcher.submit(peer, idx, &btx, move |peer| peer.base(&key));
+                }
+                drop(btx);
 
-            let mut chosen: Option<Base> = None;
-            let mut answered = 0;
-            while answered < others.len() {
-                let Some((_, res)) = recv_until(&brx, deadline) else {
-                    break;
-                };
-                answered += 1;
-                if let Ok(Some(cand)) = res {
-                    if cand.verify().is_err() {
-                        continue;
-                    }
-                    let seq = cand.pos.seq;
-                    if seq < base.pos.seq || seq > max_base_seq {
-                        continue;
-                    }
-                    let expected = if seq == base.pos.seq {
-                        Some(base.pos)
-                    } else {
-                        tail.get((seq - base.pos.seq - 1) as usize).map(Stored::pos)
-                    };
-                    if expected == Some(cand.pos) {
-                        chosen = Some(cand);
+                let mut chosen: Option<Base> = None;
+                let mut answered = 0;
+                while answered < others.len() {
+                    let Some((_, res)) = recv_until(&brx, deadline) else {
                         break;
+                    };
+                    answered += 1;
+                    if let Ok(Some(cand)) = res {
+                        if cand.verify().is_err() {
+                            continue;
+                        }
+                        let seq = cand.pos.seq;
+                        if seq < base.pos.seq || seq > max_base_seq {
+                            continue;
+                        }
+                        let expected = if seq == base.pos.seq {
+                            Some(base.pos)
+                        } else {
+                            tail.get((seq - base.pos.seq - 1) as usize).map(Stored::pos)
+                        };
+                        if expected == Some(cand.pos) {
+                            chosen = Some(cand);
+                            break;
+                        }
                     }
                 }
-            }
-            let Some(chosen_base) = chosen else {
-                return Err(ReplicaError::Unavailable(
-                    "no suitable base available for lagging replica".into(),
-                ));
-            };
-            let base_pos = chosen_base.pos;
-            match target_replica.install(
-                &key,
-                &InstallRequest {
+                let Some(chosen_base) = chosen else {
+                    return Err(ReplicaError::Unavailable(
+                        "no suitable base available for lagging replica".into(),
+                    ));
+                };
+                let base_pos = chosen_base.pos;
+                match target_replica.install(
+                    &key,
+                    &InstallRequest {
+                        leader_epoch: epoch,
+                        base: chosen_base,
+                    },
+                )? {
+                    InstallReply::Fenced { promised } => {
+                        return Ok(AppendReply::Fenced { promised })
+                    }
+                    InstallReply::Ok { matched } => {
+                        if matched != base_pos.seq {
+                            return Err(ReplicaError::Invalid(format!(
+                                "install matched {matched}, expected {}",
+                                base_pos.seq
+                            )));
+                        }
+                    }
+                }
+                let start_idx = (base_pos.seq - base.pos.seq) as usize;
+                let req = AppendRequest {
                     leader_epoch: epoch,
-                    base: chosen_base,
-                },
-            )? {
-                InstallReply::Fenced { promised } => return Ok(AppendReply::Fenced { promised }),
-                InstallReply::Ok { matched } => {
-                    if matched != base_pos.seq {
-                        return Err(ReplicaError::Invalid(format!(
-                            "install matched {matched}, expected {}",
-                            base_pos.seq
-                        )));
-                    }
-                }
-            }
-            let start_idx = (base_pos.seq - base.pos.seq) as usize;
-            let req = AppendRequest {
-                leader_epoch: epoch,
-                prev_seq: base_pos.seq,
-                prev_hash: base_pos.hash,
-                entries: tail[start_idx..].iter().map(|s| s.entry.clone()).collect(),
-                commit,
-            };
-            target_replica.append(&key, &req)
-        });
+                    prev_seq: base_pos.seq,
+                    prev_hash: base_pos.hash,
+                    entries: tail[start_idx..].iter().map(|s| s.entry.clone()).collect(),
+                    commit,
+                };
+                target_replica.append(&key, &req)
+            },
+        );
     }
 }
 
@@ -687,14 +724,24 @@ pub fn committed_empty(
     replicas: &[Arc<dyn Replica>],
     timeout: Duration,
 ) -> Result<bool, LeaderError> {
+    committed_empty_with_dispatcher(key, replicas, timeout, Dispatcher::global())
+}
+
+/// Same as [`committed_empty`], using a caller-supplied [`Dispatcher`].
+pub fn committed_empty_with_dispatcher(
+    key: &str,
+    replicas: &[Arc<dyn Replica>],
+    timeout: Duration,
+    dispatcher: &Dispatcher,
+) -> Result<bool, LeaderError> {
     let n = replicas.len();
     let need = quorum(n);
     let deadline = Instant::now() + timeout;
     let key: Arc<str> = key.into();
     let (tx, rx) = mpsc::channel();
     for (i, r) in replicas.iter().enumerate() {
-        let (r, key) = (Arc::clone(r), Arc::clone(&key));
-        call(&tx, i, move || r.hints(&[key.to_string()]));
+        let key = Arc::clone(&key);
+        dispatcher.submit(r, i, &tx, move |r| r.hints(&[key.to_string()]));
     }
     drop(tx);
     let (mut empty, mut answered) = (0, 0);
@@ -729,45 +776,23 @@ pub fn committed_empty(
 
 type Reply<T> = (usize, Result<T, ReplicaError>);
 
-/// Run one replica call on its own thread and send its result to `tx`. A
-/// thread that cannot be spawned reports the replica as unavailable.
-fn call<T: Send + 'static>(
-    tx: &mpsc::Sender<Reply<T>>,
-    i: usize,
-    f: impl FnOnce() -> Result<T, ReplicaError> + Send + 'static,
-) {
-    let sender = tx.clone();
-    let spawned = thread::Builder::new()
-        .name("regional-log-rpc".into())
-        .spawn(move || {
-            let _ = sender.send((i, f()));
-        });
-    if spawned.is_err() {
-        let _ = tx.send((
-            i,
-            Err(ReplicaError::Unavailable("cannot spawn thread".into())),
-        ));
-    }
-}
-
 fn recv_until<T>(rx: &mpsc::Receiver<T>, deadline: Instant) -> Option<T> {
     let wait = deadline.saturating_duration_since(Instant::now());
     rx.recv_timeout(wait).ok()
 }
 
-/// Fetch and verify a replica's base (if any) and tail through `target`, on
-/// its own thread, abandoned at `deadline`.
+/// Fetch and verify a replica's base (if any) and tail through `target`, on a
+/// dispatcher worker, abandoned at `deadline`.
 fn fetch_state_until(
-    replica: Arc<dyn Replica>,
+    dispatcher: &Dispatcher,
+    replica: &Arc<dyn Replica>,
     key: &str,
     target: LogPos,
     deadline: Instant,
 ) -> Result<(Option<Base>, Vec<Stored>), LeaderError> {
     let (tx, rx) = mpsc::channel();
     let key = key.to_string();
-    call(&tx, 0, move || {
-        Ok(fetch_state(replica.as_ref(), &key, target))
-    });
+    dispatcher.submit(replica, 0, &tx, move |r| Ok(fetch_state(r, &key, target)));
     match recv_until(&rx, deadline) {
         Some((_, Ok(result))) => result,
         Some((_, Err(e))) => Err(LeaderError::NoQuorum(format!("read: {e}"))),
@@ -866,6 +891,8 @@ fn fetch_state(
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+
     use super::*;
     use crate::entry::PageDelta;
     use crate::pages::{apply_delta, materialize};
@@ -1547,5 +1574,251 @@ mod tests {
 
         let err = Leader::recover("k", 2, reps).unwrap_err();
         assert!(matches!(err, LeaderError::Corrupt(m) if m.contains("digest")));
+    }
+
+    #[test]
+    fn blackholed_replica_fails_fast_and_keeps_threads_bounded() {
+        use std::sync::{Condvar, Mutex};
+
+        struct Gate {
+            open: Mutex<bool>,
+            cvar: Condvar,
+        }
+        impl Gate {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    open: Mutex::new(false),
+                    cvar: Condvar::new(),
+                })
+            }
+            fn wait(&self) {
+                let mut open = self.open.lock().unwrap();
+                while !*open {
+                    open = self.cvar.wait(open).unwrap();
+                }
+            }
+            fn release(&self) {
+                *self.open.lock().unwrap() = true;
+                self.cvar.notify_all();
+            }
+        }
+        struct ReleaseOnDrop(Arc<Gate>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+
+        struct Blackhole {
+            gate: Arc<Gate>,
+        }
+        impl Replica for Blackhole {
+            fn seal(&self, _: &str, _: Epoch) -> Result<SealReply, ReplicaError> {
+                self.gate.wait();
+                Err(ReplicaError::Unavailable("released".into()))
+            }
+            fn append(&self, _: &str, _: &AppendRequest) -> Result<AppendReply, ReplicaError> {
+                self.gate.wait();
+                Err(ReplicaError::Unavailable("released".into()))
+            }
+            fn read(&self, _: &str, _: Seq, _: usize) -> Result<Vec<Stored>, ReplicaError> {
+                self.gate.wait();
+                Err(ReplicaError::Unavailable("released".into()))
+            }
+            fn due(&self, _: i64, _: usize) -> Result<Vec<(String, i64)>, ReplicaError> {
+                self.gate.wait();
+                Err(ReplicaError::Unavailable("released".into()))
+            }
+        }
+
+        let gate = Gate::new();
+        let _guard = ReleaseOnDrop(Arc::clone(&gate));
+        let cap = 8usize;
+        let max_threads = 32usize;
+        let dispatcher = Arc::new(Dispatcher::with_limits(cap, max_threads));
+
+        let healthy0 = Arc::new(MemReplica::new());
+        let healthy1 = Arc::new(MemReplica::new());
+        let hung: Arc<dyn Replica> = Arc::new(Blackhole {
+            gate: Arc::clone(&gate),
+        });
+        let reps: Vec<Arc<dyn Replica>> = vec![
+            Arc::clone(&healthy0) as Arc<dyn Replica>,
+            Arc::clone(&healthy1) as Arc<dyn Replica>,
+            Arc::clone(&hung),
+        ];
+
+        let mut leader = Leader::recover_with_dispatcher(
+            "hot",
+            1,
+            reps.clone(),
+            Duration::from_secs(2),
+            Arc::clone(&dispatcher),
+        )
+        .unwrap();
+
+        let appends = 2_500usize;
+        let start = Instant::now();
+        for i in 0..appends {
+            leader.append(turn((i & 0xFF) as u8)).unwrap();
+        }
+        let elapsed = start.elapsed();
+
+        // Throughput holds: 2,500 in-memory quorum appends complete quickly
+        // without waiting on the blackholed replica.
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "2500 appends took {elapsed:?} with one blackholed replica"
+        );
+        assert_eq!(leader.commit(), appends as u64 + 1);
+
+        // Worker count stays strictly bounded and threads are reused.
+        let stats = dispatcher.stats();
+        assert!(
+            stats.live_workers <= cap + 6,
+            "live_workers={} exceeded expected bound {}",
+            stats.live_workers,
+            cap + 6
+        );
+        assert!(
+            stats.peak_workers <= max_threads,
+            "peak_workers={} exceeded max_threads={max_threads}",
+            stats.peak_workers
+        );
+        assert!(
+            stats.total_spawned <= (cap + 6) as u64,
+            "expected worker reuse, spawned {} threads for {appends} appends",
+            stats.total_spawned
+        );
+
+        // The blackholed replica is saturated at its cap and excess calls fail
+        // fast with "replica busy".
+        assert_eq!(dispatcher.in_flight(&hung), cap);
+        assert!(
+            stats.rejected_busy >= (appends - cap) as u64,
+            "expected at least {} fast busy rejections, got {}",
+            appends - cap,
+            stats.rejected_busy
+        );
+        let (tx, rx) = mpsc::channel();
+        let fast_start = Instant::now();
+        dispatcher.submit(&hung, 0, &tx, |r| r.seal("hot", 2));
+        let (_, res) = rx.recv_timeout(Duration::from_millis(100)).unwrap();
+        assert_eq!(res, Err(ReplicaError::Unavailable("replica busy".into())));
+        assert!(fast_start.elapsed() < Duration::from_millis(50));
+
+        // Healthy replicas are unaffected by the saturated hung replica.
+        assert!(!committed_empty_with_dispatcher(
+            "hot",
+            &reps,
+            Duration::from_millis(200),
+            &dispatcher
+        )
+        .unwrap());
+
+        // Release blocked threads and verify in-flight count drains cleanly.
+        gate.release();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while dispatcher.in_flight(&hung) > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(dispatcher.in_flight(&hung), 0);
+    }
+
+    #[test]
+    fn many_leaders_sharing_blackholed_replica_stay_within_cap() {
+        use std::sync::{Condvar, Mutex};
+
+        struct Gate {
+            open: Mutex<bool>,
+            cvar: Condvar,
+        }
+        impl Gate {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    open: Mutex::new(false),
+                    cvar: Condvar::new(),
+                })
+            }
+            fn wait(&self) {
+                let mut open = self.open.lock().unwrap();
+                while !*open {
+                    open = self.cvar.wait(open).unwrap();
+                }
+            }
+            fn release(&self) {
+                *self.open.lock().unwrap() = true;
+                self.cvar.notify_all();
+            }
+        }
+        struct ReleaseOnDrop(Arc<Gate>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+        struct Blackhole(Arc<Gate>);
+        impl Replica for Blackhole {
+            fn seal(&self, _: &str, _: Epoch) -> Result<SealReply, ReplicaError> {
+                self.0.wait();
+                Err(ReplicaError::Unavailable("released".into()))
+            }
+            fn append(&self, _: &str, _: &AppendRequest) -> Result<AppendReply, ReplicaError> {
+                self.0.wait();
+                Err(ReplicaError::Unavailable("released".into()))
+            }
+            fn read(&self, _: &str, _: Seq, _: usize) -> Result<Vec<Stored>, ReplicaError> {
+                self.0.wait();
+                Err(ReplicaError::Unavailable("released".into()))
+            }
+            fn due(&self, _: i64, _: usize) -> Result<Vec<(String, i64)>, ReplicaError> {
+                self.0.wait();
+                Err(ReplicaError::Unavailable("released".into()))
+            }
+        }
+
+        let gate = Gate::new();
+        let _guard = ReleaseOnDrop(Arc::clone(&gate));
+        let cap = 8usize;
+        let max_threads = 32usize;
+        let dispatcher = Arc::new(Dispatcher::with_limits(cap, max_threads));
+        let hung: Arc<dyn Replica> = Arc::new(Blackhole(Arc::clone(&gate)));
+        let reps: Vec<Arc<dyn Replica>> = vec![
+            Arc::new(MemReplica::new()),
+            Arc::new(MemReplica::new()),
+            Arc::clone(&hung),
+        ];
+
+        let mut leaders = Vec::new();
+        for k in 0..20 {
+            leaders.push(
+                Leader::recover_with_dispatcher(
+                    &format!("key-{k}"),
+                    1,
+                    reps.clone(),
+                    Duration::from_secs(2),
+                    Arc::clone(&dispatcher),
+                )
+                .unwrap(),
+            );
+        }
+        for round in 0..100u8 {
+            for leader in &mut leaders {
+                leader.append(turn(round)).unwrap();
+            }
+        }
+
+        let stats = dispatcher.stats();
+        assert_eq!(dispatcher.in_flight(&hung), cap);
+        assert!(stats.live_workers <= cap + 8);
+        assert!(stats.peak_workers <= max_threads);
+        assert!(stats.rejected_busy >= (20 * 100 - cap) as u64);
+
+        gate.release();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while dispatcher.in_flight(&hung) > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(dispatcher.in_flight(&hung), 0);
     }
 }
