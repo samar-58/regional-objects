@@ -17,6 +17,8 @@ mod commit_metrics;
 mod error;
 mod handler;
 pub mod hint;
+#[cfg(feature = "replicated-log")]
+mod hot;
 mod key;
 #[cfg(feature = "replicated-log")]
 mod log_backend;

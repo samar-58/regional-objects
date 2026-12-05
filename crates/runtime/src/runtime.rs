@@ -119,18 +119,21 @@ impl Drop for Slot {
 
 /// Ownership cache and local object copies shared by every `Runtime` handle
 /// on one worker.
-struct Worker {
-    backend: Arc<dyn Backend>,
+pub(crate) struct Worker {
+    pub(crate) backend: Arc<dyn Backend>,
     dir: PathBuf,
     owns_dir: bool,
     slots: Mutex<HashMap<String, Arc<Slot>>>,
     inflight: AtomicUsize,
-    commit_metrics: CommitMetrics,
+    pub(crate) commit_metrics: CommitMetrics,
     scratch: AtomicU64,
     /// Slot generation counter and LRU clock.
     clock: AtomicU64,
     /// Last key visited by a truncated tick batch.
     tick_cursor: Mutex<Option<String>>,
+    /// Open owned objects, for backends that publish page deltas.
+    #[cfg(feature = "replicated-log")]
+    pub(crate) hot: Option<crate::hot::Hot>,
 }
 
 impl Drop for Worker {
@@ -141,7 +144,7 @@ impl Drop for Worker {
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -157,7 +160,7 @@ fn unique() -> String {
     )
 }
 
-fn backoff(attempt: usize) {
+pub(crate) fn backoff(attempt: usize) {
     let jitter = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos())
@@ -172,9 +175,11 @@ impl Worker {
             let _ = fs::remove_dir_all(&dir);
         }
         fs::create_dir_all(&dir)?;
+        #[cfg(feature = "replicated-log")]
+        if backend.deltas().is_some() {
+            fs::create_dir_all(dir.join("hot"))?;
+        }
         Ok(Self {
-            backend,
-            dir,
             owns_dir,
             slots: Mutex::new(HashMap::new()),
             inflight: AtomicUsize::new(0),
@@ -182,6 +187,13 @@ impl Worker {
             scratch: AtomicU64::new(0),
             clock: AtomicU64::new(0),
             tick_cursor: Mutex::new(None),
+            #[cfg(feature = "replicated-log")]
+            hot: backend
+                .deltas()
+                .is_some()
+                .then(|| crate::hot::Hot::new(dir.join("hot"))),
+            backend,
+            dir,
         })
     }
 
@@ -308,7 +320,7 @@ enum Published {
     Unknown(String),
 }
 
-enum TurnOut {
+pub(crate) enum TurnOut {
     Existing(Stored),
     Fresh(Stored),
     Idle,
@@ -320,9 +332,9 @@ enum TurnOut {
 /// When the last handle drops the worker and its local copies are released,
 /// and a later open reads the authority file afresh. `Send + Sync`.
 pub struct Runtime {
-    worker: Arc<Worker>,
+    pub(crate) worker: Arc<Worker>,
     registry: Registry,
-    limits: Limits,
+    pub(crate) limits: Limits,
 }
 
 fn objects_dir(authority: &Path) -> PathBuf {
@@ -454,7 +466,7 @@ impl Runtime {
         Ok((k, h))
     }
 
-    fn call<T>(
+    pub(crate) fn call<T>(
         &self,
         f: impl Fn(&dyn Backend) -> std::result::Result<T, BackendError>,
     ) -> Result<T> {
@@ -724,6 +736,10 @@ impl Runtime {
         k: &ObjectKey,
         f: impl FnOnce(&Transaction<'_>, i64, Option<i64>) -> Result<T>,
     ) -> Result<Option<T>> {
+        #[cfg(feature = "replicated-log")]
+        if let Some(hot) = &self.worker.hot {
+            return self.hot_read(hot, k, f);
+        }
         let key = k.as_str();
         let scratch = Scratch(self.worker.scratch_path());
         let slot = lock(&self.worker.slots).get(key).cloned();
@@ -788,6 +804,10 @@ impl Runtime {
         event_id: &str,
         stage: &mut dyn FnMut(&mut rusqlite::Connection, &Turn<'_>) -> Result<Staged>,
     ) -> Result<TurnOut> {
+        #[cfg(feature = "replicated-log")]
+        if let Some(hot) = &self.worker.hot {
+            return self.hot_turn(hot, k, handler, event_id, stage);
+        }
         let key = k.as_str();
         let slot = self.worker.slot(key, &self.limits)?;
         struct Waiter<'a>(&'a AtomicUsize);
