@@ -1,0 +1,86 @@
+{
+  "command": [
+    "/Library/Frameworks/Python.framework/Versions/3.14/bin/python3",
+    "/private/tmp/regional-endurance-c1i3ul0n/run.py",
+    "--server-bin",
+    "/private/tmp/regional-endurance-c1i3ul0n/regional-server",
+    "--duration",
+    "5",
+    "--rate",
+    "0.2",
+    "--peer-rate",
+    "0.1",
+    "--concurrency",
+    "3",
+    "--hot-keys",
+    "128",
+    "--cold-keys",
+    "512",
+    "--hot-percent",
+    "10"
+  ],
+  "start_utc": "2026-12-03T15:56:31.713529+00:00",
+  "status": "finished",
+  "updated_utc": "2026-12-03T15:56:39.767397+00:00",
+  "wall_seconds": 8.552297115325928,
+  "monotonic_seconds": 8.552259167074226,
+  "peak_sampled_fixture_bytes": 921376,
+  "minimum_sampled_free_bytes": 27117326336,
+  "max_wall_gap_seconds": 1.0124351978302002,
+  "end_utc": "2026-12-03T15:56:40.266137+00:00",
+  "exit_code": 0,
+  "guard_error": null,
+  "harness_passed": true,
+  "soak_monotonic_seconds": 5.008,
+  "tenants": {
+    "a": {
+      "scheduled": 1,
+      "admitted": 1,
+      "admitted_per_wall_second": 0.11692764955604446,
+      "client_skipped": 0,
+      "p99_ms_upper_bound": 3.645,
+      "max_seconds_without_success": 5.004
+    },
+    "b": {
+      "scheduled": 1,
+      "admitted": 1,
+      "admitted_per_wall_second": 0.11692764955604446,
+      "client_skipped": 0,
+      "p99_ms_upper_bound": 3.645,
+      "max_seconds_without_success": 5.004
+    }
+  },
+  "before_restart": {
+    "a": {
+      "cross_tenant": "isolated",
+      "own": {
+        "match": 3
+      },
+      "sampled": 3
+    },
+    "b": {
+      "cross_tenant": "isolated",
+      "own": {
+        "match": 2
+      },
+      "sampled": 2
+    }
+  },
+  "after_restart": {
+    "a": {
+      "cross_tenant": "untested",
+      "own": {
+        "match": 3
+      },
+      "sampled": 3
+    },
+    "b": {
+      "cross_tenant": "untested",
+      "own": {
+        "match": 2
+      },
+      "sampled": 2
+    }
+  },
+  "restart_seconds": 0.11
+}
