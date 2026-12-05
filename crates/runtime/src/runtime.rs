@@ -134,6 +134,47 @@ pub(crate) struct Worker {
     /// Open owned objects, for backends that publish page deltas.
     #[cfg(feature = "replicated-log")]
     pub(crate) hot: Option<crate::hot::Hot>,
+    /// Exclusive lock on `dir/.owner` while this worker lives, so a later
+    /// process can tell an abandoned cache directory from a live one.
+    _owner: Option<fs::File>,
+}
+
+/// Name of the lock file inside each owned worker directory.
+const OWNER_LOCK: &str = ".owner";
+
+/// Delete sibling worker directories left behind by processes that died
+/// without cleaning up (for example after SIGKILL). A directory is removed
+/// only if nobody holds its owner lock, or, for a directory with no lock
+/// file, if it has not been modified for a minute (so a worker that is
+/// just being created is never removed).
+fn sweep_abandoned(parent: &Path) {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let path = entry.path();
+        let worker_dir = (name.starts_with('w') || name.starts_with('p'))
+            && name[1..].chars().all(|c| c.is_ascii_digit() || c == '-');
+        if !worker_dir || !path.is_dir() {
+            continue;
+        }
+        let abandoned = match fs::File::open(path.join(OWNER_LOCK)) {
+            // Holding the lock proves the owner is gone; it is released
+            // again when the file closes at the end of this arm.
+            Ok(file) => file.try_lock().is_ok(),
+            Err(_) => entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > Duration::from_secs(60)),
+        };
+        if abandoned {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
 }
 
 impl Drop for Worker {
@@ -173,13 +214,25 @@ impl Worker {
     fn new(backend: Arc<dyn Backend>, dir: PathBuf, owns_dir: bool) -> Result<Self> {
         if owns_dir {
             let _ = fs::remove_dir_all(&dir);
+            if let Some(parent) = dir.parent() {
+                sweep_abandoned(parent);
+            }
         }
         fs::create_dir_all(&dir)?;
+        let owner = if owns_dir {
+            let file = fs::File::create(dir.join(OWNER_LOCK))?;
+            file.try_lock()
+                .map_err(|e| Error::Local(format!("lock worker directory: {e}")))?;
+            Some(file)
+        } else {
+            None
+        };
         #[cfg(feature = "replicated-log")]
         if backend.deltas().is_some() {
             fs::create_dir_all(dir.join("hot"))?;
         }
         Ok(Self {
+            _owner: owner,
             owns_dir,
             slots: Mutex::new(HashMap::new()),
             inflight: AtomicUsize::new(0),

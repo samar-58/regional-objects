@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use common::{config, worker, worker_with, Counter, Fault, Faulty};
-use regional_runtime::{Config, Error, Limits, Registry, Runtime};
+use regional_runtime::{Config, Error, Limits, Registry, Runtime, SqliteAuthority};
 use serde_json::{json, Value};
 use tempfile::tempdir;
 
@@ -798,4 +798,37 @@ fn commit_metrics_cover_commands_rejections_and_alarms_across_handlers() {
     assert!(cold_metrics.restored_bytes_total > 0);
     assert_eq!(cold_metrics.snapshot_read_bytes_total, 0);
     assert_eq!(cold_metrics.publish_attempt_bytes_total, 0);
+}
+
+#[test]
+fn abandoned_worker_directories_are_swept_but_live_ones_kept() {
+    let dir = tempdir().unwrap();
+    let local = dir.path().join("cache");
+    let backend = Arc::new(SqliteAuthority::open(&dir.path().join("a.sqlite"), 1).unwrap());
+    let live = Runtime::open_with_backend(backend.clone(), &local, config()).unwrap();
+    live.send("counter/acme/live", "e1", json!({"add": 1}))
+        .unwrap();
+    // A directory left behind by a process killed before cleanup: its
+    // owner lock file exists but nobody holds the lock.
+    let stale = local.join("w999-0-0");
+    std::fs::create_dir_all(&stale).unwrap();
+    std::fs::write(stale.join(".owner"), b"").unwrap();
+    std::fs::write(stale.join("copy.sqlite"), vec![0u8; 4096]).unwrap();
+    let live_dirs = |local: &std::path::Path| {
+        std::fs::read_dir(local)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().join(".owner").exists())
+            .count()
+    };
+    assert_eq!(live_dirs(&local), 2);
+    let second = Runtime::open_with_backend(backend, &local, config()).unwrap();
+    assert!(!stale.exists(), "abandoned directory removed");
+    assert_eq!(
+        live_dirs(&local),
+        2,
+        "both live workers keep their directories"
+    );
+    assert_eq!(live.inspect("counter/acme/live").unwrap().unwrap()["n"], 1);
+    drop(second);
 }
