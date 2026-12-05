@@ -18,8 +18,7 @@
 //! process does not own takes ownership.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{mpsc, Arc, Mutex, MutexGuard};
-use std::thread;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use regional_log::{
@@ -79,7 +78,6 @@ impl Owned {
 }
 
 type Slot = Arc<Mutex<Option<Owned>>>;
-type ReplicaCall<T> = Arc<dyn Fn(&dyn Replica) -> Result<T, ReplicaError> + Send + Sync>;
 
 pub struct LogBackend {
     epochs: Arc<dyn Backend>,
@@ -226,38 +224,19 @@ impl LogBackend {
         Ok(f(guard.as_ref()))
     }
 
-    /// Run `f` on every replica in parallel. Returns the successful answers
-    /// once all have replied, or a majority has replied and a short grace
-    /// period has passed, or the timeout expires.
-    fn fan_out<T: Send + 'static>(&self, f: ReplicaCall<T>) -> Vec<T> {
-        let n = self.replicas.len();
-        let need = quorum(n);
-        let (tx, rx) = mpsc::channel();
-        for r in &self.replicas {
-            let (r, f, tx) = (Arc::clone(r), Arc::clone(&f), tx.clone());
-            let _ = thread::Builder::new()
-                .name("regional-log-hints".into())
-                .spawn(move || {
-                    let _ = tx.send(f(r.as_ref()));
-                });
-        }
-        drop(tx);
-        let mut deadline = Instant::now() + self.timeout;
-        let mut ok = Vec::new();
-        for _ in 0..n {
-            let wait = deadline.saturating_duration_since(Instant::now());
-            match rx.recv_timeout(wait) {
-                Ok(Ok(v)) => {
-                    ok.push(v);
-                    if ok.len() == need {
-                        deadline = deadline.min(Instant::now() + HINT_GRACE);
-                    }
-                }
-                Ok(Err(_)) => {}
-                Err(_) => break,
-            }
-        }
-        ok
+    /// Run `f` on every replica through the shared dispatcher. Returns the
+    /// successful answers once all have replied, or a majority has replied
+    /// and a short grace period has passed, or the timeout expires.
+    fn fan_out<T: Send + 'static>(
+        &self,
+        f: impl Fn(&dyn Replica) -> Result<T, ReplicaError> + Send + Sync + 'static,
+    ) -> Vec<T> {
+        let need = quorum(self.replicas.len());
+        let deadline = Instant::now() + self.timeout;
+        regional_log::fan_out_with_grace(&self.replicas, f, deadline, need, HINT_GRACE)
+            .into_iter()
+            .filter_map(|(_, result)| result.ok())
+            .collect()
     }
 }
 
@@ -416,7 +395,7 @@ impl Backend for LogBackend {
 
     fn due_keys(&self, now: i64) -> BackendResult<Vec<String>> {
         let need = quorum(self.replicas.len());
-        let lists = self.fan_out(Arc::new(move |r: &dyn Replica| r.due(now, MAX_DUE_HINTS)));
+        let lists = self.fan_out(move |r: &dyn Replica| r.due(now, MAX_DUE_HINTS));
         if lists.len() < need {
             return Err(BackendError::Unavailable(format!(
                 "due hints from {} of {} replicas",
@@ -441,7 +420,7 @@ impl Backend for LogBackend {
         let keys = Arc::new(keys);
         let asked = Arc::clone(&keys);
         let answers: Vec<Vec<Option<KeyHint>>> = self
-            .fan_out(Arc::new(move |r: &dyn Replica| r.hints(&asked)))
+            .fan_out(move |r: &dyn Replica| r.hints(&asked))
             .into_iter()
             .filter(|a| a.len() == keys.len())
             .collect();
