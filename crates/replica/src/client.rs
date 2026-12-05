@@ -4,7 +4,8 @@
 use std::time::Duration;
 
 use regional_log::{
-    AppendReply, AppendRequest, Epoch, KeyHint, Replica, ReplicaError, SealReply, Seq, Stored,
+    AppendReply, AppendRequest, Base, Epoch, InstallReply, InstallRequest, KeyHint, Replica,
+    ReplicaError, SealReply, Seq, Stored,
 };
 use reqwest::{
     blocking::Client,
@@ -26,6 +27,8 @@ pub struct HttpReplica {
     client: Client,
     seal_url: String,
     append_url: String,
+    install_url: String,
+    base_url: String,
     read_url: String,
     due_url: String,
     hints_url: String,
@@ -74,6 +77,8 @@ impl HttpReplica {
             client,
             seal_url: format!("{base}/v1/seal"),
             append_url: format!("{base}/v1/append"),
+            install_url: format!("{base}/v1/install"),
+            base_url: format!("{base}/v1/base"),
             read_url: format!("{base}/v1/read"),
             due_url: format!("{base}/v1/due"),
             hints_url: format!("{base}/v1/hints"),
@@ -130,6 +135,26 @@ impl Replica for HttpReplica {
         let resp = self.post(&self.append_url, body)?;
         wire::decode_append_reply(&resp)
             .map_err(|e| ReplicaError::Unavailable(format!("malformed append reply: {e}")))
+    }
+
+    fn install(&self, key: &str, req: &InstallRequest) -> Result<InstallReply, ReplicaError> {
+        let body =
+            wire::encode_install_req(key, req).map_err(|e| ReplicaError::Invalid(e.to_string()))?;
+        let resp = self.post(&self.install_url, body)?;
+        wire::decode_install_reply(&resp)
+            .map_err(|e| ReplicaError::Unavailable(format!("malformed install reply: {e}")))
+    }
+
+    fn base(&self, key: &str) -> Result<Option<Base>, ReplicaError> {
+        let body = wire::encode_base_req(key).map_err(|e| ReplicaError::Invalid(e.to_string()))?;
+        let resp = self.post(&self.base_url, body)?;
+        let base = wire::decode_base_reply(&resp)
+            .map_err(|e| ReplicaError::Unavailable(format!("malformed base reply: {e}")))?;
+        if let Some(b) = &base {
+            b.verify()
+                .map_err(|e| ReplicaError::Unavailable(format!("corrupt base reply: {e}")))?;
+        }
+        Ok(base)
     }
 
     fn read(&self, key: &str, from: Seq, max: usize) -> Result<Vec<Stored>, ReplicaError> {

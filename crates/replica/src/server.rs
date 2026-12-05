@@ -25,7 +25,8 @@ use tokio::net::TcpListener;
 use crate::sqlite::SqliteReplica;
 use crate::wire;
 
-/// Maximum accepted HTTP request body size (32 MiB).
+/// Maximum accepted HTTP request body size (32 MiB; accommodates a 16 MiB base
+/// image plus framing metadata).
 pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum accepted HTTP request body size for `/v1/hints` (4 MiB).
 pub const MAX_HINTS_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -62,6 +63,8 @@ fn router_with_drain(
     Ok(Router::new()
         .route("/v1/seal", post(handle_seal))
         .route("/v1/append", post(handle_append))
+        .route("/v1/install", post(handle_install))
+        .route("/v1/base", post(handle_base))
         .route("/v1/read", post(handle_read))
         .route("/v1/due", post(handle_due))
         .route(
@@ -172,6 +175,38 @@ async fn handle_append(State(state): State<Arc<ServerState>>, body: Bytes) -> Re
     match state.replica.append_async(key, req).await {
         Ok(reply) => ok_binary(wire::encode_append_reply(&reply)),
         Err(e) => err_response(e),
+    }
+}
+
+async fn handle_install(State(state): State<Arc<ServerState>>, body: Bytes) -> Response {
+    let (key, req) = match wire::decode_install_req(&body) {
+        Ok(parsed) => parsed,
+        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
+    match state.replica.install_async(key, req).await {
+        Ok(reply) => ok_binary(wire::encode_install_reply(&reply)),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn handle_base(State(state): State<Arc<ServerState>>, body: Bytes) -> Response {
+    let key = match wire::decode_base_req(&body) {
+        Ok(parsed) => parsed,
+        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
+    let replica = Arc::clone(&state.replica);
+    let result = tokio::task::spawn_blocking(move || replica.base(&key)).await;
+    match result {
+        Ok(Ok(base)) => match wire::encode_base_reply(base.as_ref()) {
+            Ok(encoded) => ok_binary(encoded),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        },
+        Ok(Err(e)) => err_response(e),
+        Err(e) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("base task failed: {e}"),
+        )
+            .into_response(),
     }
 }
 

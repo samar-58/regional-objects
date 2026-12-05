@@ -6,7 +6,8 @@ use std::thread;
 use std::time::Duration;
 
 use regional_log::{
-    last_turn_due, AppendReply, AppendRequest, Entry, Epoch, Hash, KeyHint, Leader, LeaderError,
+    apply_delta, chain, fold_base, last_turn_due, materialize, AppendReply, AppendRequest, Base,
+    Entry, Epoch, Hash, InstallReply, InstallRequest, KeyHint, Leader, LeaderError, LogPos,
     MemReplica, PageDelta, Payload, Replica, ReplicaError, SealReply, Seq, Stored,
 };
 use regional_replica::{server, wire, HttpReplica, SqliteConfig, SqliteReplica};
@@ -70,6 +71,16 @@ impl<R: Replica> Replica for ToggleReplica<R> {
         self.check_up()?;
         self.inner.hints(keys)
     }
+
+    fn install(&self, key: &str, req: &InstallRequest) -> Result<InstallReply, ReplicaError> {
+        self.check_up()?;
+        self.inner.install(key, req)
+    }
+
+    fn base(&self, key: &str) -> Result<Option<Base>, ReplicaError> {
+        self.check_up()?;
+        self.inner.base(key)
+    }
 }
 
 /// Manages an in-process axum replica server on a background Tokio runtime so
@@ -82,7 +93,18 @@ struct TestServer {
 
 impl TestServer {
     fn start(rt: &Runtime, db_path: &Path, bind_addr: SocketAddr, token: &str) -> Self {
-        let replica = Arc::new(SqliteReplica::open(db_path).expect("open sqlite replica"));
+        Self::start_with_config(rt, db_path, bind_addr, token, SqliteConfig::default())
+    }
+
+    fn start_with_config(
+        rt: &Runtime,
+        db_path: &Path,
+        bind_addr: SocketAddr,
+        token: &str,
+        cfg: SqliteConfig,
+    ) -> Self {
+        let replica =
+            Arc::new(SqliteReplica::open_with(db_path, cfg).expect("open sqlite replica"));
         let token = token.to_owned();
         let (addr_tx, addr_rx) = std::sync::mpsc::channel();
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -192,11 +214,21 @@ fn turn_tags(log: &[Stored]) -> Vec<u8> {
 }
 
 fn append_req(leader: Epoch, prev: Option<&Stored>, entries: Vec<Entry>) -> AppendRequest {
+    append_req_commit(leader, prev, entries, 0)
+}
+
+fn append_req_commit(
+    leader: Epoch,
+    prev: Option<&Stored>,
+    entries: Vec<Entry>,
+    commit: Seq,
+) -> AppendRequest {
     AppendRequest {
         leader_epoch: leader,
         prev_seq: prev.map_or(0, |s| s.entry.seq),
         prev_hash: prev.map_or(Hash::GENESIS, |s| s.hash),
         entries,
+        commit,
     }
 }
 
@@ -583,7 +615,8 @@ fn http_auth_and_error_mapping() {
         good.seal("k", 1).unwrap(),
         SealReply::Sealed {
             promised: 1,
-            last: None
+            last: None,
+            base: None,
         }
     ));
 
@@ -706,6 +739,7 @@ fn group_commit_tx_failure_evicts_cache_and_replies_unavailable() {
         SealReply::Sealed {
             promised: 2,
             last: Some(a1.pos()),
+            base: None,
         }
     );
     assert_eq!(replica.read("a", 1, 10).unwrap().len(), 1);
@@ -756,6 +790,7 @@ fn group_commit_tx_failure_evicts_cache_and_replies_unavailable() {
             SealReply::Sealed {
                 promised: 3,
                 last: Some(a1.pos()),
+                base: None,
             }
         );
         assert_eq!(replica.read("a", 1, 10).unwrap().len(), 1);
@@ -870,7 +905,8 @@ fn group_commit_same_key_in_single_batch() {
         highest.1,
         SealReply::Sealed {
             promised: n as u64,
-            last: None
+            last: None,
+            base: None,
         }
     );
     for (e, reply) in &results {
@@ -1403,4 +1439,597 @@ fn hints_reflects_only_committed_state_on_batch_rollback() {
 
     // hints must still reflect only the committed seq 1 / due 100 state.
     assert_eq!(replica.hints(&["k".into()]).unwrap(), committed);
+}
+
+// ============================================================================
+// Compaction, bases, and install conformance (SqliteReplica & HttpReplica)
+// ============================================================================
+
+fn build_stored_chain(entries: &[Entry]) -> Vec<Stored> {
+    let mut out = Vec::with_capacity(entries.len());
+    let mut prev = Hash::GENESIS;
+    for e in entries {
+        let h = chain(&prev, e);
+        prev = h;
+        out.push(Stored {
+            entry: e.clone(),
+            hash: h,
+        });
+    }
+    out
+}
+
+fn turn_entry_page(
+    seq: Seq,
+    epoch: Epoch,
+    pgno: u32,
+    db_pages: u32,
+    tag: u8,
+    due: Option<i64>,
+) -> Entry {
+    Entry {
+        seq,
+        epoch,
+        payload: Payload::Turn {
+            due,
+            delta: PageDelta {
+                page_size: 512,
+                db_pages,
+                pages: vec![(pgno, vec![tag; 512])],
+            },
+        },
+    }
+}
+
+fn run_base_and_install_conformance<R: Replica>(make: impl Fn(&str, u64, usize) -> R) {
+    // 1. Entry-threshold compaction, read("compacted"), seal base, hints, due, and truncation fallback.
+    {
+        let r = make("compact-entries", 4, 0);
+        let entries = vec![
+            start_entry(1, 1),
+            turn_entry_page(2, 1, 1, 2, 0x11, Some(100)),
+            turn_entry_page(3, 1, 2, 2, 0x22, Some(200)),
+            start_entry(4, 1),
+            turn_entry_page(5, 1, 1, 2, 0x33, None), // clears due
+            start_entry(6, 1),
+        ];
+        let stored = build_stored_chain(&entries);
+
+        // Append seq 1..=5 with commit = 4 -> compacts 1..=4 into base, leaves seq 5 in tail.
+        assert_eq!(
+            r.append("k", &append_req_commit(1, None, entries[..5].to_vec(), 4))
+                .unwrap(),
+            AppendReply::Ok { matched: 5 }
+        );
+        let base = r.base("k").unwrap().expect("compacted base present");
+        base.verify().unwrap();
+        assert_eq!(base.pos, stored[3].pos());
+        assert_eq!(base.turns, 2);
+        assert_eq!(base.due, Some(200));
+        assert_eq!(base.image, materialize(&entries[..4]).unwrap());
+
+        // Reading compacted seqs fails with Invalid("compacted"); tail read succeeds.
+        assert_eq!(
+            r.read("k", 1, 10),
+            Err(ReplicaError::Invalid("compacted".into()))
+        );
+        assert_eq!(
+            r.read("k", 4, 10),
+            Err(ReplicaError::Invalid("compacted".into()))
+        );
+        assert_eq!(r.read("k", 5, 10).unwrap(), vec![stored[4].clone()]);
+
+        // Seal reports both last and base.
+        assert_eq!(
+            r.seal("k", 1).unwrap(),
+            SealReply::Sealed {
+                promised: 1,
+                last: Some(stored[4].pos()),
+                base: Some(base.pos),
+            }
+        );
+
+        // Seq 5 cleared due to None, so due() and hints() report None.
+        assert!(r.due(i64::MAX, 10).unwrap().is_empty());
+        assert_eq!(
+            r.hints(&["k".into()]).unwrap(),
+            vec![Some(KeyHint {
+                last: stored[4].pos(),
+                due: None,
+            })]
+        );
+
+        // Now a newer epoch truncates seq 5 and replaces it with EpochStart at seq 5.
+        // Due must fall back to base.due (Some(200))!
+        let ep2_start = start_entry(5, 2);
+        assert_eq!(
+            r.append(
+                "k",
+                &append_req_commit(2, Some(&stored[3]), vec![ep2_start.clone()], 4)
+            )
+            .unwrap(),
+            AppendReply::Ok { matched: 5 }
+        );
+        assert_eq!(r.due(250, 10).unwrap(), vec![("k".into(), 200)]);
+        let new_last = LogPos {
+            seq: 5,
+            epoch: 2,
+            hash: chain(&stored[3].hash, &ep2_start),
+        };
+        assert_eq!(
+            r.hints(&["k".into()]).unwrap(),
+            vec![Some(KeyHint {
+                last: new_last,
+                due: Some(200),
+            })]
+        );
+
+        // Overlapping append with prev_seq < base.seq skips <= base.seq and appends seq 6.
+        let ep2_6 = turn_entry_page(6, 2, 2, 2, 0x44, Some(500));
+        let overlap_entries = vec![
+            entries[1].clone(),
+            entries[2].clone(),
+            entries[3].clone(),
+            ep2_start,
+            ep2_6.clone(),
+        ];
+        assert_eq!(
+            r.append(
+                "k",
+                &append_req_commit(2, Some(&stored[0]), overlap_entries, 4)
+            )
+            .unwrap(),
+            AppendReply::Ok { matched: 6 }
+        );
+        assert_eq!(r.due(600, 10).unwrap(), vec![("k".into(), 500)]);
+    }
+
+    // 2. Byte-threshold compaction.
+    {
+        let r = make("compact-bytes", 0, 1024);
+        let entries = vec![
+            start_entry(1, 1),
+            turn_entry_page(2, 1, 1, 2, 0xAA, Some(10)),
+            turn_entry_page(3, 1, 2, 2, 0xBB, Some(20)),
+        ];
+        assert_eq!(
+            r.append("k", &append_req_commit(1, None, entries.clone(), 3))
+                .unwrap(),
+            AppendReply::Ok { matched: 3 }
+        );
+        let base = r.base("k").unwrap().expect("compacted by byte threshold");
+        assert_eq!(base.pos.seq, 3);
+        assert_eq!(base.turns, 2);
+        assert_eq!(base.due, Some(20));
+        assert_eq!(base.image, materialize(&entries).unwrap());
+        assert!(r.read("k", 4, 10).unwrap().is_empty());
+        assert_eq!(r.due(30, 10).unwrap(), vec![("k".into(), 20)]);
+        assert_eq!(
+            r.hints(&["k".into()]).unwrap(),
+            vec![Some(KeyHint {
+                last: base.pos,
+                due: Some(20),
+            })]
+        );
+    }
+
+    // 3. Install cases: bad digest, fenced, AdvanceBase keeping tail, Noop when base >= incoming, ReplaceAll.
+    {
+        let r = make("install", 0, 0);
+        let entries = vec![
+            start_entry(1, 1),
+            turn_entry_page(2, 1, 1, 2, 1, Some(10)),
+            turn_entry_page(3, 1, 2, 2, 2, Some(20)),
+            turn_entry_page(4, 2, 1, 2, 3, Some(30)),
+            start_entry(5, 2),
+        ];
+        let stored = build_stored_chain(&entries);
+        let base2 = fold_base(None, &stored[..2]).unwrap();
+        let base3 = fold_base(None, &stored[..3]).unwrap();
+
+        // Populate seq 1..=5.
+        r.append("k", &append_req(2, None, entries.clone()))
+            .unwrap();
+
+        // Bad digest -> Invalid.
+        let mut bad = base3.clone();
+        bad.digest.0[0] ^= 1;
+        assert!(matches!(
+            r.install(
+                "k",
+                &InstallRequest {
+                    leader_epoch: 3,
+                    base: bad,
+                }
+            ),
+            Err(ReplicaError::Invalid(_))
+        ));
+
+        // Fenced -> Fenced, changes nothing.
+        assert_eq!(
+            r.install(
+                "k",
+                &InstallRequest {
+                    leader_epoch: 1,
+                    base: base3.clone(),
+                }
+            )
+            .unwrap(),
+            InstallReply::Fenced { promised: 2 }
+        );
+        assert!(r.base("k").unwrap().is_none());
+
+        // AdvanceBase at seq 3 keeps tail [4, 5] and due Some(30).
+        assert_eq!(
+            r.install(
+                "k",
+                &InstallRequest {
+                    leader_epoch: 3,
+                    base: base3.clone(),
+                }
+            )
+            .unwrap(),
+            InstallReply::Ok { matched: 3 }
+        );
+        assert_eq!(r.base("k").unwrap(), Some(base3.clone()));
+        assert_eq!(r.read("k", 4, 10).unwrap(), stored[3..].to_vec());
+        assert_eq!(r.due(50, 10).unwrap(), vec![("k".into(), 30)]);
+
+        // Older base2 -> Noop (keeps base3 and tail).
+        assert_eq!(
+            r.install(
+                "k",
+                &InstallRequest {
+                    leader_epoch: 4,
+                    base: base2,
+                }
+            )
+            .unwrap(),
+            InstallReply::Ok { matched: 2 }
+        );
+        assert_eq!(r.base("k").unwrap(), Some(base3.clone()));
+        assert_eq!(r.read("k", 4, 10).unwrap(), stored[3..].to_vec());
+
+        // ReplaceAll on a conflicting key replaces everything and updates due/hints.
+        r.append(
+            "conflict",
+            &append_req(
+                1,
+                None,
+                vec![start_entry(1, 1), turn_entry(2, 1, 9, Some(999))],
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            r.install(
+                "conflict",
+                &InstallRequest {
+                    leader_epoch: 2,
+                    base: base3.clone(),
+                }
+            )
+            .unwrap(),
+            InstallReply::Ok { matched: 3 }
+        );
+        assert_eq!(r.base("conflict").unwrap(), Some(base3.clone()));
+        assert!(r.read("conflict", 4, 10).unwrap().is_empty());
+        assert_eq!(
+            r.hints(&["conflict".into()]).unwrap(),
+            vec![Some(KeyHint {
+                last: base3.pos,
+                due: Some(20),
+            })]
+        );
+        assert_eq!(r.due(25, 10).unwrap(), vec![("conflict".into(), 20)]);
+    }
+}
+
+#[test]
+fn sqlite_base_and_install_conformance() {
+    let dir = TempDir::new().unwrap();
+    run_base_and_install_conformance(|name, ce, cb| {
+        let cfg = SqliteConfig {
+            compact_entries: ce,
+            compact_bytes: cb,
+            ..SqliteConfig::default()
+        };
+        SqliteReplica::open_with(dir.path().join(format!("{name}.sqlite")), cfg).unwrap()
+    });
+}
+
+#[test]
+fn http_base_and_install_conformance() {
+    let dir = TempDir::new().unwrap();
+    let rt = bg_runtime();
+    let mut servers = Vec::new();
+    let servers_ref = std::cell::RefCell::new(&mut servers);
+    run_base_and_install_conformance(|name, ce, cb| {
+        let cfg = SqliteConfig {
+            compact_entries: ce,
+            compact_bytes: cb,
+            ..SqliteConfig::default()
+        };
+        let srv = TestServer::start_with_config(
+            &rt,
+            &dir.path().join(format!("{name}.sqlite")),
+            "127.0.0.1:0".parse().unwrap(),
+            TEST_TOKEN,
+            cfg,
+        );
+        let client = HttpReplica::new(&srv.url(), TEST_TOKEN).unwrap();
+        servers_ref.borrow_mut().push(srv);
+        client
+    });
+    for srv in servers {
+        srv.stop();
+    }
+}
+
+#[test]
+fn sqlite_compaction_and_install_survive_reopen_and_rollback_atomically() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("reopen-compact.sqlite");
+    let cfg = SqliteConfig {
+        compact_entries: 4,
+        compact_bytes: 0,
+        ..SqliteConfig::default()
+    };
+
+    let entries: Vec<Entry> = (1..=10u64)
+        .map(|seq| {
+            if seq == 1 {
+                start_entry(1, 1)
+            } else {
+                turn_entry_page(
+                    seq,
+                    1,
+                    ((seq % 3) + 1) as u32,
+                    3,
+                    seq as u8,
+                    Some(seq as i64 * 10),
+                )
+            }
+        })
+        .collect();
+    let stored = build_stored_chain(&entries);
+
+    {
+        let r = SqliteReplica::open_with(&db_path, cfg.clone()).unwrap();
+        // Append 1..=6 with commit = 5 -> compacts 1..=5, tail = [6].
+        assert_eq!(
+            r.append("k", &append_req_commit(1, None, entries[..6].to_vec(), 5))
+                .unwrap(),
+            AppendReply::Ok { matched: 6 }
+        );
+        assert_eq!(r.base("k").unwrap().unwrap().pos, stored[4].pos());
+        assert_eq!(r.read("k", 6, 10).unwrap(), vec![stored[5].clone()]);
+
+        // Inject trigger on `bases` UPDATE so appending 7..=10 with commit=9
+        // fails during compaction and rolls back BOTH the append and compaction!
+        let admin = rusqlite::Connection::open(&db_path).unwrap();
+        admin
+            .execute_batch(
+                "CREATE TRIGGER fail_base_update BEFORE UPDATE ON bases \
+                 WHEN NEW.key = 'k' \
+                 BEGIN SELECT RAISE(ABORT, 'injected compact failure'); END;",
+            )
+            .unwrap();
+        let err = r.append(
+            "k",
+            &append_req_commit(2, Some(&stored[5]), entries[6..].to_vec(), 9),
+        );
+        assert!(matches!(err, Err(ReplicaError::Unavailable(_))));
+        admin
+            .execute_batch("DROP TRIGGER fail_base_update;")
+            .unwrap();
+
+        // Both promise=2, entries 7..=10, and compaction were rolled back.
+        assert_eq!(r.base("k").unwrap().unwrap().pos, stored[4].pos());
+        assert_eq!(r.read("k", 6, 10).unwrap(), vec![stored[5].clone()]);
+        assert_eq!(
+            r.seal("k", 1).unwrap(),
+            SealReply::Sealed {
+                promised: 1,
+                last: Some(stored[5].pos()),
+                base: Some(stored[4].pos()),
+            }
+        );
+    }
+
+    // Reopen from disk and verify base + tail + hints + due survive, and further
+    // appends compact cleanly across reopen.
+    let reopened = SqliteReplica::open_with(&db_path, cfg).unwrap();
+    let b1 = reopened.base("k").unwrap().expect("base survived reopen");
+    assert_eq!(b1.pos, stored[4].pos());
+    assert_eq!(b1.image, materialize(&entries[..5]).unwrap());
+    assert_eq!(reopened.read("k", 6, 10).unwrap(), vec![stored[5].clone()]);
+    assert_eq!(
+        reopened.read("k", 5, 10),
+        Err(ReplicaError::Invalid("compacted".into()))
+    );
+    assert_eq!(reopened.due(100, 10).unwrap(), vec![("k".into(), 60)]);
+
+    // Now append 7..=10 with commit=9 -> compacts 6..=9 into base!
+    assert_eq!(
+        reopened
+            .append(
+                "k",
+                &append_req_commit(1, Some(&stored[5]), entries[6..].to_vec(), 9)
+            )
+            .unwrap(),
+        AppendReply::Ok { matched: 10 }
+    );
+    let b2 = reopened.base("k").unwrap().expect("second compaction");
+    assert_eq!(b2.pos, stored[8].pos());
+    assert_eq!(b2.turns, 8);
+    assert_eq!(b2.due, Some(90));
+    assert_eq!(b2.image, materialize(&entries[..9]).unwrap());
+    assert_eq!(reopened.read("k", 10, 10).unwrap(), vec![stored[9].clone()]);
+    assert_eq!(reopened.due(200, 10).unwrap(), vec![("k".into(), 100)]);
+}
+
+#[test]
+fn sqlite_rejects_old_format_version_2() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("old-v2.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE entries (key TEXT, seq INTEGER, epoch INTEGER, hash BLOB, body BLOB);
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+    }
+    let err = SqliteReplica::open(&db_path)
+        .err()
+        .expect("v2 db must be rejected");
+    assert!(err.to_string().contains("format 2"));
+}
+
+#[test]
+fn http_cluster_compaction_install_catchup_and_reopen() {
+    let dir = TempDir::new().unwrap();
+    let rt = bg_runtime();
+    let paths: Vec<PathBuf> = (0..3)
+        .map(|i| dir.path().join(format!("http-compact-{i}.sqlite")))
+        .collect();
+    let cfg = SqliteConfig {
+        compact_entries: 4,
+        compact_bytes: 0,
+        ..SqliteConfig::default()
+    };
+
+    let mut servers: Vec<Option<TestServer>> = paths
+        .iter()
+        .map(|p| {
+            Some(TestServer::start_with_config(
+                &rt,
+                p,
+                "127.0.0.1:0".parse().unwrap(),
+                TEST_TOKEN,
+                cfg.clone(),
+            ))
+        })
+        .collect();
+    let addrs: Vec<SocketAddr> = servers.iter().map(|s| s.as_ref().unwrap().addr).collect();
+    let clients: Vec<HttpReplica> = addrs
+        .iter()
+        .map(|a| HttpReplica::new(&format!("http://{a}"), TEST_TOKEN).unwrap())
+        .collect();
+    let reps: Vec<Arc<dyn Replica>> = clients
+        .iter()
+        .map(|c| Arc::new(c.clone()) as Arc<dyn Replica>)
+        .collect();
+
+    // Stop replica 2 so it misses 30 turns while replicas 0 & 1 compact repeatedly.
+    servers[2].take().unwrap().stop();
+
+    let mut leader = Leader::recover("obj/http-compact", 1, reps.clone())
+        .unwrap()
+        .with_retain_window(8);
+    let mut expected_image = Vec::new();
+    for i in 1..=30u32 {
+        let payload = Payload::Turn {
+            due: Some(i as i64 * 100),
+            delta: PageDelta {
+                page_size: 512,
+                db_pages: 4,
+                pages: vec![((i % 4) + 1, vec![(i * 13) as u8; 512])],
+            },
+        };
+        if let Payload::Turn { delta, .. } = &payload {
+            apply_delta(&mut expected_image, delta).unwrap();
+        }
+        leader.append(payload).unwrap();
+    }
+    assert!(leader.log().len() <= 8);
+    assert!(clients[0].base("obj/http-compact").unwrap().is_some());
+
+    // Restart all 3 HTTP servers on their same addresses & SQLite files!
+    for slot in &mut servers {
+        if let Some(srv) = slot.take() {
+            srv.stop();
+        }
+    }
+    for i in 0..3 {
+        servers[i] = Some(TestServer::start_with_config(
+            &rt,
+            &paths[i],
+            addrs[i],
+            TEST_TOKEN,
+            cfg.clone(),
+        ));
+    }
+
+    // Now stop replica 0 so replica 2 MUST catch up via HTTP /v1/base + /v1/install + /v1/append.
+    servers[0].take().unwrap().stop();
+    let final_payload = Payload::Turn {
+        due: Some(99999),
+        delta: PageDelta {
+            page_size: 512,
+            db_pages: 4,
+            pages: vec![(3, vec![0xEE; 512])],
+        },
+    };
+    if let Payload::Turn { delta, .. } = &final_payload {
+        apply_delta(&mut expected_image, delta).unwrap();
+    }
+    leader.append(final_payload).unwrap();
+    assert!(
+        clients[2].base("obj/http-compact").unwrap().is_some(),
+        "lagging HTTP replica must have installed a base"
+    );
+
+    // Recover fresh epoch 2 leader over HTTP and verify exact materialized image.
+    let mut recovered = Leader::recover("obj/http-compact", 2, reps).unwrap();
+    let mut img = recovered.take_base_image().unwrap_or_default();
+    for s in recovered.log() {
+        if let Payload::Turn { delta, .. } = &s.entry.payload {
+            apply_delta(&mut img, delta).unwrap();
+        }
+    }
+    assert_eq!(img, expected_image);
+
+    // Verify server rejects old RLW1 wire payloads with 400 Bad Request, and
+    // accepts a large (2 MiB) base image over /v1/install & /v1/base.
+    let raw = reqwest::blocking::Client::new();
+    let auth = format!("Bearer {TEST_TOKEN}");
+    let mut old_seal = wire::encode_seal_req("k", 1).unwrap();
+    old_seal[..4].copy_from_slice(b"RLW1");
+    let resp = raw
+        .post(format!("http://{}/v1/seal", addrs[1]))
+        .header("Authorization", &auth)
+        .header("Content-Type", "application/octet-stream")
+        .body(old_seal)
+        .send()
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let big_base = Base::new(
+        LogPos {
+            seq: 1,
+            epoch: 1,
+            hash: Hash([0x5A; 32]),
+        },
+        1,
+        Some(42),
+        vec![0x7C; 2 * 1024 * 1024],
+    );
+    assert_eq!(
+        clients[1]
+            .install(
+                "obj/big-base",
+                &InstallRequest {
+                    leader_epoch: 1,
+                    base: big_base.clone(),
+                }
+            )
+            .unwrap(),
+        InstallReply::Ok { matched: 1 }
+    );
+    assert_eq!(clients[1].base("obj/big-base").unwrap(), Some(big_base));
+
+    for srv in servers.into_iter().flatten() {
+        srv.stop();
+    }
 }

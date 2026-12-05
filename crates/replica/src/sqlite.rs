@@ -1,5 +1,5 @@
-//! Durable SQLite-backed [`Replica`] with single-writer group commit and
-//! separate read connections.
+//! Durable SQLite-backed [`Replica`] with single-writer group commit, atomic
+//! log compaction into durable bases, and separate read connections.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -9,8 +9,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use regional_log::{
-    plan_append, plan_seal, AppendReply, AppendRequest, Entry, Epoch, Hash, KeyHint, KeyMeta,
-    LogPos, Payload, Replica, ReplicaError, SealReply, Seq, Stored,
+    fold_base, plan_append, plan_install, plan_seal, stored_delta_bytes, AppendReply,
+    AppendRequest, Base, Entry, Epoch, Hash, InstallAction, InstallPlan, InstallReply,
+    InstallRequest, KeyHint, KeyMeta, LogPos, Payload, Replica, ReplicaError, SealReply, Seq,
+    Stored, DEFAULT_COMPACT_BYTES, DEFAULT_COMPACT_ENTRIES,
 };
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use tokio::sync::oneshot;
@@ -35,6 +37,12 @@ pub struct SqliteConfig {
     pub max_read_conns: usize,
     /// SQLite busy timeout applied to writer and reader connections.
     pub busy_timeout: Duration,
+    /// Compactable tail entry count that triggers folding into a durable base.
+    /// `0` disables the entry-count trigger.
+    pub compact_entries: u64,
+    /// Compactable tail delta bytes that trigger folding into a durable base.
+    /// `0` disables the byte-size trigger.
+    pub compact_bytes: usize,
 }
 
 impl Default for SqliteConfig {
@@ -45,6 +53,8 @@ impl Default for SqliteConfig {
             idle_linger: DEFAULT_IDLE_LINGER,
             max_read_conns: DEFAULT_MAX_READ_CONNS,
             busy_timeout: DEFAULT_BUSY_TIMEOUT,
+            compact_entries: DEFAULT_COMPACT_ENTRIES,
+            compact_bytes: DEFAULT_COMPACT_BYTES,
         }
     }
 }
@@ -78,6 +88,11 @@ enum WriteCmd {
         req: AppendRequest,
         reply: ReplyTx<Result<AppendReply, ReplicaError>>,
     },
+    Install {
+        key: String,
+        req: InstallRequest,
+        reply: ReplyTx<Result<InstallReply, ReplicaError>>,
+    },
 }
 
 impl WriteCmd {
@@ -85,6 +100,7 @@ impl WriteCmd {
         match self {
             WriteCmd::Seal { reply, .. } => reply.send(Err(ReplicaError::Unavailable(msg))),
             WriteCmd::Append { reply, .. } => reply.send(Err(ReplicaError::Unavailable(msg))),
+            WriteCmd::Install { reply, .. } => reply.send(Err(ReplicaError::Unavailable(msg))),
         }
     }
 }
@@ -98,6 +114,10 @@ enum PendingReply {
         tx: ReplyTx<Result<AppendReply, ReplicaError>>,
         res: Result<AppendReply, ReplicaError>,
     },
+    Install {
+        tx: ReplyTx<Result<InstallReply, ReplicaError>>,
+        res: Result<InstallReply, ReplicaError>,
+    },
 }
 
 impl PendingReply {
@@ -105,6 +125,7 @@ impl PendingReply {
         match self {
             PendingReply::Seal { tx, res } => tx.send(res),
             PendingReply::Append { tx, res } => tx.send(res),
+            PendingReply::Install { tx, res } => tx.send(res),
         }
     }
 
@@ -112,6 +133,7 @@ impl PendingReply {
         match self {
             PendingReply::Seal { tx, .. } => tx.send(Err(ReplicaError::Unavailable(msg))),
             PendingReply::Append { tx, .. } => tx.send(Err(ReplicaError::Unavailable(msg))),
+            PendingReply::Install { tx, .. } => tx.send(Err(ReplicaError::Unavailable(msg))),
         }
     }
 }
@@ -183,10 +205,12 @@ impl Drop for PooledConn<'_> {
 /// Durable replica backed by a single SQLite database file in WAL mode with
 /// `synchronous = FULL`.
 ///
-/// All mutating requests (`seal`, `append`) flow through a dedicated writer
-/// thread that group-commits batches in a single transaction (one fsync per
-/// batch). Read requests (`read`, `due`, `hints`) use a separate pool of
-/// query-only connections and never block the writer.
+/// All mutating requests (`seal`, `append`, `install`) flow through a
+/// dedicated writer thread that group-commits batches in a single transaction
+/// (one fsync per batch). Compaction runs inside the same transaction as the
+/// append that crossed the threshold. Read requests (`read`, `base`, `due`,
+/// `hints`) use a separate pool of query-only connections and never block the
+/// writer.
 pub struct SqliteReplica {
     tx: Option<mpsc::SyncSender<WriteCmd>>,
     writer: Option<JoinHandle<()>>,
@@ -256,6 +280,24 @@ impl SqliteReplica {
             .map_err(|_| ReplicaError::Unavailable("writer thread stopped".into()))?
     }
 
+    /// Async install for callers on a Tokio runtime (waits on the writer
+    /// thread's group commit without consuming a blocking thread).
+    pub async fn install_async(
+        &self,
+        key: String,
+        req: InstallRequest,
+    ) -> Result<InstallReply, ReplicaError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.try_enqueue(WriteCmd::Install {
+            key,
+            req,
+            reply: ReplyTx::Async(reply_tx),
+        })?;
+        reply_rx
+            .await
+            .map_err(|_| ReplicaError::Unavailable("writer thread stopped".into()))?
+    }
+
     fn enqueue_blocking(&self, cmd: WriteCmd) -> Result<(), ReplicaError> {
         let Some(tx) = &self.tx else {
             return Err(ReplicaError::Unavailable("replica closed".into()));
@@ -314,64 +356,112 @@ impl Replica for SqliteReplica {
             .map_err(|_| ReplicaError::Unavailable("writer thread stopped".into()))?
     }
 
+    fn install(&self, key: &str, req: &InstallRequest) -> Result<InstallReply, ReplicaError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.enqueue_blocking(WriteCmd::Install {
+            key: key.to_owned(),
+            req: req.clone(),
+            reply: ReplyTx::Sync(reply_tx),
+        })?;
+        reply_rx
+            .recv()
+            .map_err(|_| ReplicaError::Unavailable("writer thread stopped".into()))?
+    }
+
+    fn base(&self, key: &str) -> Result<Option<Base>, ReplicaError> {
+        let guard = self.readers.checkout()?;
+        read_base_from_conn(guard.conn(), key).map_err(ReplicaError::Unavailable)
+    }
+
     fn read(&self, key: &str, from: Seq, max: usize) -> Result<Vec<Stored>, ReplicaError> {
         if from == 0 {
             return Err(ReplicaError::Invalid("read starts at seq 1".into()));
         }
+        let mut guard = self.readers.checkout()?;
+        let tx = guard
+            .conn_mut()
+            .transaction()
+            .map_err(|e| ReplicaError::Unavailable(format!("sqlite read begin: {e}")))?;
+
+        let base_seq: Option<i64> = tx
+            .prepare_cached("SELECT seq FROM bases WHERE key = ?1")
+            .map_err(|e| ReplicaError::Unavailable(format!("sqlite read base prepare: {e}")))?
+            .query_row(params![key], |row| row.get(0))
+            .optional()
+            .map_err(|e| ReplicaError::Unavailable(format!("sqlite read base query: {e}")))?;
+        if let Some(bs_i64) = base_seq {
+            let Ok(bs) = u64::try_from(bs_i64) else {
+                return Err(ReplicaError::Unavailable(
+                    "corrupt negative base seq".into(),
+                ));
+            };
+            if from <= bs {
+                return Err(ReplicaError::Invalid("compacted".into()));
+            }
+        }
+
         if max == 0 {
+            tx.finish()
+                .map_err(|e| ReplicaError::Unavailable(format!("sqlite read finish: {e}")))?;
             return Ok(Vec::new());
         }
         let Ok(from_i64) = i64::try_from(from) else {
+            tx.finish()
+                .map_err(|e| ReplicaError::Unavailable(format!("sqlite read finish: {e}")))?;
             return Ok(Vec::new());
         };
         let limit_i64 = i64::try_from(max).unwrap_or(i64::MAX);
 
-        let guard = self.readers.checkout()?;
-        let mut stmt = guard
-            .conn()
-            .prepare_cached(
-                "SELECT seq, hash, body FROM entries \
-                 WHERE key = ?1 AND seq >= ?2 \
-                 ORDER BY seq ASC LIMIT ?3",
-            )
-            .map_err(|e| ReplicaError::Unavailable(format!("sqlite read prepare: {e}")))?;
-
-        let mut rows = stmt
-            .query(params![key, from_i64, limit_i64])
-            .map_err(|e| ReplicaError::Unavailable(format!("sqlite read query: {e}")))?;
-
         let mut out = Vec::new();
-        let mut expected_seq = from;
-        while let Some(row) = rows
-            .next()
-            .map_err(|e| ReplicaError::Unavailable(format!("sqlite read step: {e}")))?
         {
-            let seq_i64: i64 = row
-                .get(0)
-                .map_err(|e| ReplicaError::Unavailable(format!("sqlite read seq: {e}")))?;
-            let Ok(seq) = u64::try_from(seq_i64) else {
-                return Err(ReplicaError::Unavailable("corrupt negative seq".into()));
-            };
-            if seq != expected_seq {
-                break;
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT seq, hash, body FROM entries \
+                     WHERE key = ?1 AND seq >= ?2 \
+                     ORDER BY seq ASC LIMIT ?3",
+                )
+                .map_err(|e| ReplicaError::Unavailable(format!("sqlite read prepare: {e}")))?;
+
+            let mut rows = stmt
+                .query(params![key, from_i64, limit_i64])
+                .map_err(|e| ReplicaError::Unavailable(format!("sqlite read query: {e}")))?;
+
+            let mut expected_seq = from;
+            while let Some(row) = rows
+                .next()
+                .map_err(|e| ReplicaError::Unavailable(format!("sqlite read step: {e}")))?
+            {
+                let seq_i64: i64 = row
+                    .get(0)
+                    .map_err(|e| ReplicaError::Unavailable(format!("sqlite read seq: {e}")))?;
+                let Ok(seq) = u64::try_from(seq_i64) else {
+                    return Err(ReplicaError::Unavailable("corrupt negative seq".into()));
+                };
+                if seq != expected_seq {
+                    break;
+                }
+                let hash_blob: Vec<u8> = row
+                    .get(1)
+                    .map_err(|e| ReplicaError::Unavailable(format!("sqlite read hash: {e}")))?;
+                let hash_arr: [u8; 32] = hash_blob
+                    .try_into()
+                    .map_err(|_| ReplicaError::Unavailable("corrupt hash length on disk".into()))?;
+                let body: Vec<u8> = row
+                    .get(2)
+                    .map_err(|e| ReplicaError::Unavailable(format!("sqlite read body: {e}")))?;
+                let entry = Entry::decode(&body).map_err(|e| {
+                    ReplicaError::Unavailable(format!("corrupt entry on disk: {e}"))
+                })?;
+                out.push(Stored {
+                    entry,
+                    hash: Hash(hash_arr),
+                });
+                expected_seq += 1;
             }
-            let hash_blob: Vec<u8> = row
-                .get(1)
-                .map_err(|e| ReplicaError::Unavailable(format!("sqlite read hash: {e}")))?;
-            let hash_arr: [u8; 32] = hash_blob
-                .try_into()
-                .map_err(|_| ReplicaError::Unavailable("corrupt hash length on disk".into()))?;
-            let body: Vec<u8> = row
-                .get(2)
-                .map_err(|e| ReplicaError::Unavailable(format!("sqlite read body: {e}")))?;
-            let entry = Entry::decode(&body)
-                .map_err(|e| ReplicaError::Unavailable(format!("corrupt entry on disk: {e}")))?;
-            out.push(Stored {
-                entry,
-                hash: Hash(hash_arr),
-            });
-            expected_seq += 1;
         }
+
+        tx.finish()
+            .map_err(|e| ReplicaError::Unavailable(format!("sqlite read finish: {e}")))?;
         Ok(out)
     }
 
@@ -420,37 +510,60 @@ impl Replica for SqliteReplica {
 
         let mut out = Vec::with_capacity(keys.len());
         {
-            let mut stmt = tx
+            let mut tail_stmt = tx
                 .prepare_cached(
-                    "SELECT e.seq, e.epoch, e.hash, \
-                            (SELECT d.due FROM due_index d WHERE d.key = e.key) \
-                     FROM entries e \
-                     WHERE e.key = ?1 \
-                     ORDER BY e.seq DESC LIMIT 1",
+                    "SELECT seq, epoch, hash FROM entries \
+                     WHERE key = ?1 ORDER BY seq DESC LIMIT 1",
                 )
-                .map_err(|e| ReplicaError::Unavailable(format!("sqlite hints prepare: {e}")))?;
+                .map_err(|e| {
+                    ReplicaError::Unavailable(format!("sqlite hints tail prepare: {e}"))
+                })?;
+            let mut base_stmt = tx
+                .prepare_cached("SELECT seq, epoch, hash FROM bases WHERE key = ?1")
+                .map_err(|e| {
+                    ReplicaError::Unavailable(format!("sqlite hints base prepare: {e}"))
+                })?;
+            let mut due_stmt = tx
+                .prepare_cached("SELECT due FROM due_index WHERE key = ?1")
+                .map_err(|e| ReplicaError::Unavailable(format!("sqlite hints due prepare: {e}")))?;
 
             for key in keys {
-                let row = stmt
+                let tail_row: Option<(i64, i64, Vec<u8>)> = tail_stmt
                     .query_row(params![key], |row| {
-                        let seq_i64: i64 = row.get(0)?;
-                        let epoch_i64: i64 = row.get(1)?;
-                        let hash_blob: Vec<u8> = row.get(2)?;
-                        let due: Option<i64> = row.get(3)?;
-                        Ok((seq_i64, epoch_i64, hash_blob, due))
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
                     })
                     .optional()
-                    .map_err(|e| ReplicaError::Unavailable(format!("sqlite hints query: {e}")))?;
+                    .map_err(|e| {
+                        ReplicaError::Unavailable(format!("sqlite hints tail query: {e}"))
+                    })?;
 
-                let hint = match row {
+                let pos_row = match tail_row {
+                    Some(r) => Some(r),
+                    None => base_stmt
+                        .query_row(params![key], |row| {
+                            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                        })
+                        .optional()
+                        .map_err(|e| {
+                            ReplicaError::Unavailable(format!("sqlite hints base query: {e}"))
+                        })?,
+                };
+
+                let hint = match pos_row {
                     None => None,
-                    Some((seq_i64, epoch_i64, hash_blob, due)) => {
+                    Some((seq_i64, epoch_i64, hash_blob)) => {
                         let Ok(seq) = u64::try_from(seq_i64) else {
                             return Err(ReplicaError::Unavailable("corrupt negative seq".into()));
                         };
                         let hash_arr: [u8; 32] = hash_blob.try_into().map_err(|_| {
                             ReplicaError::Unavailable("corrupt hash length on disk".into())
                         })?;
+                        let due: Option<i64> = due_stmt
+                            .query_row(params![key], |row| row.get(0))
+                            .optional()
+                            .map_err(|e| {
+                                ReplicaError::Unavailable(format!("sqlite hints due query: {e}"))
+                            })?;
                         Some(KeyHint {
                             last: LogPos {
                                 seq,
@@ -501,19 +614,21 @@ fn open_read_conn(path: &Path, busy_ms: u64) -> Result<Connection, rusqlite::Err
     Ok(conn)
 }
 
-/// On-disk format. Version 2 stores entries in a rowid table so the
-/// `(key, seq)` index holds small keys; version 1 kept page images inside a
-/// `WITHOUT ROWID` B-tree, which made every insert's seek read overflow pages.
-const FORMAT_VERSION: i64 = 2;
+/// On-disk format.
+/// - Version 1: `entries` as `WITHOUT ROWID`.
+/// - Version 2: `entries` as a rowid table with `UNIQUE (key, seq)`.
+/// - Version 3: adds durable `bases` table for compacted log prefixes.
+const FORMAT_VERSION: i64 = 3;
 
 fn init_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    let has_entries: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'entries')",
+    let has_tables: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' \
+         AND name IN ('entries', 'bases', 'promises'))",
         [],
         |r| r.get(0),
     )?;
-    if has_entries && version != FORMAT_VERSION {
+    if has_tables && version != FORMAT_VERSION {
         return Err(rusqlite::Error::InvalidParameterName(format!(
             "replica database format {version} is not supported (expected {FORMAT_VERSION}); \
              recreate the replica and let the owner re-replicate"
@@ -532,6 +647,17 @@ fn init_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
              hash BLOB NOT NULL,
              body BLOB NOT NULL,
              UNIQUE (key, seq)
+         );
+
+         CREATE TABLE IF NOT EXISTS bases (
+             key TEXT PRIMARY KEY,
+             seq INTEGER NOT NULL,
+             epoch INTEGER NOT NULL,
+             hash BLOB NOT NULL,
+             turns INTEGER NOT NULL,
+             due INTEGER,
+             digest BLOB NOT NULL,
+             image BLOB NOT NULL
          );
 
          CREATE TABLE IF NOT EXISTS due_index (
@@ -598,9 +724,15 @@ impl Drop for LazyTx<'_> {
     }
 }
 
+struct KeyCache {
+    meta: KeyMeta,
+    /// Per-tail-entry delta content bytes, parallel to `meta.tail`.
+    entry_bytes: Vec<usize>,
+}
+
 struct WriterState {
     conn: Connection,
-    metas: HashMap<String, KeyMeta>,
+    metas: HashMap<String, KeyCache>,
 }
 
 fn writer_loop(conn: Connection, rx: mpsc::Receiver<WriteCmd>, cfg: SqliteConfig) {
@@ -610,7 +742,7 @@ fn writer_loop(conn: Connection, rx: mpsc::Receiver<WriteCmd>, cfg: SqliteConfig
     };
     let mut batch = Vec::with_capacity(cfg.max_batch.max(1));
     while collect_batch(&rx, &cfg, &mut batch) {
-        process_batch(&mut state, &mut batch);
+        process_batch(&mut state, &cfg, &mut batch);
     }
 }
 
@@ -671,7 +803,7 @@ fn collect_batch(
     true
 }
 
-fn process_batch(state: &mut WriterState, batch: &mut Vec<WriteCmd>) {
+fn process_batch(state: &mut WriterState, cfg: &SqliteConfig, batch: &mut Vec<WriteCmd>) {
     let mut touched_keys: HashSet<String> = HashSet::new();
     let mut replies: Vec<PendingReply> = Vec::with_capacity(batch.len());
     let mut iter = batch.drain(..);
@@ -684,8 +816,8 @@ fn process_batch(state: &mut WriterState, batch: &mut Vec<WriteCmd>) {
             WriteCmd::Seal { key, epoch, reply } => {
                 if !state.metas.contains_key(&key) {
                     match load_key_meta(tx.conn(), &key) {
-                        Ok(meta) => {
-                            state.metas.insert(key.clone(), meta);
+                        Ok(cache) => {
+                            state.metas.insert(key.clone(), cache);
                         }
                         Err(e) => {
                             reply.send(Err(ReplicaError::Unavailable(e.clone())));
@@ -694,7 +826,7 @@ fn process_batch(state: &mut WriterState, batch: &mut Vec<WriteCmd>) {
                         }
                     }
                 }
-                let plan = match plan_seal(state.metas.get(&key).unwrap(), epoch) {
+                let plan = match plan_seal(&state.metas.get(&key).unwrap().meta, epoch) {
                     Ok(p) => p,
                     Err(e) => {
                         replies.push(PendingReply::Seal {
@@ -712,7 +844,7 @@ fn process_batch(state: &mut WriterState, batch: &mut Vec<WriteCmd>) {
                         abort_err = Some(msg);
                         break;
                     }
-                    state.metas.get_mut(&key).unwrap().promised = new_promised;
+                    state.metas.get_mut(&key).unwrap().meta.promised = new_promised;
                 }
                 replies.push(PendingReply::Seal {
                     tx: reply,
@@ -722,8 +854,8 @@ fn process_batch(state: &mut WriterState, batch: &mut Vec<WriteCmd>) {
             WriteCmd::Append { key, req, reply } => {
                 if !state.metas.contains_key(&key) {
                     match load_key_meta(tx.conn(), &key) {
-                        Ok(meta) => {
-                            state.metas.insert(key.clone(), meta);
+                        Ok(cache) => {
+                            state.metas.insert(key.clone(), cache);
                         }
                         Err(e) => {
                             reply.send(Err(ReplicaError::Unavailable(e.clone())));
@@ -732,7 +864,7 @@ fn process_batch(state: &mut WriterState, batch: &mut Vec<WriteCmd>) {
                         }
                     }
                 }
-                let plan = match plan_append(state.metas.get(&key).unwrap(), &req) {
+                let plan = match plan_append(&state.metas.get(&key).unwrap().meta, &req) {
                     Ok(p) => p,
                     Err(e) => {
                         replies.push(PendingReply::Append {
@@ -760,18 +892,117 @@ fn process_batch(state: &mut WriterState, batch: &mut Vec<WriteCmd>) {
                         abort_err = Some(msg);
                         break;
                     }
-                    let meta = state.metas.get_mut(&key).unwrap();
+                    let cache = state.metas.get_mut(&key).unwrap();
                     if let Some(new_promised) = plan.promised {
-                        meta.promised = new_promised;
+                        cache.meta.promised = new_promised;
                     }
                     if let Some(from) = plan.truncate_from {
-                        meta.tail.truncate((from - 1) as usize);
+                        let keep = (from - cache.meta.base_seq() - 1) as usize;
+                        cache.meta.tail.truncate(keep);
+                        cache.entry_bytes.truncate(keep);
                     }
                     for stored in &plan.append {
-                        meta.tail.push(stored.pos());
+                        cache.meta.tail.push(stored.pos());
+                        cache.entry_bytes.push(stored_delta_bytes(stored));
                     }
                 }
+
+                // Atomic local compaction inside the same transaction if the
+                // compactable prefix crossed either threshold.
+                let compact_target = {
+                    let cache = state.metas.get(&key).unwrap();
+                    let base_seq = cache.meta.base_seq();
+                    if plan.compactable > base_seq {
+                        let count =
+                            ((plan.compactable - base_seq) as usize).min(cache.meta.tail.len());
+                        let delta_bytes: usize = cache.entry_bytes[..count].iter().sum();
+                        let hit_entries =
+                            cfg.compact_entries > 0 && (count as u64) >= cfg.compact_entries;
+                        let hit_bytes = cfg.compact_bytes > 0 && delta_bytes >= cfg.compact_bytes;
+                        if (hit_entries || hit_bytes) && count > 0 {
+                            Some((base_seq + count as u64, count))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some((up_to_seq, count)) = compact_target {
+                    touched_keys.insert(key.clone());
+                    match compact_key_in_tx(&mut tx, &key, up_to_seq) {
+                        Ok(new_base_pos) => {
+                            let cache = state.metas.get_mut(&key).unwrap();
+                            cache.meta.base = Some(new_base_pos);
+                            cache.meta.tail.drain(..count);
+                            cache.entry_bytes.drain(..count);
+                        }
+                        Err(e) => {
+                            let msg = format!("sqlite compact write: {e}");
+                            reply.send(Err(ReplicaError::Unavailable(msg.clone())));
+                            abort_err = Some(msg);
+                            break;
+                        }
+                    }
+                }
+
                 replies.push(PendingReply::Append {
+                    tx: reply,
+                    res: Ok(plan.reply),
+                });
+            }
+            WriteCmd::Install { key, req, reply } => {
+                if !state.metas.contains_key(&key) {
+                    match load_key_meta(tx.conn(), &key) {
+                        Ok(cache) => {
+                            state.metas.insert(key.clone(), cache);
+                        }
+                        Err(e) => {
+                            reply.send(Err(ReplicaError::Unavailable(e.clone())));
+                            abort_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                let plan = match plan_install(&state.metas.get(&key).unwrap().meta, &req) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        replies.push(PendingReply::Install {
+                            tx: reply,
+                            res: Err(e),
+                        });
+                        continue;
+                    }
+                };
+                let has_mutation = plan.promised.is_some() || plan.action != InstallAction::Noop;
+                if has_mutation {
+                    touched_keys.insert(key.clone());
+                    if let Err(e) = apply_install_plan(&mut tx, &key, &req.base, &plan) {
+                        let msg = format!("sqlite install write: {e}");
+                        reply.send(Err(ReplicaError::Unavailable(msg.clone())));
+                        abort_err = Some(msg);
+                        break;
+                    }
+                    let cache = state.metas.get_mut(&key).unwrap();
+                    if let Some(new_promised) = plan.promised {
+                        cache.meta.promised = new_promised;
+                    }
+                    match plan.action {
+                        InstallAction::Noop => {}
+                        InstallAction::AdvanceBase => {
+                            let drop_count = (req.base.pos.seq - cache.meta.base_seq()) as usize;
+                            cache.meta.tail.drain(..drop_count);
+                            cache.entry_bytes.drain(..drop_count);
+                            cache.meta.base = Some(req.base.pos);
+                        }
+                        InstallAction::ReplaceAll => {
+                            cache.meta.tail.clear();
+                            cache.entry_bytes.clear();
+                            cache.meta.base = Some(req.base.pos);
+                        }
+                    }
+                }
+                replies.push(PendingReply::Install {
                     tx: reply,
                     res: Ok(plan.reply),
                 });
@@ -820,7 +1051,57 @@ fn validate_append_deltas(entries: &[Stored]) -> Result<(), ReplicaError> {
     Ok(())
 }
 
-fn load_key_meta(conn: &Connection, key: &str) -> Result<KeyMeta, String> {
+fn read_base_from_conn(conn: &Connection, key: &str) -> Result<Option<Base>, String> {
+    let row = conn
+        .prepare_cached(
+            "SELECT seq, epoch, hash, turns, due, digest, image FROM bases WHERE key = ?1",
+        )
+        .map_err(|e| format!("sqlite read base prepare: {e}"))?
+        .query_row(params![key], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+                row.get::<_, Vec<u8>>(5)?,
+                row.get::<_, Vec<u8>>(6)?,
+            ))
+        })
+        .optional()
+        .map_err(|e| format!("sqlite read base query: {e}"))?;
+
+    let Some((seq_i64, epoch_i64, hash_blob, turns_i64, due, digest_blob, image)) = row else {
+        return Ok(None);
+    };
+    let seq = u64::try_from(seq_i64).map_err(|_| "corrupt negative base seq on disk".to_owned())?;
+    let epoch =
+        u64::try_from(epoch_i64).map_err(|_| "corrupt negative base epoch on disk".to_owned())?;
+    let turns =
+        u64::try_from(turns_i64).map_err(|_| "corrupt negative base turns on disk".to_owned())?;
+    let hash_arr: [u8; 32] = hash_blob
+        .try_into()
+        .map_err(|_| "corrupt base hash length on disk".to_owned())?;
+    let digest_arr: [u8; 32] = digest_blob
+        .try_into()
+        .map_err(|_| "corrupt base digest length on disk".to_owned())?;
+    let base = Base {
+        pos: LogPos {
+            seq,
+            epoch,
+            hash: Hash(hash_arr),
+        },
+        turns,
+        due,
+        image,
+        digest: Hash(digest_arr),
+    };
+    base.verify()
+        .map_err(|e| format!("corrupt base on disk: {e}"))?;
+    Ok(Some(base))
+}
+
+fn load_key_meta(conn: &Connection, key: &str) -> Result<KeyCache, String> {
     let promised: Epoch = conn
         .prepare_cached("SELECT epoch FROM promises WHERE key = ?1")
         .map_err(|e| format!("sqlite load promise prepare: {e}"))?
@@ -829,13 +1110,47 @@ fn load_key_meta(conn: &Connection, key: &str) -> Result<KeyMeta, String> {
         .map_err(|e| format!("sqlite load promise: {e}"))?
         .map_or(0, |e| e as u64);
 
+    let base_row: Option<(i64, i64, Vec<u8>)> = conn
+        .prepare_cached("SELECT seq, epoch, hash FROM bases WHERE key = ?1")
+        .map_err(|e| format!("sqlite load base prepare: {e}"))?
+        .query_row(params![key], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .optional()
+        .map_err(|e| format!("sqlite load base: {e}"))?;
+
+    let base = match base_row {
+        None => None,
+        Some((seq_i64, epoch_i64, hash_blob)) => {
+            let seq = u64::try_from(seq_i64)
+                .map_err(|_| "corrupt negative base seq on disk".to_owned())?;
+            let epoch = u64::try_from(epoch_i64)
+                .map_err(|_| "corrupt negative base epoch on disk".to_owned())?;
+            if seq == 0 || epoch == 0 {
+                return Err("corrupt zero base seq or epoch on disk".to_owned());
+            }
+            let hash: [u8; 32] = hash_blob
+                .try_into()
+                .map_err(|_| "corrupt base hash length on disk".to_owned())?;
+            Some(LogPos {
+                seq,
+                epoch,
+                hash: Hash(hash),
+            })
+        }
+    };
+    let base_seq = base.map_or(0, |b| b.seq);
+
     let mut stmt = conn
-        .prepare_cached("SELECT seq, epoch, hash FROM entries WHERE key = ?1 ORDER BY seq ASC")
+        .prepare_cached(
+            "SELECT seq, epoch, hash, length(body) FROM entries WHERE key = ?1 ORDER BY seq ASC",
+        )
         .map_err(|e| format!("sqlite load entries prepare: {e}"))?;
     let mut rows = stmt
         .query(params![key])
         .map_err(|e| format!("sqlite load entries query: {e}"))?;
     let mut tail = Vec::new();
+    let mut entry_bytes = Vec::new();
     while let Some(row) = rows
         .next()
         .map_err(|e| format!("sqlite load entries step: {e}"))?
@@ -844,10 +1159,10 @@ fn load_key_meta(conn: &Connection, key: &str) -> Result<KeyMeta, String> {
             .get(0)
             .map_err(|e| format!("sqlite load entries seq: {e}"))?;
         let seq = u64::try_from(seq_i64).map_err(|_| "corrupt negative seq on disk".to_owned())?;
-        if seq != tail.len() as u64 + 1 {
+        let expected = base_seq + tail.len() as u64 + 1;
+        if seq != expected {
             return Err(format!(
-                "corrupt gap in entries for key {key}: expected {}, found {seq}",
-                tail.len() as u64 + 1
+                "corrupt gap in entries for key {key}: expected {expected}, found {seq}"
             ));
         }
         let epoch_i64: i64 = row
@@ -859,13 +1174,30 @@ fn load_key_meta(conn: &Connection, key: &str) -> Result<KeyMeta, String> {
         let hash: [u8; 32] = hash_blob
             .try_into()
             .map_err(|_| "corrupt hash length on disk".to_owned())?;
+        let body_len_i64: i64 = row
+            .get(3)
+            .map_err(|e| format!("sqlite load entries length: {e}"))?;
+        // An encoded `EpochStart` entry is exactly 21 bytes, so subtracting 21
+        // yields 0 for `EpochStart` and closely approximates delta content bytes
+        // for `Turn` without reading overflow pages.
+        let approx_delta = usize::try_from(body_len_i64)
+            .unwrap_or(0)
+            .saturating_sub(21);
         tail.push(LogPos {
             seq,
             epoch: epoch_i64 as u64,
             hash: Hash(hash),
         });
+        entry_bytes.push(approx_delta);
     }
-    Ok(KeyMeta { promised, tail })
+    Ok(KeyCache {
+        meta: KeyMeta {
+            promised,
+            base,
+            tail,
+        },
+        entry_bytes,
+    })
 }
 
 fn apply_promise(tx: &mut LazyTx<'_>, key: &str, promised: Epoch) -> rusqlite::Result<()> {
@@ -875,6 +1207,36 @@ fn apply_promise(tx: &mut LazyTx<'_>, key: &str, promised: Epoch) -> rusqlite::R
          ON CONFLICT(key) DO UPDATE SET epoch = excluded.epoch",
     )?;
     stmt.execute(params![key, promised as i64])?;
+    Ok(())
+}
+
+fn upsert_base(conn: &Connection, key: &str, base: &Base) -> rusqlite::Result<()> {
+    let seq_i64 = i64::try_from(base.pos.seq)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    let turns_i64 = i64::try_from(base.turns)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO bases (key, seq, epoch, hash, turns, due, digest, image) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+         ON CONFLICT(key) DO UPDATE SET \
+             seq = excluded.seq, \
+             epoch = excluded.epoch, \
+             hash = excluded.hash, \
+             turns = excluded.turns, \
+             due = excluded.due, \
+             digest = excluded.digest, \
+             image = excluded.image",
+    )?;
+    stmt.execute(params![
+        key,
+        seq_i64,
+        base.pos.epoch as i64,
+        base.pos.hash.0.as_slice(),
+        turns_i64,
+        base.due,
+        base.digest.0.as_slice(),
+        base.image.as_slice(),
+    ])?;
     Ok(())
 }
 
@@ -934,6 +1296,90 @@ fn apply_append_plan(
     Ok(())
 }
 
+fn compact_key_in_tx(tx: &mut LazyTx<'_>, key: &str, up_to_seq: Seq) -> Result<LogPos, String> {
+    tx.ensure_begun().map_err(|e| format!("begin tx: {e}"))?;
+    let current_base = read_base_from_conn(tx.conn(), key)?;
+    let up_to_i64 = i64::try_from(up_to_seq).map_err(|_| "compact seq exceeds i64".to_owned())?;
+
+    let mut entries = Vec::new();
+    {
+        let mut stmt = tx
+            .conn()
+            .prepare_cached(
+                "SELECT hash, body FROM entries \
+                 WHERE key = ?1 AND seq <= ?2 ORDER BY seq ASC",
+            )
+            .map_err(|e| format!("prepare compact entries: {e}"))?;
+        let mut rows = stmt
+            .query(params![key, up_to_i64])
+            .map_err(|e| format!("query compact entries: {e}"))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| format!("step compact entries: {e}"))?
+        {
+            let hash_blob: Vec<u8> = row.get(0).map_err(|e| format!("hash: {e}"))?;
+            let hash_arr: [u8; 32] = hash_blob
+                .try_into()
+                .map_err(|_| "corrupt hash length on disk".to_owned())?;
+            let body: Vec<u8> = row.get(1).map_err(|e| format!("body: {e}"))?;
+            let entry = Entry::decode(&body).map_err(|e| format!("decode entry: {e}"))?;
+            entries.push(Stored {
+                entry,
+                hash: Hash(hash_arr),
+            });
+        }
+    }
+
+    let new_base =
+        fold_base(current_base.as_ref(), &entries).map_err(|e| format!("fold base: {e}"))?;
+    upsert_base(tx.conn(), key, &new_base).map_err(|e| format!("upsert base: {e}"))?;
+    tx.conn()
+        .prepare_cached("DELETE FROM entries WHERE key = ?1 AND seq <= ?2")
+        .map_err(|e| format!("prepare delete compacted: {e}"))?
+        .execute(params![key, up_to_i64])
+        .map_err(|e| format!("delete compacted entries: {e}"))?;
+    Ok(new_base.pos)
+}
+
+fn apply_install_plan(
+    tx: &mut LazyTx<'_>,
+    key: &str,
+    base: &Base,
+    plan: &InstallPlan,
+) -> rusqlite::Result<()> {
+    tx.ensure_begun()?;
+    if let Some(promised) = plan.promised {
+        let mut stmt = tx.conn().prepare_cached(
+            "INSERT INTO promises (key, epoch) VALUES (?1, ?2) \
+             ON CONFLICT(key) DO UPDATE SET epoch = excluded.epoch",
+        )?;
+        stmt.execute(params![key, promised as i64])?;
+    }
+    match plan.action {
+        InstallAction::Noop => {}
+        InstallAction::AdvanceBase => {
+            upsert_base(tx.conn(), key, base)?;
+            let seq_i64 = i64::try_from(base.pos.seq)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            let mut stmt = tx
+                .conn()
+                .prepare_cached("DELETE FROM entries WHERE key = ?1 AND seq <= ?2")?;
+            stmt.execute(params![key, seq_i64])?;
+            let recomputed = compute_due_from_db(tx.conn(), key)?;
+            update_due_index(tx.conn(), key, recomputed)?;
+        }
+        InstallAction::ReplaceAll => {
+            upsert_base(tx.conn(), key, base)?;
+            let mut stmt = tx
+                .conn()
+                .prepare_cached("DELETE FROM entries WHERE key = ?1")?;
+            stmt.execute(params![key])?;
+            update_due_index(tx.conn(), key, base.due)?;
+        }
+    }
+    Ok(())
+}
+
 fn update_due_index(conn: &Connection, key: &str, due: Option<i64>) -> rusqlite::Result<()> {
     match due {
         Some(ts) => {
@@ -964,5 +1410,9 @@ fn compute_due_from_db(conn: &Connection, key: &str) -> rusqlite::Result<Option<
             return Ok(due);
         }
     }
-    Ok(None)
+    let base_due: Option<Option<i64>> = conn
+        .prepare_cached("SELECT due FROM bases WHERE key = ?1")?
+        .query_row(params![key], |row| row.get(0))
+        .optional()?;
+    Ok(base_due.flatten())
 }
