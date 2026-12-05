@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use regional_log::{
-    AppendReply, AppendRequest, Epoch, Replica, ReplicaError, SealReply, Seq, Stored,
+    AppendReply, AppendRequest, Epoch, KeyHint, Replica, ReplicaError, SealReply, Seq, Stored,
 };
 use reqwest::{
     blocking::Client,
@@ -28,6 +28,7 @@ pub struct HttpReplica {
     append_url: String,
     read_url: String,
     due_url: String,
+    hints_url: String,
 }
 
 impl HttpReplica {
@@ -75,6 +76,7 @@ impl HttpReplica {
             append_url: format!("{base}/v1/append"),
             read_url: format!("{base}/v1/read"),
             due_url: format!("{base}/v1/due"),
+            hints_url: format!("{base}/v1/hints"),
         })
     }
 
@@ -143,5 +145,21 @@ impl Replica for HttpReplica {
         let resp = self.post(&self.due_url, body)?;
         wire::decode_due_reply(&resp)
             .map_err(|e| ReplicaError::Unavailable(format!("malformed due reply: {e}")))
+    }
+
+    fn hints(&self, keys: &[String]) -> Result<Vec<Option<KeyHint>>, ReplicaError> {
+        let body =
+            wire::encode_hints_req(keys).map_err(|e| ReplicaError::Invalid(e.to_string()))?;
+        let resp = self.post(&self.hints_url, body)?;
+        let hints = wire::decode_hints_reply(&resp)
+            .map_err(|e| ReplicaError::Unavailable(format!("malformed hints reply: {e}")))?;
+        if hints.len() != keys.len() {
+            return Err(ReplicaError::Unavailable(format!(
+                "malformed hints reply: expected {} items, got {}",
+                keys.len(),
+                hints.len()
+            )));
+        }
+        Ok(hints)
     }
 }

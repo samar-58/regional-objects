@@ -29,6 +29,7 @@ All endpoints accept `POST` with `Authorization: Bearer <REPLICA_TOKEN>` and `Co
 - `POST /v1/append`
 - `POST /v1/read`
 - `POST /v1/due`
+- `POST /v1/hints`
 
 Every request and `200 OK` response body begins with the 4-byte magic `RLW1`. All integers are big-endian. Strings and encoded `Entry` payloads are prefixed with a `u32` byte length. Entries use `regional_log::Entry::encode`/`decode` directly (no JSON).
 
@@ -38,8 +39,12 @@ Every request and `200 OK` response body begins with the 4-byte magic `RLW1`. Al
 | `/v1/append` | `key: str`, `leader_epoch: u64`, `prev_seq: u64`, `prev_hash: [u8; 32]`, `count: u32`, `entries: [len: u32, Entry::encode]` | `tag=0`: `matched: u64` (`Ok`)<br>`tag=1`: `promised: u64` (`Fenced`)<br>`tag=2`: `last: opt_pos` (`Mismatch`) |
 | `/v1/read` | `key: str`, `from: u64`, `max: u64` | `count: u32`, `items: [hash: [u8; 32], len: u32, Entry::encode]` |
 | `/v1/due` | `now: i64`, `limit: u64` | `count: u32`, `items: [key: str, due: i64]` |
+| `/v1/hints` | `count: u32`, `keys: [key: str]` | `count: u32`, `items: [opt_hint]` |
 
-Where `opt_pos` is `0u8` (`None`) or `1u8, seq: u64, epoch: u64, hash: [u8; 32]` (`Some(LogPos)`).
+Where:
+- `opt_pos` is `0u8` (`None`) or `1u8, seq: u64, epoch: u64, hash: [u8; 32]` (`Some(LogPos)`).
+- `opt_i64` is `0u8` (`None`) or `1u8, val: i64` (`Some(i64)`).
+- `opt_hint` is `0u8` (`None`) or `1u8, seq: u64, epoch: u64, hash: [u8; 32], due: opt_i64` (`Some(KeyHint)`).
 
 ### Error mapping
 
@@ -52,7 +57,7 @@ Where `opt_pos` is `0u8` (`None`) or `1u8, seq: u64, epoch: u64, hash: [u8; 32]`
 - Every `seal` and `append` decision is computed by `regional_log::plan_seal` and `regional_log::plan_append`.
 - Promises (including on `Mismatch`), truncations, appends, and `due_index` updates (recomputed on truncation) are applied atomically in a SQLite `IMMEDIATE` transaction.
 - No reply is sent until `COMMIT` completes durably.
-- Reads (`read`, `due`) use a separate pool of `query_only = ON` connections and never block the writer.
+- Reads (`read`, `due`, `hints`) use a separate pool of `query_only = ON` connections and never block the writer. `hints` executes all key lookups inside a single deferred read transaction so every returned `(last, due)` pair reflects one consistent committed WAL snapshot and never observes an in-flight batch.
 
 ## Group commit
 
@@ -64,7 +69,7 @@ A dedicated writer thread (`replica-writer`) drains write requests and commits b
 
 ## Limits
 
-- Maximum HTTP request body size: **32 MiB** (`server::MAX_BODY_BYTES`).
+- Maximum HTTP request body size: **32 MiB** (`server::MAX_BODY_BYTES`); `/v1/hints` is further capped at **4 MiB** (`server::MAX_HINTS_BODY_BYTES`) and **8192 keys** (`wire::MAX_HINTS_KEYS`).
 - Writer channel capacity: **4096** queued requests (returns `Unavailable` when saturated on async paths).
 - Read connection pool retains up to **16** idle connections by default.
 - `HttpReplica` defaults to a **4 s** request timeout (2 s connect timeout) with keep-alive pooling (`pool_max_idle_per_host = 64`, `tcp_nodelay = true`).

@@ -9,8 +9,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use regional_log::{
-    plan_append, plan_seal, AppendReply, AppendRequest, Entry, Epoch, Hash, KeyMeta, LogPos,
-    Payload, Replica, ReplicaError, SealReply, Seq, Stored,
+    plan_append, plan_seal, AppendReply, AppendRequest, Entry, Epoch, Hash, KeyHint, KeyMeta,
+    LogPos, Payload, Replica, ReplicaError, SealReply, Seq, Stored,
 };
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use tokio::sync::oneshot;
@@ -160,11 +160,18 @@ impl<'a> PooledConn<'a> {
     fn conn(&self) -> &Connection {
         self.conn.as_ref().expect("pooled connection present")
     }
+
+    fn conn_mut(&mut self) -> &mut Connection {
+        self.conn.as_mut().expect("pooled connection present")
+    }
 }
 
 impl Drop for PooledConn<'_> {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
+            if !conn.is_autocommit() {
+                return;
+            }
             let mut idle = self.pool.idle.lock().unwrap_or_else(|e| e.into_inner());
             if idle.len() < self.pool.max_idle {
                 idle.push(conn);
@@ -178,8 +185,8 @@ impl Drop for PooledConn<'_> {
 ///
 /// All mutating requests (`seal`, `append`) flow through a dedicated writer
 /// thread that group-commits batches in a single transaction (one fsync per
-/// batch). Read requests (`read`, `due`) use a separate pool of query-only
-/// connections and never block the writer.
+/// batch). Read requests (`read`, `due`, `hints`) use a separate pool of
+/// query-only connections and never block the writer.
 pub struct SqliteReplica {
     tx: Option<mpsc::SyncSender<WriteCmd>>,
     writer: Option<JoinHandle<()>>,
@@ -400,6 +407,68 @@ impl Replica for SqliteReplica {
         }
         Ok(out)
     }
+
+    fn hints(&self, keys: &[String]) -> Result<Vec<Option<KeyHint>>, ReplicaError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut guard = self.readers.checkout()?;
+        let tx = guard
+            .conn_mut()
+            .transaction()
+            .map_err(|e| ReplicaError::Unavailable(format!("sqlite hints begin: {e}")))?;
+
+        let mut out = Vec::with_capacity(keys.len());
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT e.seq, e.epoch, e.hash, \
+                            (SELECT d.due FROM due_index d WHERE d.key = e.key) \
+                     FROM entries e \
+                     WHERE e.key = ?1 \
+                     ORDER BY e.seq DESC LIMIT 1",
+                )
+                .map_err(|e| ReplicaError::Unavailable(format!("sqlite hints prepare: {e}")))?;
+
+            for key in keys {
+                let row = stmt
+                    .query_row(params![key], |row| {
+                        let seq_i64: i64 = row.get(0)?;
+                        let epoch_i64: i64 = row.get(1)?;
+                        let hash_blob: Vec<u8> = row.get(2)?;
+                        let due: Option<i64> = row.get(3)?;
+                        Ok((seq_i64, epoch_i64, hash_blob, due))
+                    })
+                    .optional()
+                    .map_err(|e| ReplicaError::Unavailable(format!("sqlite hints query: {e}")))?;
+
+                let hint = match row {
+                    None => None,
+                    Some((seq_i64, epoch_i64, hash_blob, due)) => {
+                        let Ok(seq) = u64::try_from(seq_i64) else {
+                            return Err(ReplicaError::Unavailable("corrupt negative seq".into()));
+                        };
+                        let hash_arr: [u8; 32] = hash_blob.try_into().map_err(|_| {
+                            ReplicaError::Unavailable("corrupt hash length on disk".into())
+                        })?;
+                        Some(KeyHint {
+                            last: LogPos {
+                                seq,
+                                epoch: epoch_i64 as u64,
+                                hash: Hash(hash_arr),
+                            },
+                            due,
+                        })
+                    }
+                };
+                out.push(hint);
+            }
+        }
+
+        tx.finish()
+            .map_err(|e| ReplicaError::Unavailable(format!("sqlite hints finish: {e}")))?;
+        Ok(out)
+    }
 }
 
 fn open_write_conn(path: &Path, busy_ms: u64) -> Result<Connection, rusqlite::Error> {
@@ -416,6 +485,7 @@ fn open_write_conn(path: &Path, busy_ms: u64) -> Result<Connection, rusqlite::Er
         )));
     }
     conn.pragma_update(None, "synchronous", "FULL")?;
+    conn.pragma_update(None, "cache_size", -CACHE_KIB)?;
     Ok(conn)
 }
 
@@ -427,10 +497,28 @@ fn open_read_conn(path: &Path, busy_ms: u64) -> Result<Connection, rusqlite::Err
     let conn = Connection::open_with_flags(path, flags)?;
     conn.pragma_update(None, "busy_timeout", busy_ms)?;
     conn.pragma_update(None, "query_only", "ON")?;
+    conn.pragma_update(None, "cache_size", -CACHE_KIB)?;
     Ok(conn)
 }
 
+/// On-disk format. Version 2 stores entries in a rowid table so the
+/// `(key, seq)` index holds small keys; version 1 kept page images inside a
+/// `WITHOUT ROWID` B-tree, which made every insert's seek read overflow pages.
+const FORMAT_VERSION: i64 = 2;
+
 fn init_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let has_entries: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'entries')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_entries && version != FORMAT_VERSION {
+        return Err(rusqlite::Error::InvalidParameterName(format!(
+            "replica database format {version} is not supported (expected {FORMAT_VERSION}); \
+             recreate the replica and let the owner re-replicate"
+        )));
+    }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS promises (
              key TEXT PRIMARY KEY,
@@ -443,8 +531,8 @@ fn init_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
              epoch INTEGER NOT NULL,
              hash BLOB NOT NULL,
              body BLOB NOT NULL,
-             PRIMARY KEY (key, seq)
-         ) WITHOUT ROWID;
+             UNIQUE (key, seq)
+         );
 
          CREATE TABLE IF NOT EXISTS due_index (
              key TEXT PRIMARY KEY,
@@ -452,8 +540,12 @@ fn init_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
          ) WITHOUT ROWID;
 
          CREATE INDEX IF NOT EXISTS idx_due_index_due_key ON due_index (due, key);",
-    )
+    )?;
+    conn.pragma_update(None, "user_version", FORMAT_VERSION)
 }
+
+/// Page cache per connection, in KiB (SQLite's negative `cache_size`).
+const CACHE_KIB: i64 = 32 * 1024;
 
 struct LazyTx<'a> {
     conn: &'a mut Connection,

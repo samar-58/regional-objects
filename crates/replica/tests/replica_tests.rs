@@ -6,10 +6,10 @@ use std::thread;
 use std::time::Duration;
 
 use regional_log::{
-    AppendReply, AppendRequest, Entry, Epoch, Hash, Leader, LeaderError, PageDelta, Payload,
-    Replica, ReplicaError, SealReply, Seq, Stored,
+    last_turn_due, AppendReply, AppendRequest, Entry, Epoch, Hash, KeyHint, Leader, LeaderError,
+    MemReplica, PageDelta, Payload, Replica, ReplicaError, SealReply, Seq, Stored,
 };
-use regional_replica::{server, HttpReplica, SqliteConfig, SqliteReplica};
+use regional_replica::{server, wire, HttpReplica, SqliteConfig, SqliteReplica};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
@@ -64,6 +64,11 @@ impl<R: Replica> Replica for ToggleReplica<R> {
     fn due(&self, now: i64, limit: usize) -> Result<Vec<(String, i64)>, ReplicaError> {
         self.check_up()?;
         self.inner.due(now, limit)
+    }
+
+    fn hints(&self, keys: &[String]) -> Result<Vec<Option<KeyHint>>, ReplicaError> {
+        self.check_up()?;
+        self.inner.hints(keys)
     }
 }
 
@@ -960,4 +965,442 @@ fn end_to_end_http_cluster_failover_and_catchup() {
     for srv in servers.into_iter().flatten() {
         srv.stop();
     }
+}
+
+// ============================================================================
+// Replica::hints conformance, reopen, scale, and HTTP validation
+// ============================================================================
+
+fn default_hints(replica: &dyn Replica, keys: &[String]) -> Vec<Option<KeyHint>> {
+    keys.iter()
+        .map(|key| {
+            let entries = replica.read(key, 1, usize::MAX).unwrap();
+            entries.last().map(|last| KeyHint {
+                last: last.pos(),
+                due: last_turn_due(&entries),
+            })
+        })
+        .collect()
+}
+
+fn assert_hints_agree(replica: &dyn Replica, mem: &MemReplica, keys: &[String]) {
+    let got = replica.hints(keys).unwrap();
+    let expected_default = default_hints(replica, keys);
+    let expected_mem = mem.hints(keys).unwrap();
+    assert_eq!(
+        got, expected_default,
+        "disagreed with default Replica::hints"
+    );
+    assert_eq!(got, expected_mem, "disagreed with MemReplica::hints");
+}
+
+fn mirror_seal(replica: &dyn Replica, mem: &MemReplica, key: &str, epoch: Epoch) {
+    let r1 = replica.seal(key, epoch).unwrap();
+    let r2 = mem.seal(key, epoch).unwrap();
+    assert_eq!(r1, r2);
+}
+
+fn mirror_append(replica: &dyn Replica, mem: &MemReplica, key: &str, req: &AppendRequest) {
+    let r1 = replica.append(key, req).unwrap();
+    let r2 = mem.append(key, req).unwrap();
+    assert_eq!(r1, r2);
+}
+
+fn run_hints_scenario<R: Replica>(
+    replica: R,
+    reopen: impl FnOnce(R) -> R,
+) -> (R, MemReplica, Vec<String>) {
+    let mem = MemReplica::new();
+    let query_keys: Vec<String> = vec![
+        "missing".into(),
+        "sealed_only".into(),
+        "epoch_only".into(),
+        "turn_due".into(),
+        "truncate_restore".into(),
+        "truncate_replace".into(),
+        "truncate_all".into(),
+        // Duplicate key and trailing missing key to verify order & duplicate handling.
+        "turn_due".into(),
+        "missing_2".into(),
+    ];
+
+    // Empty key slice.
+    assert_hints_agree(&replica, &mem, &[]);
+    // All missing initially.
+    assert_hints_agree(&replica, &mem, &query_keys);
+
+    // Sealed-only key still has no entries -> None.
+    mirror_seal(&replica, &mem, "sealed_only", 3);
+    assert_hints_agree(&replica, &mem, &query_keys);
+
+    // Key with only an EpochStart entry -> Some(last, due: None).
+    mirror_append(
+        &replica,
+        &mem,
+        "epoch_only",
+        &append_req(1, None, vec![start_entry(1, 1)]),
+    );
+    assert_hints_agree(&replica, &mem, &query_keys);
+
+    // Appends with Turn(due: Some) followed by EpochStart (due must carry forward).
+    mirror_append(
+        &replica,
+        &mem,
+        "turn_due",
+        &append_req(1, None, vec![turn_entry(1, 1, 10, Some(500))]),
+    );
+    assert_hints_agree(&replica, &mem, &query_keys);
+    let td1 = mem.entries("turn_due")[0].clone();
+    mirror_append(
+        &replica,
+        &mem,
+        "turn_due",
+        &append_req(2, Some(&td1), vec![start_entry(2, 2)]),
+    );
+    let h = replica.hints(&["turn_due".into()]).unwrap()[0]
+        .clone()
+        .unwrap();
+    assert_eq!(h.last.seq, 2);
+    assert_eq!(h.last.epoch, 2);
+    assert_eq!(h.due, Some(500));
+    assert_hints_agree(&replica, &mem, &query_keys);
+
+    // Turn with due: None clears due, and a subsequent EpochStart keeps due: None.
+    let td2 = mem.entries("turn_due")[1].clone();
+    mirror_append(
+        &replica,
+        &mem,
+        "turn_due",
+        &append_req(
+            2,
+            Some(&td2),
+            vec![turn_entry(3, 2, 11, None), start_entry(4, 2)],
+        ),
+    );
+    assert_eq!(
+        replica.hints(&["turn_due".into()]).unwrap()[0]
+            .as_ref()
+            .unwrap()
+            .due,
+        None
+    );
+    assert_hints_agree(&replica, &mem, &query_keys);
+
+    // Duplicate/stale request must not alter hints.
+    mirror_append(
+        &replica,
+        &mem,
+        "turn_due",
+        &append_req(2, Some(&td1), vec![start_entry(2, 2)]),
+    );
+    assert_hints_agree(&replica, &mem, &query_keys);
+
+    // Truncation restoring an earlier due time:
+    // seq 1: Turn(due=Some(-100)), seq 2: Turn(due=None), seq 3: EpochStart -> due is None.
+    mirror_append(
+        &replica,
+        &mem,
+        "truncate_restore",
+        &append_req(
+            1,
+            None,
+            vec![
+                turn_entry(1, 1, 20, Some(-100)),
+                turn_entry(2, 1, 21, None),
+                start_entry(3, 1),
+            ],
+        ),
+    );
+    assert_hints_agree(&replica, &mem, &query_keys);
+    // Conflicting suffix at seq 2 with EpochStart truncates seq 2..=3, restoring due=-100.
+    let tr1 = mem.entries("truncate_restore")[0].clone();
+    mirror_append(
+        &replica,
+        &mem,
+        "truncate_restore",
+        &append_req(2, Some(&tr1), vec![start_entry(2, 2)]),
+    );
+    let tr_hint = replica.hints(&["truncate_restore".into()]).unwrap()[0]
+        .clone()
+        .unwrap();
+    assert_eq!(tr_hint.last.seq, 2);
+    assert_eq!(tr_hint.last.epoch, 2);
+    assert_eq!(tr_hint.due, Some(-100));
+    assert_hints_agree(&replica, &mem, &query_keys);
+
+    // Truncation replacing a conflicting Turn with a new Turn and different due.
+    mirror_append(
+        &replica,
+        &mem,
+        "truncate_replace",
+        &append_req(
+            1,
+            None,
+            vec![
+                turn_entry(1, 1, 30, Some(10)),
+                turn_entry(2, 1, 31, Some(20)),
+                turn_entry(3, 1, 32, Some(30)),
+            ],
+        ),
+    );
+    assert_hints_agree(&replica, &mem, &query_keys);
+    let rep1 = mem.entries("truncate_replace")[0].clone();
+    mirror_append(
+        &replica,
+        &mem,
+        "truncate_replace",
+        &append_req(2, Some(&rep1), vec![turn_entry(2, 2, 99, Some(0))]),
+    );
+    let rep_hint = replica.hints(&["truncate_replace".into()]).unwrap()[0]
+        .clone()
+        .unwrap();
+    assert_eq!(rep_hint.last.seq, 2);
+    assert_eq!(rep_hint.last.epoch, 2);
+    assert_eq!(rep_hint.due, Some(0));
+    assert_hints_agree(&replica, &mem, &query_keys);
+
+    // Truncation from seq 1 with EpochStart clears due completely.
+    mirror_append(
+        &replica,
+        &mem,
+        "truncate_all",
+        &append_req(1, None, vec![turn_entry(1, 1, 40, Some(777))]),
+    );
+    assert_hints_agree(&replica, &mem, &query_keys);
+    mirror_append(
+        &replica,
+        &mem,
+        "truncate_all",
+        &append_req(2, None, vec![start_entry(1, 2)]),
+    );
+    let all_hint = replica.hints(&["truncate_all".into()]).unwrap()[0]
+        .clone()
+        .unwrap();
+    assert_eq!(all_hint.last.seq, 1);
+    assert_eq!(all_hint.last.epoch, 2);
+    assert_eq!(all_hint.due, None);
+    assert_hints_agree(&replica, &mem, &query_keys);
+
+    // Reopen and verify every hint agrees after restart.
+    let reopened = reopen(replica);
+    assert_hints_agree(&reopened, &mem, &query_keys);
+    assert_hints_agree(&reopened, &mem, &[]);
+    (reopened, mem, query_keys)
+}
+
+#[test]
+fn sqlite_hints_conformance_and_reopen() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("hints-sqlite.sqlite");
+    let replica = SqliteReplica::open(&db_path).unwrap();
+    let _ = run_hints_scenario(replica, |old| {
+        drop(old);
+        SqliteReplica::open(&db_path).unwrap()
+    });
+}
+
+#[test]
+fn http_hints_conformance_and_reopen() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("hints-http.sqlite");
+    let rt = bg_runtime();
+    let srv = TestServer::start(&rt, &db_path, "127.0.0.1:0".parse().unwrap(), TEST_TOKEN);
+    let client = HttpReplica::new(&srv.url(), TEST_TOKEN).unwrap();
+    let mut srv_holder = Some(srv);
+
+    let (_client, _mem, _keys) = run_hints_scenario(client, |old| {
+        drop(old);
+        srv_holder.take().unwrap().stop();
+        let restarted =
+            TestServer::start(&rt, &db_path, "127.0.0.1:0".parse().unwrap(), TEST_TOKEN);
+        let new_client = HttpReplica::new(&restarted.url(), TEST_TOKEN).unwrap();
+        srv_holder = Some(restarted);
+        new_client
+    });
+
+    if let Some(s) = srv_holder {
+        s.stop();
+    }
+}
+
+#[test]
+fn hints_4096_keys_sqlite_and_http() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("hints-4096.sqlite");
+    let n = 4096usize;
+
+    // Populate 4096 keys using SqliteReplica (batching via multiple threads for speed).
+    let expected: Vec<Option<KeyHint>> = {
+        let replica = Arc::new(SqliteReplica::open(&db_path).unwrap());
+        let workers = 8usize;
+        let per_worker = n / workers;
+        let mut handles = Vec::with_capacity(workers);
+        for w in 0..workers {
+            let r = Arc::clone(&replica);
+            handles.push(thread::spawn(move || {
+                let mut local = Vec::with_capacity(per_worker);
+                let start = w * per_worker;
+                for i in start..(start + per_worker) {
+                    let key = format!("k/{i:04}");
+                    let due = if i % 3 == 0 {
+                        None
+                    } else {
+                        Some(10_000 + i as i64)
+                    };
+                    let entries = if i % 5 == 0 {
+                        vec![turn_entry(1, 1, (i % 251) as u8, due), start_entry(2, 1)]
+                    } else {
+                        vec![turn_entry(1, 1, (i % 251) as u8, due)]
+                    };
+                    r.append(&key, &append_req(1, None, entries)).unwrap();
+                    let stored = r.read(&key, 1, 4).unwrap();
+                    let last = stored.last().unwrap().pos();
+                    local.push(Some(KeyHint { last, due }));
+                }
+                local
+            }));
+        }
+        let mut out = Vec::with_capacity(n);
+        for h in handles {
+            out.extend(h.join().unwrap());
+        }
+        out
+    };
+
+    let keys: Vec<String> = (0..n).map(|i| format!("k/{i:04}")).collect();
+
+    // Verify SqliteReplica::hints over all 4096 keys in one call.
+    {
+        let sqlite = SqliteReplica::open(&db_path).unwrap();
+        let got = sqlite.hints(&keys).unwrap();
+        assert_eq!(got, expected);
+    }
+
+    // Verify HttpReplica::hints over all 4096 keys in ONE HTTP request.
+    let rt = bg_runtime();
+    let srv = TestServer::start(&rt, &db_path, "127.0.0.1:0".parse().unwrap(), TEST_TOKEN);
+    let client = HttpReplica::new(&srv.url(), TEST_TOKEN).unwrap();
+    let got_http = client.hints(&keys).unwrap();
+    assert_eq!(got_http, expected);
+    srv.stop();
+}
+
+#[test]
+fn http_hints_malformed_and_bounds() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("hints-http-bounds.sqlite");
+    let rt = bg_runtime();
+    let srv = TestServer::start(&rt, &db_path, "127.0.0.1:0".parse().unwrap(), TEST_TOKEN);
+    let hints_url = format!("{}/v1/hints", srv.url());
+    let raw = reqwest::blocking::Client::new();
+    let auth = format!("Bearer {TEST_TOKEN}");
+
+    // 1. Malformed payloads -> 400 Bad Request.
+    for bad_body in [
+        b"".to_vec(),
+        b"NOPE\x00\x00\x00\x00".to_vec(),
+        b"RLW1\x00\x00".to_vec(),
+        // count = 1, truncated key length
+        b"RLW1\x00\x00\x00\x01\x00\x00".to_vec(),
+        // trailing byte after count = 0
+        b"RLW1\x00\x00\x00\x00\x00".to_vec(),
+        // invalid UTF-8 key
+        b"RLW1\x00\x00\x00\x01\x00\x00\x00\x02\xFF\xFE".to_vec(),
+    ] {
+        let resp = raw
+            .post(&hints_url)
+            .header("Authorization", &auth)
+            .header("Content-Type", "application/octet-stream")
+            .body(bad_body)
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    }
+
+    // 2. Key count > MAX_HINTS_KEYS -> 400 Bad Request on server, Invalid on HttpReplica.
+    let mut over_keys_body = Vec::new();
+    over_keys_body.extend_from_slice(b"RLW1");
+    over_keys_body.extend_from_slice(&((wire::MAX_HINTS_KEYS as u32) + 1).to_be_bytes());
+    for _ in 0..=wire::MAX_HINTS_KEYS {
+        over_keys_body.extend_from_slice(&0u32.to_be_bytes());
+    }
+    let resp = raw
+        .post(&hints_url)
+        .header("Authorization", &auth)
+        .header("Content-Type", "application/octet-stream")
+        .body(over_keys_body)
+        .send()
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let client = HttpReplica::new(&srv.url(), TEST_TOKEN).unwrap();
+    let too_many: Vec<String> = (0..=wire::MAX_HINTS_KEYS)
+        .map(|i| format!("k{i}"))
+        .collect();
+    assert!(matches!(
+        client.hints(&too_many),
+        Err(ReplicaError::Invalid(_))
+    ));
+
+    // 3. Body size > MAX_HINTS_BODY_BYTES -> 413 Payload Too Large.
+    let oversized = vec![0u8; server::MAX_HINTS_BODY_BYTES + 1];
+    let resp = raw
+        .post(&hints_url)
+        .header("Authorization", &auth)
+        .header("Content-Type", "application/octet-stream")
+        .body(oversized)
+        .send()
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 4. Wrong token -> 401 -> Unavailable on HttpReplica.
+    let bad_client = HttpReplica::new(&srv.url(), "wrong-token").unwrap();
+    assert!(matches!(
+        bad_client.hints(&["a".into()]),
+        Err(ReplicaError::Unavailable(_))
+    ));
+
+    srv.stop();
+}
+
+#[test]
+fn hints_reflects_only_committed_state_on_batch_rollback() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("hints-rollback.sqlite");
+    let replica = SqliteReplica::open(&db_path).unwrap();
+
+    // Commit seq 1 with due = Some(100).
+    replica
+        .append(
+            "k",
+            &append_req(1, None, vec![turn_entry(1, 1, 1, Some(100))]),
+        )
+        .unwrap();
+    let committed = replica.hints(&["k".into()]).unwrap();
+    assert_eq!(committed[0].as_ref().unwrap().last.seq, 1);
+    assert_eq!(committed[0].as_ref().unwrap().due, Some(100));
+    let k1 = replica.read("k", 1, 1).unwrap().pop().unwrap();
+
+    // Inject a failure on due_index update so entries insert succeeds inside the
+    // transaction but the batch aborts and rolls back before COMMIT.
+    let admin = rusqlite::Connection::open(&db_path).unwrap();
+    admin
+        .execute_batch(
+            "CREATE TRIGGER fail_due_update BEFORE UPDATE ON due_index \
+             WHEN NEW.key = 'k' \
+             BEGIN SELECT RAISE(ABORT, 'injected due failure'); END;",
+        )
+        .unwrap();
+
+    let err = replica.append(
+        "k",
+        &append_req(2, Some(&k1), vec![turn_entry(2, 2, 2, Some(999))]),
+    );
+    assert!(matches!(err, Err(ReplicaError::Unavailable(_))));
+    admin
+        .execute_batch("DROP TRIGGER fail_due_update;")
+        .unwrap();
+
+    // hints must still reflect only the committed seq 1 / due 100 state.
+    assert_eq!(replica.hints(&["k".into()]).unwrap(), committed);
 }

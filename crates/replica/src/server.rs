@@ -27,6 +27,8 @@ use crate::wire;
 
 /// Maximum accepted HTTP request body size (32 MiB).
 pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum accepted HTTP request body size for `/v1/hints` (4 MiB).
+pub const MAX_HINTS_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 const OCTET_STREAM: HeaderValue = HeaderValue::from_static("application/octet-stream");
 
@@ -62,6 +64,10 @@ fn router_with_drain(
         .route("/v1/append", post(handle_append))
         .route("/v1/read", post(handle_read))
         .route("/v1/due", post(handle_due))
+        .route(
+            "/v1/hints",
+            post(handle_hints).layer(DefaultBodyLimit::max(MAX_HINTS_BODY_BYTES)),
+        )
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -206,6 +212,34 @@ async fn handle_due(State(state): State<Arc<ServerState>>, body: Bytes) -> Respo
         Err(e) => (
             StatusCode::SERVICE_UNAVAILABLE,
             format!("due task failed: {e}"),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_hints(State(state): State<Arc<ServerState>>, body: Bytes) -> Response {
+    if body.len() > MAX_HINTS_BODY_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "hints request body too large",
+        )
+            .into_response();
+    }
+    let keys = match wire::decode_hints_req(&body) {
+        Ok(parsed) => parsed,
+        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
+    let replica = Arc::clone(&state.replica);
+    let result = tokio::task::spawn_blocking(move || replica.hints(&keys)).await;
+    match result {
+        Ok(Ok(hints)) => match wire::encode_hints_reply(&hints) {
+            Ok(encoded) => ok_binary(encoded),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        },
+        Ok(Err(e)) => err_response(e),
+        Err(e) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("hints task failed: {e}"),
         )
             .into_response(),
     }
