@@ -1,0 +1,499 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Regional Objects, explained from zero</title>
+<style>
+  :root {
+    --ink: var(--foreground, #242424);
+    --soft: var(--muted-foreground, #6b6b6b);
+    --line: var(--border, #e6e6e6);
+    --paper: var(--card, #fafafa);
+    --accent: var(--primary, #1a8917);
+    --accent-ink: var(--primary-foreground, #ffffff);
+    --warn: var(--warning, #c27c0e);
+    --bad: var(--destructive, #c0392b);
+    --good: var(--success, #1a8917);
+    --codebg: var(--code-background, #f2f2f2);
+    --serif: Charter, "Bitstream Charter", "Sitka Text", Cambria, Georgia, serif;
+    --sans: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif);
+    --mono: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; color: var(--ink); }
+  article { max-width: 680px; margin: 0 auto; padding: 24px 4px 64px; font-family: var(--serif); font-size: 20px; line-height: 1.62; }
+  .kicker { font-family: var(--sans); font-size: 13px; letter-spacing: .08em; text-transform: uppercase; color: var(--accent); font-weight: 700; margin: 0 0 10px; }
+  h1 { font-family: var(--sans); font-size: 42px; line-height: 1.12; letter-spacing: -0.02em; margin: 0 0 12px; font-weight: 800; }
+  .dek { font-family: var(--sans); font-size: 21px; line-height: 1.4; color: var(--soft); margin: 0 0 22px; font-weight: 400; }
+  .byline { display: flex; gap: 12px; align-items: center; font-family: var(--sans); font-size: 14px; color: var(--soft); padding: 14px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); margin-bottom: 36px; }
+  .dot { width: 36px; height: 36px; border-radius: 50%; background: var(--accent); color: var(--accent-ink); display: grid; place-items: center; font-weight: 800; font-size: 15px; }
+  h2 { font-family: var(--sans); font-size: 30px; line-height: 1.2; letter-spacing: -0.015em; margin: 60px 0 6px; font-weight: 800; }
+  h2 .num { color: var(--accent); margin-right: 8px; }
+  .sub { font-family: var(--sans); color: var(--soft); font-size: 16px; margin: 0 0 22px; }
+  h3 { font-family: var(--sans); font-size: 22px; margin: 38px 0 8px; font-weight: 700; letter-spacing: -0.01em; }
+  p { margin: 0 0 22px; }
+  .drop::first-letter { float: left; font-size: 74px; line-height: .86; padding: 6px 10px 0 0; font-family: var(--serif); font-weight: 700; color: var(--accent); }
+  strong { font-weight: 700; }
+  em { font-style: italic; }
+  code { font-family: var(--mono); font-size: 0.78em; background: var(--codebg); padding: 2px 6px; border-radius: 4px; }
+  pre { font-family: var(--mono); font-size: 14px; line-height: 1.55; background: var(--codebg); padding: 16px 18px; border-radius: 8px; overflow-x: auto; margin: 0 0 26px; }
+  ul, ol { margin: 0 0 22px; padding-left: 26px; }
+  li { margin-bottom: 8px; }
+  blockquote { margin: 34px 0; padding: 0 0 0 22px; border-left: 3px solid var(--ink); font-style: italic; font-size: 25px; line-height: 1.45; }
+  .pull { font-family: var(--sans); font-size: 26px; line-height: 1.35; font-weight: 700; letter-spacing: -0.01em; margin: 38px 0; padding: 0 6px; text-align: center; }
+  .pull span { color: var(--accent); }
+  .note, .warnbox, .goodbox { font-family: var(--sans); font-size: 16.5px; line-height: 1.55; border-radius: 10px; padding: 16px 18px; margin: 0 0 26px; border: 1px solid var(--line); background: var(--paper); }
+  .note b, .warnbox b, .goodbox b { display: block; font-size: 12.5px; letter-spacing: .07em; text-transform: uppercase; margin-bottom: 6px; }
+  .note b { color: var(--accent); }
+  .warnbox { border-left: 4px solid var(--warn); }
+  .warnbox b { color: var(--warn); }
+  .goodbox { border-left: 4px solid var(--good); }
+  .goodbox b { color: var(--good); }
+  figure { margin: 30px 0 34px; }
+  figcaption { font-family: var(--sans); font-size: 14px; color: var(--soft); text-align: center; margin-top: 10px; }
+  svg { width: 100%; height: auto; display: block; }
+  svg .box { fill: var(--paper); stroke: var(--line); stroke-width: 1.5; }
+  svg .hot { fill: var(--paper); stroke: var(--accent); stroke-width: 2; }
+  svg .badbox { fill: var(--paper); stroke: var(--bad); stroke-width: 2; }
+  svg .t { fill: var(--ink); font-family: var(--sans); font-size: 14px; }
+  svg .ts { fill: var(--soft); font-family: var(--sans); font-size: 12px; }
+  svg .tb { fill: var(--ink); font-family: var(--sans); font-size: 15px; font-weight: 700; }
+  svg .ta { fill: var(--accent); font-family: var(--sans); font-size: 13px; font-weight: 700; }
+  svg .tr { fill: var(--bad); font-family: var(--sans); font-size: 13px; font-weight: 700; }
+  svg .ln { stroke: var(--soft); stroke-width: 1.6; fill: none; }
+  svg .la { stroke: var(--accent); stroke-width: 2; fill: none; }
+  svg .lr { stroke: var(--bad); stroke-width: 2; fill: none; stroke-dasharray: 5 4; }
+  svg .fa { fill: var(--accent); }
+  svg .fs { fill: var(--soft); }
+  svg .fr { fill: var(--bad); }
+  table { width: 100%; border-collapse: collapse; font-family: var(--sans); font-size: 15px; line-height: 1.45; margin: 0 0 28px; }
+  th { text-align: left; font-size: 12px; letter-spacing: .06em; text-transform: uppercase; color: var(--soft); border-bottom: 2px solid var(--line); padding: 8px 10px 8px 0; }
+  td { border-bottom: 1px solid var(--line); padding: 10px 10px 10px 0; vertical-align: top; }
+  td:first-child { font-weight: 600; }
+  .y { color: var(--good); font-weight: 700; }
+  .n { color: var(--bad); font-weight: 700; }
+  .m { color: var(--warn); font-weight: 700; }
+  .toc { font-family: var(--sans); font-size: 15.5px; background: var(--paper); border: 1px solid var(--line); border-radius: 10px; padding: 16px 20px; margin: 0 0 30px; }
+  .toc ol { margin: 6px 0 0; padding-left: 22px; }
+  .toc li { margin-bottom: 3px; }
+  .toc a { color: var(--ink); text-decoration: none; border-bottom: 1px solid var(--line); }
+  .steps { counter-reset: s; list-style: none; padding-left: 0; }
+  .steps > li { counter-increment: s; position: relative; padding-left: 46px; margin-bottom: 16px; }
+  .steps > li::before { content: counter(s); position: absolute; left: 0; top: 1px; width: 30px; height: 30px; border-radius: 50%; background: var(--accent); color: var(--accent-ink); font-family: var(--sans); font-weight: 800; font-size: 15px; display: grid; place-items: center; }
+  .glossary dt { font-family: var(--sans); font-weight: 800; font-size: 17px; margin-top: 16px; }
+  .glossary dd { margin: 2px 0 0; }
+  .sep { text-align: center; letter-spacing: 1em; color: var(--soft); margin: 46px 0; font-size: 22px; }
+  .quiz li { margin-bottom: 12px; }
+  .tag { font-family: var(--sans); font-size: 12px; font-weight: 700; padding: 2px 8px; border-radius: 99px; border: 1px solid var(--line); white-space: nowrap; }
+  @media (max-width: 520px) {
+    article { font-size: 18px; }
+    h1 { font-size: 32px; }
+    h2 { font-size: 25px; }
+    .pull { font-size: 21px; }
+  }
+</style>
+</head>
+<body>
+<article>
+
+<p class="kicker">Regional Objects · The whole picture</p>
+<h1>Durable Objects, rebuilt for AI agents, explained from zero</h1>
+<p class="dek">What a "named object" is, why saving data safely is the hard part, how your current code works, why it can't match Cloudflare's speed, and what we're building instead.</p>
+<div class="byline"><div class="dot">RO</div><div>Written for you, the owner of this project · December 6, 2026 · about 25 minutes</div></div>
+
+<nav class="toc"><strong>In this piece</strong>
+<ol>
+  <li><a href="#s1">The idea: lockers with names</a></li>
+  <li><a href="#s2">The golden rule: never say "done" too early</a></li>
+  <li><a href="#s3">Agents are objects that do things</a></li>
+  <li><a href="#s4">Sandboxes and Unkernel</a></li>
+  <li><a href="#s5">How v1 (your current code) saves a turn</a></li>
+  <li><a href="#s6">Cloudflare Durable Objects in three minutes</a></li>
+  <li><a href="#s7">Why v1 can't reach Durable Objects speed</a></li>
+  <li><a href="#s8">The v2 design, piece by piece</a></li>
+  <li><a href="#s9">What happens when things break in v2</a></li>
+  <li><a href="#s10">What's being built right now</a></li>
+  <li><a href="#s11">Map of the code</a></li>
+  <li><a href="#s12">Glossary and self-check</a></li>
+</ol></nav>
+
+<p class="drop">Imagine you're building an AI assistant that books travel. A user asks it to find a flight. The agent searches, finds three options, and then has to wait two days for the user to pick one. Then it books the flight, and then it emails a receipt. Where does that agent "live" during those two days? What happens if the server running it crashes halfway through booking? Did the booking happen or not?</p>
+
+<p>Those questions are what this project is about. The whole system rests on one simple idea, so we'll start there and build up.</p>
+
+<h2 id="s1"><span class="num">1</span>The idea: lockers with names</h2>
+<p class="sub">What a "named object" actually is.</p>
+
+<p>Picture a wall of gym lockers. Each locker has a <strong>name</strong>, like locker #42. It holds <strong>its own stuff</strong>, which has nothing to do with locker #43. Most of the time it just <strong>sits there doing nothing</strong> until someone walks up and uses it.</p>
+
+<p>A <strong>named object</strong> is the digital version of a locker. It has an address, such as <code>agent/acme/travel-bot-7</code> or <code>approval/acme/invoice-881</code>. Anyone who knows that address can send it a message.</p>
+
+<figure>
+<svg viewBox="0 0 680 230" role="img" aria-label="Three named objects, each with its own database">
+  <g>
+    <rect class="box" x="20" y="60" width="140" height="110" rx="10"/>
+    <text class="ta" x="36" y="86">approval/acme/</text>
+    <text class="tb" x="36" y="106">invoice-881</text>
+    <rect class="hot" x="36" y="120" width="108" height="36" rx="6"/>
+    <text class="ts" x="48" y="143">own SQLite db</text>
+  </g>
+  <g>
+    <rect class="box" x="270" y="60" width="140" height="110" rx="10"/>
+    <text class="ta" x="286" y="86">agent/acme/</text>
+    <text class="tb" x="286" y="106">travel-bot-7</text>
+    <rect class="hot" x="286" y="120" width="108" height="36" rx="6"/>
+    <text class="ts" x="298" y="143">own SQLite db</text>
+  </g>
+  <g>
+    <rect class="box" x="520" y="60" width="140" height="110" rx="10"/>
+    <text class="ta" x="536" y="86">agent/globex/</text>
+    <text class="tb" x="536" y="106">support-bot</text>
+    <rect class="hot" x="536" y="120" width="108" height="36" rx="6"/>
+    <text class="ts" x="548" y="143">own SQLite db</text>
+  </g>
+  <text class="ts" x="20" y="30">Each object: a name, private data, one message at a time.</text>
+  <text class="ts" x="20" y="205">Sleeping objects cost only their stored bytes. No running program, no memory.</text>
+</svg>
+<figcaption>Every object is its own little world with its own tiny database.</figcaption>
+</figure>
+
+<p>Your objects have five properties. Everything else in the project builds on these five:</p>
+<ol class="steps">
+  <li><strong>Each object has its own tiny database.</strong> It's a private SQLite file. There's no giant shared database where every customer's data is mixed together.</li>
+  <li><strong>You talk to it with messages, one at a time.</strong> Send <code>approve</code> to <code>invoice-881</code>. The object handles that one message, updates its data and replies. One message in and one reply out is called a <strong>turn</strong>. Because only one turn runs at a time per object, you never get two updates fighting each other.</li>
+  <li><strong>The reply is a receipt.</strong> The system says "done" only once the change is safely stored. If the server dies a second later, a new server can show you that exact same receipt.</li>
+  <li><strong>Sending twice doesn't do it twice.</strong> Every message carries an <em>event ID</em>. If your Wi-Fi drops and you resend, the object recognizes the ID and returns the original receipt. Engineers call this <strong>idempotency</strong>.</li>
+  <li><strong>It can sleep for free and wake up later.</strong> An object can say "wake me in 24 hours" (an <strong>alarm</strong>). Until then it uses no memory and no running process. You measured this: 100,000 sleeping approvals fit in about 5 GB of storage, with nothing running.</li>
+</ol>
+
+<div class="note"><b>Why "regional"?</b>All the objects in one installation live in one cloud region, such as the US East or the EU. That keeps data in one legal jurisdiction and keeps the machines close together, so they can talk to each other quickly.</div>
+
+<h2 id="s2"><span class="num">2</span>The golden rule: never say "done" too early</h2>
+<p class="sub">The single most important idea in the whole system.</p>
+
+<p>Here's the danger. A server receives "approve invoice 881", updates the data in memory, replies "done!", and then crashes before writing the change to disk. The user believes the invoice is approved, but after the restart it isn't. The system <em>lied</em>.</p>
+
+<div class="pull">Only say "done" after the change is <span>stored somewhere that survives the crash.</span></div>
+
+<p>Every serious database follows this rule, and so does Cloudflare. The moment the system tells the client "done" is called the <strong>acknowledgement</strong>, and the rule is that the acknowledgement comes after durable storage. Durable means the data survives a crash.</p>
+
+<figure>
+<svg viewBox="0 0 680 210" role="img" aria-label="Timeline of a turn with crash points">
+  <line class="ln" x1="30" y1="100" x2="650" y2="100"/>
+  <circle class="fs" cx="60" cy="100" r="6"/><text class="t" x="34" y="80">message</text><text class="ts" x="34" y="130">arrives</text>
+  <circle class="fs" cx="200" cy="100" r="6"/><text class="t" x="168" y="80">handler runs</text><text class="ts" x="168" y="130">changes data</text>
+  <circle class="fa" cx="380" cy="100" r="8"/><text class="ta" x="330" y="80">stored durably</text><text class="ts" x="330" y="130">safe from here</text>
+  <circle class="fs" cx="540" cy="100" r="6"/><text class="t" x="505" y="80">reply "done"</text><text class="ts" x="505" y="130">acknowledgement</text>
+  <text class="tr" x="30" y="175">💥 crash before storage: change lost,</text>
+  <text class="tr" x="30" y="193">but nobody was told "done". Safe.</text>
+  <text class="ta" x="400" y="175">💥 crash after storage: change kept.</text>
+  <text class="ta" x="400" y="193">A retry returns the same receipt.</text>
+</svg>
+<figcaption>Crashing on either side of "stored durably" is safe. Only replying before storage is unsafe.</figcaption>
+</figure>
+
+<p>The whole speed problem comes down to one question: <strong>how fast can "stored durably" happen?</strong> Your current code stores durably in a slow way. Cloudflare does it in a fast way. The rebuild is about doing it the fast way, on your own servers.</p>
+
+<h2 id="s3"><span class="num">3</span>Agents are objects that do things</h2>
+<p class="sub">Where AI agents fit, and the problem nobody solves well.</p>
+
+<p>An AI agent in this system is just a named object of kind <code>agent</code>. Its database holds its conversation, its files and its history of runs. What makes it special is that it <em>does things in the outside world</em>:</p>
+<ul>
+  <li>It calls a model, such as Claude, and that costs money.</li>
+  <li>It runs tools: writes files, runs shell commands, opens GitHub pull requests.</li>
+  <li>It asks a human for approval, then waits for hours or days.</li>
+</ul>
+
+<p>The outside world is the problem. Saving our own data safely is solvable. But suppose the agent sends "charge the customer $50" to a payment API and the server crashes before the reply arrives. <strong>Did the charge happen?</strong> We genuinely don't know. Trying again might charge twice. Not trying might charge zero times.</p>
+
+<h3>Your solution: write it down before you do it</h3>
+<p>Your agent layer keeps a <strong>ledger of external calls</strong>, which the code calls <em>effects</em>. For every call:</p>
+<ol class="steps">
+  <li>Record "I am about to make call #7" durably, <em>before</em> touching the network.</li>
+  <li>Make the call.</li>
+  <li>Record the result durably.</li>
+  <li>If the worker crashed between steps 1 and 3, the ledger shows a started call with no result. The system marks it <strong>unknown</strong> instead of retrying blindly. An operator, or the provider's lookup API, can settle what really happened.</li>
+</ol>
+
+<table>
+  <tr><th>What goes wrong</th><th>What your system does</th></tr>
+  <tr><td>Worker dies before the call is recorded</td><td>Nothing happened. A new worker starts the call fresh.</td></tr>
+  <tr><td>Provider succeeds, reply is lost</td><td>Look up the call at the provider if it supports lookup. Otherwise mark it <em>unknown</em> and let an operator resolve it.</td></tr>
+  <tr><td>Model reply arrives after the user cancelled</td><td>Ignored. A cancelled run can't be revived.</td></tr>
+  <tr><td>Agent waits two days for approval</td><td>The object sleeps at zero cost. Approval wakes it on any worker.</td></tr>
+</table>
+
+<div class="goodbox"><b>This is your real edge</b>Cloudflare protects an object's <em>own storage</em> before replying. It doesn't keep a built-in, crash-safe ledger of outside calls with an "unknown" state and an operator workflow. Your agent layer does, and it's already built and tested. The rebuild keeps it unchanged.</div>
+
+<h2 id="s4"><span class="num">4</span>Sandboxes and Unkernel</h2>
+<p class="sub">How an agent runs a shell command without a computer running all day.</p>
+
+<p>Agents often need to run real commands, such as <code>sort names.txt</code> or a test suite. Running an AI's commands on your own server is dangerous, so they run in a <strong>sandbox</strong>: a throwaway, walled-off computer.</p>
+
+<p>Most agent platforms keep a whole virtual machine running for each agent, even while it waits two days for approval. That's expensive. Yours borrows a sandbox only for the few seconds a command needs, then throws it away.</p>
+
+<p><strong>Unkernel</strong> is an open-source project, not something we wrote. It's a real Linux kernel compiled to <em>WebAssembly</em>, a portable code format that runs inside a Node.js program. So a Linux computer boots inside an ordinary program in well under a second, with no VM to rent.</p>
+
+<figure>
+<svg viewBox="0 0 680 250" role="img" aria-label="Unkernel shell flow">
+  <rect class="hot" x="20" y="90" width="150" height="70" rx="10"/>
+  <text class="tb" x="36" y="118">Agent object</text><text class="ts" x="36" y="138">files + "run sort"</text>
+  <path class="la" d="M170 112 L250 112"/><polygon class="fa" points="250,106 262,112 250,118"/>
+  <text class="ts" x="176" y="100">copy of files</text>
+  <rect class="box" x="265" y="40" width="200" height="170" rx="10"/>
+  <text class="tb" x="282" y="66">Unkernel guest</text>
+  <text class="ts" x="282" y="88">Linux in WebAssembly</text>
+  <text class="t" x="282" y="118">• files in /work (memory)</text>
+  <text class="t" x="282" y="140">• no internet</text>
+  <text class="t" x="282" y="162">• 64 MB RAM, 20 s limit</text>
+  <text class="t" x="282" y="184">• thrown away after</text>
+  <path class="la" d="M465 140 L545 140"/><polygon class="fa" points="545,134 557,140 545,146"/>
+  <text class="ts" x="472" y="128">output + changes</text>
+  <rect class="hot" x="560" y="105" width="105" height="70" rx="10"/>
+  <text class="tb" x="572" y="133">One turn</text><text class="ts" x="572" y="153">files + result</text><text class="ts" x="572" y="167">saved together</text>
+</svg>
+<figcaption>The sandbox exists only while the command runs. File edits and the result are saved together, or not at all.</figcaption>
+</figure>
+
+<p>Your code for this lives in <code>guest-shell/</code> (the Node.js runner) and <code>crates/worker/src/guest.rs</code> (which starts it). For bigger jobs, such as real repositories, package installs or the internet, the plan is <strong>Daytona</strong>, a hosted sandbox provider. Its adapter is written but hasn't run against the real service yet.</p>
+
+<div class="sep">• • •</div>
+
+<h2 id="s5"><span class="num">5</span>How v1 (your current code) saves a turn</h2>
+<p class="sub">The part that works and is correct, but is slow.</p>
+
+<p>Here's what happens today when a message arrives at an object, step by step. This is <code>run_turn</code> in <code>crates/runtime/src/runtime.rs</code>:</p>
+
+<ol class="steps">
+  <li><strong>Claim ownership.</strong> The worker takes an <em>epoch</em>, an ownership ticket number, using a <em>conditional write</em> to cloud storage (S3). A conditional write means "only save this if nobody changed it since I looked", so two workers can never both win.</li>
+  <li><strong>Check you have the latest copy.</strong> Ask storage "is revision 41 still the newest?" That's a network round trip on every single turn.</li>
+  <li><strong>Run the handler</strong> on the local SQLite copy. This part is fast, taking microseconds to milliseconds.</li>
+  <li><strong>Read the entire database file</strong> back off disk.</li>
+  <li><strong>Upload the entire file to S3</strong> as a new snapshot, named by its SHA-256 fingerprint.</li>
+  <li><strong>Publish the new head</strong> with another conditional write: "revision 42 is now this snapshot, and my epoch is still valid."</li>
+  <li><strong>Only now reply "done".</strong> The golden rule holds.</li>
+</ol>
+
+<figure>
+<svg viewBox="0 0 680 220" role="img" aria-label="v1 turn: whole snapshot to S3">
+  <rect class="box" x="20" y="70" width="150" height="80" rx="10"/>
+  <text class="tb" x="36" y="100">Worker</text><text class="ts" x="36" y="120">runs handler on</text><text class="ts" x="36" y="136">local SQLite copy</text>
+  <path class="lr" d="M170 95 L470 95"/><polygon class="fr" points="470,89 482,95 470,101"/>
+  <text class="tr" x="200" y="85">upload the WHOLE database, every turn</text>
+  <path class="ln" d="M170 128 L470 128"/><polygon class="fs" points="470,122 482,128 470,134"/>
+  <text class="ts" x="200" y="148">+ check head, + conditional publish</text>
+  <rect class="badbox" x="485" y="60" width="175" height="100" rx="10"/>
+  <text class="tb" x="500" y="90">S3 (one region)</text><text class="ts" x="500" y="112">snapshots + shard</text><text class="ts" x="500" y="128">records (heads,</text><text class="ts" x="500" y="144">epochs, alarm hints)</text>
+  <text class="ts" x="20" y="200">Workers also ask "is there work?" every 500 ms, by scanning shard records in S3.</text>
+</svg>
+<figcaption>Correct, but every write pays several S3 round trips and uploads the whole object.</figcaption>
+</figure>
+
+<p>How does a sleeping object wake up? Objects are grouped into 4,096 <strong>shards</strong> (record files in S3). Each shard lists its objects' heads and next alarm times. Workers <strong>poll</strong>: every 500 ms they scan the shards and ask "is anything due?"</p>
+
+<p>This design is safe, and that's a real achievement. Your tests kill workers at every step and the receipts survive. But look at what it costs:</p>
+
+<table>
+  <tr><th>Cost</th><th>Why it hurts</th></tr>
+  <tr><td>Whole database uploaded per turn</td><td>An agent with a long transcript and files re-uploads all of it to change one line. The cost grows with the object, not with the change.</td></tr>
+  <tr><td>Several S3 round trips per turn</td><td>S3 requests take tens of milliseconds each. That makes the latency floor far higher than Cloudflare's.</td></tr>
+  <tr><td>500 ms polling</td><td>A message can wait up to half a second just to be noticed. Your shell-mix runs took about 1.5 s each, mostly waiting.</td></tr>
+  <tr><td>Shared shard records</td><td>Unrelated objects in the same shard collide on the same conditional write. There are also hard caps: 128 keys per shard, about 524k keys in total.</td></tr>
+</table>
+
+<p>Measured on your machine: about <strong>192 accepted openings per second</strong>, with p99 latency of <strong>350–390 ms</strong>. The targets were 200/s and 250 ms. "p99" means 99% of requests were faster than that number.</p>
+
+<h2 id="s6"><span class="num">6</span>Cloudflare Durable Objects in three minutes</h2>
+<p class="sub">What we're competing with, and copying the good parts of.</p>
+
+<p>Cloudflare invented the "named locker" pattern as a product, called Durable Objects. Here's what makes it fast:</p>
+<ul>
+  <li><strong>The object stays in memory while it's busy.</strong> No reloading between messages.</li>
+  <li><strong>Its SQLite database sits right next to the code,</strong> on the same machine, so reads cost microseconds.</li>
+  <li><strong>Writes are saved by sending only the changes</strong> (SQLite's change log) to a few nearby machines. The reply waits only until enough of them confirm. That takes milliseconds, not hundreds of milliseconds.</li>
+  <li><strong>Output gates:</strong> the object can keep working, but nothing it says to the outside world is released until its writes are confirmed. That's the golden rule, enforced automatically.</li>
+  <li><strong>Messages go straight to the object's current home.</strong> No polling.</li>
+</ul>
+
+<p>Cloudflare does market Durable Objects for agents: its Agents SDK is built on them. But for agents that do real work, there are gaps:</p>
+<table>
+  <tr><th>Gap for agents</th><th>Detail</th></tr>
+  <tr><td>No ledger of outside calls</td><td>Storage is protected. "Did my tool call actually run?" isn't answered for you.</td></tr>
+  <tr><td>Sandboxes are a separate product</td><td>Shell access comes from separately billed containers. File edits and the agent's state aren't saved atomically together.</td></tr>
+  <tr><td>Tight limits per object</td><td>Memory and CPU limits are sized for short web requests, not long agent steps.</td></tr>
+  <tr><td>Cloudflare only</td><td>You can't run it on your own AWS account or in your own region.</td></tr>
+</table>
+
+<blockquote>The goal: Durable Objects speed and behavior, plus a native agent layer, running wherever you want.</blockquote>
+
+<h2 id="s7"><span class="num">7</span>Why v1 can't reach Durable Objects speed</h2>
+<p class="sub">Tuning can't fix it. It's the shape of the design.</p>
+
+<p>No tuning makes "upload the whole database to S3 before every reply" take a few milliseconds. S3 is built for big, durable, cheap files, not for thousands of tiny writes a second with millisecond latency. So we keep what's good and replace what's structurally slow.</p>
+
+<table>
+  <tr><th>Part</th><th>Verdict</th><th>Why</th></tr>
+  <tr><td>Handler interface</td><td class="y">Keep</td><td>Simple and correct: run one message in one SQLite transaction.</td></tr>
+  <tr><td>Receipts, event IDs, idempotency</td><td class="y">Keep</td><td>Exactly the right semantics.</td></tr>
+  <tr><td>Agent layer: ledger, approvals, cancel</td><td class="y">Keep</td><td>The differentiator, and already tested.</td></tr>
+  <tr><td>Sandbox adapters</td><td class="y">Keep</td><td>Unkernel works, and Daytona is next.</td></tr>
+  <tr><td>Epoch ownership via conditional write</td><td class="y">Keep, used rarely</td><td>Still how a worker claims an object, but only on takeover, not on every turn.</td></tr>
+  <tr><td>Whole-snapshot upload per turn</td><td class="n">Replace</td><td>Becomes "send only changed pages to 3 replicas".</td></tr>
+  <tr><td>Per-turn head check</td><td class="n">Replace</td><td>The owner stays the owner until it's fenced.</td></tr>
+  <tr><td>500 ms polling</td><td class="n">Replace</td><td>Becomes direct routing to the owner, with in-memory timers.</td></tr>
+</table>
+
+<div class="sep">• • •</div>
+
+<h2 id="s8"><span class="num">8</span>The v2 design, piece by piece</h2>
+<p class="sub">Five ideas. Each one is simple on its own.</p>
+
+<h3>Idea 1: save only the pages that changed</h3>
+<p>A SQLite database file is made of <strong>pages</strong>, fixed blocks of 4 KB each. When a turn changes one row, typically only 1 to 4 pages change. SQLite can record changes in a side file called the <strong>write-ahead log (WAL)</strong> before folding them into the main file.</p>
+<p>So after each turn, we read the WAL and pick out exactly the pages this turn wrote. That's a <strong>page delta</strong>: a short list of "page 1 now looks like this, page 37 now looks like this". Replaying every delta in order onto an empty file rebuilds the database byte for byte. A turn that changes a few rows ships a few KB instead of the whole database.</p>
+
+<pre>v1: send the whole database (8 MB max)   every turn
+v2: send ~4–16 KB of changed pages        every turn</pre>
+
+<h3>Idea 2: a log on three replicas, and two is enough</h3>
+<p>Instead of S3, each turn's delta becomes one <strong>entry</strong> in that object's <strong>log</strong>, an ordered list: entry 1, entry 2, entry 3, and so on. The log is copied to <strong>three replica servers</strong>. Each replica writes the entry to its disk and forces it to physically land with <code>fsync</code>, which means "really, truly write this now".</p>
+<p>The owner replies "done" as soon as <strong>two of the three</strong> confirm. Two out of three is a <strong>majority</strong>, or <strong>quorum</strong>. Why a majority? Any two majorities of three servers always share at least one server. So whoever looks later at <em>any</em> majority is guaranteed to find every confirmed entry. Lose one replica entirely and nothing is lost.</p>
+
+<figure>
+<svg viewBox="0 0 680 270" role="img" aria-label="v2 turn: delta to three replicas, reply at two">
+  <rect class="hot" x="20" y="100" width="170" height="90" rx="10"/>
+  <text class="tb" x="36" y="128">Owner worker</text><text class="ts" x="36" y="148">object hot in memory</text><text class="ts" x="36" y="166">turn → page delta</text>
+  <rect class="box" x="430" y="20" width="160" height="56" rx="10"/><text class="tb" x="446" y="45">Replica A</text><text class="ta" x="446" y="64">✓ fsync'd</text>
+  <rect class="box" x="430" y="117" width="160" height="56" rx="10"/><text class="tb" x="446" y="142">Replica B</text><text class="ta" x="446" y="161">✓ fsync'd</text>
+  <rect class="box" x="430" y="214" width="160" height="56" rx="10"/><text class="tb" x="446" y="239">Replica C</text><text class="ts" x="446" y="258">slow… catches up later</text>
+  <path class="la" d="M190 130 L425 50"/><polygon class="fa" points="421,43 433,48 424,56"/>
+  <path class="la" d="M190 145 L425 145"/><polygon class="fa" points="425,139 437,145 425,151"/>
+  <path class="ln" d="M190 160 L425 240"/><polygon class="fs" points="421,234 433,242 424,246"/>
+  <text class="ta" x="215" y="215">2 of 3 confirmed → reply "done"</text>
+  <text class="ts" x="215" y="233">a few KB, milliseconds, same region</text>
+  <text class="ts" x="604" y="148">S3 only for</text><text class="ts" x="604" y="164">ownership +</text><text class="ts" x="604" y="180">old snapshots</text>
+</svg>
+<figcaption>The reply waits for the fastest two durable copies, not the slowest, and never for S3.</figcaption>
+</figure>
+
+<h3>Idea 3: epochs and sealing (how an old owner gets locked out)</h3>
+<p>The scariest bug in any system like this is <strong>two owners at once</strong>. Worker 1 freezes for 30 seconds (say a long garbage-collection pause or a network hiccup), so Worker 2 takes over the object. Then Worker 1 wakes up and keeps writing as if nothing happened. If both writes count, the object's history forks and data is corrupted.</p>
+<p>The fix is <strong>epochs</strong>: ownership ticket numbers that only go up. Taking over an object works like this:</p>
+<ol class="steps">
+  <li>Worker 2 gets a new epoch, say 8, from the conditional write in S3. Only one worker can ever get epoch 8.</li>
+  <li>Worker 2 <strong>seals</strong> a majority of replicas at epoch 8. Each sealed replica promises: "I will reject anything from an epoch below 8, forever."</li>
+  <li>Worker 2 reads the most up-to-date log among the sealed replicas, and adds an <code>EpochStart</code> marker entry. Once that marker is on a majority, everything before it is officially confirmed.</li>
+  <li>When Worker 1 wakes up and tries to write with epoch 7, at least one of any two replicas it reaches has promised epoch 8 and says <strong>"Fenced"</strong>. Worker 1 can never get a majority again. It stops.</li>
+</ol>
+<div class="note"><b>This is Raft</b>These rules are the log-replication half of <em>Raft</em>, a famous, mathematically proven protocol for keeping copies in sync. Normal Raft also runs an election to pick a leader. We don't need one, because the S3 conditional write already decides who the owner is. Using a proven design is deliberate: inventing new replication protocols is where systems quietly lose data.</div>
+
+<h3>Idea 4: a hash chain (every entry vouches for everything before it)</h3>
+<p>Each entry carries a fingerprint (a SHA-256 hash) computed from its own contents <em>plus the fingerprint of the entry before it</em>. Change any old entry and every fingerprint after it changes. So two replicas can compare a single fingerprint to know their whole histories are identical up to that point. Replicas also recompute every fingerprint themselves rather than trusting the sender.</p>
+
+<h3>Idea 5: group commit (thousands of writes, one disk flush)</h3>
+<p><code>fsync</code> is the slow part of writing to disk, often a millisecond or more. If each replica did one fsync per turn, it would top out at around a thousand turns per second. So a replica collects every request that arrived in the last moment, from many different objects, and writes them all in <strong>one</strong> transaction with <strong>one</strong> fsync. Then it answers them all. Throughput grows with load, and latency stays at about one flush.</p>
+
+<h3>Coming next: direct routing and hot objects</h3>
+<p>Once the commit path is fast, polling becomes the bottleneck. The next milestone sends each message <strong>straight to the object's owner</strong>, found in a small directory, and keeps busy objects <strong>open in memory</strong> with timers in memory too. Only idle objects get written down and evicted. That's the "messages go straight home" property from Durable Objects.</p>
+
+<figure>
+<svg viewBox="0 0 680 140" role="img" aria-label="Latency budget comparison">
+  <text class="tb" x="20" y="28">Rough time to acknowledge one small turn</text>
+  <text class="t" x="20" y="64">v1 (measured p99)</text>
+  <rect x="190" y="50" width="460" height="20" rx="4" style="fill: var(--bad); opacity: .85"/>
+  <text class="ts" x="560" y="90">~350–390 ms</text>
+  <text class="t" x="20" y="120">v2 (target, same region)</text>
+  <rect x="190" y="106" width="14" height="20" rx="4" style="fill: var(--accent)"/>
+  <text class="ta" x="214" y="121">single-digit ms (target, not yet measured)</text>
+</svg>
+<figcaption>v2's number is a design target until the benchmark runs. We'll publish measured numbers only.</figcaption>
+</figure>
+
+<h2 id="s9"><span class="num">9</span>What happens when things break in v2</h2>
+<p class="sub">Walk through each one. If you can explain these, you own the design.</p>
+
+<table>
+  <tr><th>Failure</th><th>What happens</th><th>Data safe?</th></tr>
+  <tr><td>Owner dies <em>before</em> 2 replicas confirm</td><td>The client never got "done". A new owner recovers, and the half-written entry is either adopted (if a sealed replica has it) or discarded. The client retries with the same event ID and gets one consistent outcome.</td><td class="y">Yes</td></tr>
+  <tr><td>Owner dies <em>after</em> 2 confirm, before replying</td><td>The entry is on a majority, so every future recovery sees it. The retry returns the original receipt.</td><td class="y">Yes</td></tr>
+  <tr><td>One replica dies</td><td>The other two still form a majority, so service continues. The dead one catches up from the owner when it returns.</td><td class="y">Yes</td></tr>
+  <tr><td>Two replicas die</td><td>No majority, so the owner refuses to say "done" and reports "unconfirmed". The service pauses writes instead of lying.</td><td class="y">Yes, paused</td></tr>
+  <tr><td>Old owner wakes up after a takeover</td><td>Its epoch is fenced on a majority. Its writes are rejected and it stops.</td><td class="y">Yes</td></tr>
+  <tr><td>Network delivers an old message late</td><td>Replicas only cut history at a real conflict, never for a stale duplicate. The hash chain detects any mismatch.</td><td class="y">Yes</td></tr>
+  <tr><td>Agent tool call in flight during the crash</td><td>The effect ledger marks it <em>unknown</em>, and the operator or provider lookup resolves it. Same as v1.</td><td class="m">Explicitly uncertain</td></tr>
+  <tr><td>The whole region goes down</td><td>Downtime. Restore from backups, with dispatch paused until reconciled. This is out of scope for one region.</td><td class="m">Restore</td></tr>
+</table>
+
+<div class="warnbox"><b>One rule you must never break</b>An epoch number may be used for recovery <strong>only once, ever</strong>. If the same epoch recovered twice, two different entries could claim the same slot and break the guarantees. The S3 conditional write is what makes every epoch unique, which is why it stays in the design.</div>
+
+<h2 id="s10"><span class="num">10</span>What's being built right now</h2>
+<p class="sub">Milestone 1: the fast commit path. Work runs in parallel.</p>
+
+<table>
+  <tr><th>Piece</th><th>Who</th><th>Status</th></tr>
+  <tr><td>Log protocol: entries, hash chain, replica rules, owner recovery, quorum appends (<code>crates/log</code>)</td><td>Claude (lead)</td><td><span class="tag">done · 15 tests</span></td></tr>
+  <tr><td>Durable replica: SQLite storage, group commit, HTTP server and client (<code>crates/replica</code>)</td><td>Gemini Neon</td><td><span class="tag">in progress</span></td></tr>
+  <tr><td>Page capture from SQLite's WAL, with byte-exact replay tests</td><td>GPT Astra</td><td><span class="tag">in progress</span></td></tr>
+  <tr><td>Fault-injection simulation: crashes, lost replies, stale messages, racing owners</td><td>GPT Astra</td><td><span class="tag">in progress</span></td></tr>
+  <tr><td>Wire the runtime's turn path onto the log; keep handlers and agents unchanged</td><td>Claude</td><td><span class="tag">next</span></td></tr>
+  <tr><td>Benchmark vs v1 on the same machine; then direct routing and hot objects (milestone 2); compaction (milestone 3)</td><td>All</td><td><span class="tag">planned</span></td></tr>
+</table>
+
+<p>Each piece is reviewed before it's merged. The rule throughout: <strong>publish measured numbers only</strong>. If v2 is fast, the benchmark will show it.</p>
+
+<h2 id="s11"><span class="num">11</span>Map of the code</h2>
+<p class="sub">Where each idea lives.</p>
+<table>
+  <tr><th>Folder</th><th>What it is</th></tr>
+  <tr><td><code>crates/runtime</code></td><td>The object engine: turns, receipts, alarms, the handler interface. <code>approval.rs</code> is the simplest object; read it first.</td></tr>
+  <tr><td><code>crates/agent</code></td><td>The agent object: runs, tools, the effect ledger, approvals, cancellation.</td></tr>
+  <tr><td><code>crates/worker</code></td><td>Background process that runs model calls, tools and sandboxes for agents.</td></tr>
+  <tr><td><code>crates/server</code></td><td>The HTTP front door: authentication, tenants, routes, operator tools.</td></tr>
+  <tr><td><code>crates/regional-store</code></td><td>v1's S3 storage: snapshots and shard records. Becomes ownership-only in v2.</td></tr>
+  <tr><td><code>crates/log</code> <span class="tag">new</span></td><td>v2's replicated log protocol.</td></tr>
+  <tr><td><code>crates/replica</code> <span class="tag">new</span></td><td>v2's durable replica server.</td></tr>
+  <tr><td><code>crates/sandbox</code>, <code>guest-shell</code></td><td>Daytona adapter; the Unkernel shell runner.</td></tr>
+  <tr><td><code>integrations/mcp</code></td><td>Lets Claude Code and other MCP clients drive an agent object.</td></tr>
+  <tr><td><code>qualification</code>, <code>ops</code></td><td>Benchmarks, endurance runs, crash drills and their evidence.</td></tr>
+</table>
+
+<h2 id="s12"><span class="num">12</span>Glossary and self-check</h2>
+
+<dl class="glossary">
+  <dt>Named object</dt><dd>A small, addressable thing with private durable data that handles one message at a time.</dd>
+  <dt>Turn</dt><dd>One message in, one transaction, one reply out.</dd>
+  <dt>Receipt</dt><dd>The stored reply to a message, retrievable again by its event ID.</dd>
+  <dt>Idempotent</dt><dd>Doing it twice has the same effect as doing it once.</dd>
+  <dt>Durable</dt><dd>Survives a crash, because it's physically on disk (after fsync) on enough machines.</dd>
+  <dt>Acknowledgement</dt><dd>The moment the system tells the client "done". It must come after durable storage.</dd>
+  <dt>Epoch</dt><dd>An ownership ticket number that only goes up. A higher epoch locks out every lower one.</dd>
+  <dt>Fencing / sealing</dt><dd>Making replicas promise to reject older epochs, so a stale owner can't write.</dd>
+  <dt>Quorum / majority</dt><dd>More than half: 2 of 3. Any two majorities overlap, which is the whole trick.</dd>
+  <dt>Page delta</dt><dd>The list of 4 KB database pages one turn changed.</dd>
+  <dt>WAL</dt><dd>SQLite's write-ahead log: where changed pages are written before being folded into the main file.</dd>
+  <dt>Hash chain</dt><dd>Each entry's fingerprint includes the previous fingerprint, so one hash vouches for the whole history.</dd>
+  <dt>Group commit</dt><dd>Batching many writes into one disk flush.</dd>
+  <dt>Effect / unknown outcome</dt><dd>An outside call (model, tool, API) recorded before it runs. If a crash hides its result, it's marked unknown instead of retried blindly.</dd>
+  <dt>Unkernel</dt><dd>Linux compiled to WebAssembly. A disposable computer that runs inside a program.</dd>
+  <dt>Raft</dt><dd>A proven protocol for keeping log copies identical across servers. v2 reuses its replication rules.</dd>
+</dl>
+
+<h3>Can you answer these without scrolling up?</h3>
+<ol class="quiz">
+  <li>Why is it safe for a server to crash <em>before</em> data is stored durably, but not to reply before?</li>
+  <li>What does an event ID protect against?</li>
+  <li>Why does v1 get slower as an agent's history grows, while v2 doesn't?</li>
+  <li>Why is 2 of 3 enough, and why not 1 of 3?</li>
+  <li>An old owner wakes up after a takeover. Exactly what stops its next write?</li>
+  <li>Why must an epoch never be used for recovery twice?</li>
+  <li>An agent's payment call was in flight when the worker died. What does the system do, and why not just retry?</li>
+  <li>What is Unkernel, and why is it cheaper than a VM per agent?</li>
+  <li>Name two things Durable Objects does better than v2 will, and two things v2 does that Durable Objects doesn't.</li>
+</ol>
+
+<p>If you can answer all nine out loud, you understand this system better than most people who will reply to your posts about it.</p>
+
+</article>
+</body>
+</html>
