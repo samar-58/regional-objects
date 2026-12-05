@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-use regional_log::{capture, open_object_db, restore_object_db};
+use regional_log::{open_object_db, restore_object_db, WalCapture};
 use rusqlite::{Connection, Transaction};
 
 use crate::backend::{DeltaBackend, HeadCheck, TurnDelta};
@@ -34,6 +34,10 @@ use crate::handler::Handler;
 use crate::key::ObjectKey;
 use crate::runtime::{backoff, lock, Limits, Runtime, TurnOut};
 use crate::store::{self, Staged, Turn};
+
+/// WAL frames an open object accumulates before its capturer checkpoints
+/// them into the database file (about 1 MiB at 4 KiB pages).
+const CHECKPOINT_FRAMES: u32 = 256;
 
 /// Open objects owned by one worker.
 pub(crate) struct Hot {
@@ -70,6 +74,8 @@ struct HotState {
     /// Open database. Its state is `committed` plus every queued or in-flight
     /// turn. `None` means the local copy must be loaded.
     conn: Option<Connection>,
+    /// Incremental page capture for `conn`, opened and dropped with it.
+    capture: Option<WalCapture>,
     /// Revision confirmed published.
     committed: i64,
     /// Revision of the local database.
@@ -165,6 +171,7 @@ impl Hot {
 
 /// Close and delete the local copy without touching ownership or the queue.
 fn unload(st: &mut HotState, path: &Path) {
+    st.capture = None;
     st.conn = None;
     store::remove(path);
     st.committed = 0;
@@ -223,6 +230,7 @@ impl Runtime {
             }
         };
         st.conn = Some(conn);
+        st.capture = Some(WalCapture::new(&slot.path).with_checkpoint_frames(CHECKPOINT_FRAMES));
         Ok(true)
     }
 
@@ -418,7 +426,11 @@ impl Runtime {
                 }
                 Ok(Staged::Committed { receipt, hint }) => {
                     let captured = metrics.time(Stage::SnapshotRead, || {
-                        capture(st.conn.as_ref().expect("loaded"), &slot.path)
+                        let HotState { conn, capture, .. } = &mut *st;
+                        capture
+                            .as_mut()
+                            .expect("capture opened with the database")
+                            .capture(conn.as_ref().expect("loaded"))
                     });
                     let delta = match captured {
                         Ok(Some(delta)) => delta,
