@@ -266,29 +266,44 @@ impl Leader {
     /// Append one entry created by this epoch and return once a majority has
     /// stored it. On `Err` the leader is poisoned.
     pub fn append(&mut self, payload: Payload) -> Result<LogPos, LeaderError> {
+        let mut positions = self.append_batch(vec![payload])?;
+        Ok(positions.pop().expect("one position per payload"))
+    }
+
+    /// Append several entries created by this epoch in one quorum round and
+    /// return their positions once a majority has stored all of them. On
+    /// `Err` none of them is known to be committed, `log()` keeps only the
+    /// earlier committed entries, and the leader is poisoned.
+    pub fn append_batch(&mut self, payloads: Vec<Payload>) -> Result<Vec<LogPos>, LeaderError> {
         if let Some(e) = &self.poisoned {
             return Err(e.clone());
         }
+        if payloads.is_empty() {
+            return Ok(Vec::new());
+        }
         let committed = self.log.len();
-        let result = self.replicate(payload);
+        let result = self.replicate(payloads);
         if let Err(e) = &result {
-            // `log()` promises committed entries only. The uncertain entry may
-            // still survive on replicas, where a later recovery decides it.
+            // `log()` promises committed entries only. The uncertain entries
+            // may still survive on replicas, where a later recovery decides.
             self.log.truncate(committed);
             self.poisoned = Some(e.clone());
         }
         result
     }
 
-    fn replicate(&mut self, payload: Payload) -> Result<LogPos, LeaderError> {
-        let prev = self.last().map_or(Hash::GENESIS, |p| p.hash);
-        let entry = Entry {
-            seq: self.log.len() as u64 + 1,
-            epoch: self.epoch,
-            payload,
-        };
-        let hash = chain(&prev, &entry);
-        self.log.push(Stored { entry, hash });
+    fn replicate(&mut self, payloads: Vec<Payload>) -> Result<Vec<LogPos>, LeaderError> {
+        let first = self.log.len() as u64 + 1;
+        for payload in payloads {
+            let prev = self.last().map_or(Hash::GENESIS, |p| p.hash);
+            let entry = Entry {
+                seq: self.log.len() as u64 + 1,
+                epoch: self.epoch,
+                payload,
+            };
+            let hash = chain(&prev, &entry);
+            self.log.push(Stored { entry, hash });
+        }
         let target = self.log.len() as u64;
         let n = self.replicas.len();
         let need = quorum(n);
@@ -296,13 +311,13 @@ impl Leader {
 
         let (tx, rx) = mpsc::channel();
         let mut outstanding = 0;
-        // Send only the new entry. A replica that lacks its predecessor
+        // Send only the new entries. A replica that lacks their predecessor
         // answers Mismatch with its last position, and the rewind below sends
         // exactly the missing suffix. Resending from a remembered position
         // instead would grow every request to a replica whose acknowledgements
         // keep arriving after the quorum.
         for i in 0..n {
-            self.send(i, target - 1, &tx);
+            self.send(i, first - 1, &tx);
             outstanding += 1;
         }
         let mut rewinds = vec![0u8; n];
@@ -352,13 +367,15 @@ impl Leader {
                 "seq {target} stored on {acked} of {n} replicas, need {need}"
             )));
         }
-        Ok(self.log[target as usize - 1].pos())
+        Ok(self.log[first as usize - 1..]
+            .iter()
+            .map(Stored::pos)
+            .collect())
     }
 
     /// Send replica `i` every entry after seq `from`.
     fn send(&self, i: usize, from: Seq, tx: &mpsc::Sender<Reply<AppendReply>>) {
-        let len = self.log.len() as u64;
-        let from = from.min(len - 1);
+        debug_assert!(from <= self.log.len() as u64);
         let req = AppendRequest {
             leader_epoch: self.epoch,
             prev_seq: from,
@@ -807,6 +824,39 @@ mod tests {
             "largest request to the late replica had {} entries",
             late.largest.load(Ordering::SeqCst)
         );
+    }
+
+    #[test]
+    fn append_batch_commits_every_entry_in_one_round() {
+        let (mem, reps) = cluster(3);
+        let mut a = Leader::recover("k", 1, reps.clone()).unwrap();
+        let positions = a.append_batch(vec![turn(1), turn(2), turn(3)]).unwrap();
+        assert_eq!(
+            positions.iter().map(|p| p.seq).collect::<Vec<_>>(),
+            [2, 3, 4]
+        );
+        assert_eq!(positions.last().copied(), a.last());
+        // A replica that missed the whole batch catches up on the next one.
+        mem[2].set_down(true);
+        a.append_batch(vec![turn(4), turn(5)]).unwrap();
+        mem[2].set_down(false);
+        mem[0].set_down(true);
+        a.append_batch(vec![turn(6)]).unwrap();
+        assert_eq!(turn_tags(&mem[2].entries("k")), vec![1, 2, 3, 4, 5, 6]);
+        let b = Leader::recover("k", 2, reps).unwrap();
+        assert_eq!(turn_tags(b.log()), vec![1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn failed_batch_leaves_only_committed_entries() {
+        let (mem, reps) = cluster(3);
+        let mut a = Leader::recover_with("k", 1, reps, Duration::from_millis(100)).unwrap();
+        a.append(turn(1)).unwrap();
+        mem[1].set_down(true);
+        mem[2].set_down(true);
+        assert!(a.append_batch(vec![turn(2), turn(3)]).is_err());
+        assert_eq!(turn_tags(a.log()), vec![1]);
+        assert!(a.append_batch(Vec::new()).is_err(), "poisoned");
     }
 
     #[test]
