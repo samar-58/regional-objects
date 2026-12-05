@@ -5,7 +5,8 @@ use std::thread;
 use std::time::Duration;
 
 use regional_log::{
-    AppendReply, AppendRequest, Epoch, MemReplica, Replica, ReplicaError, SealReply, Seq, Stored,
+    AppendReply, AppendRequest, Base, Epoch, InstallReply, InstallRequest, KeyHint, MemReplica,
+    Replica, ReplicaError, SealReply, Seq, Stored,
 };
 
 pub struct Rng(pub u64);
@@ -33,12 +34,18 @@ pub enum Mode {
     LoseReply,
 }
 
+#[derive(Clone)]
+enum Recorded {
+    Append(String, AppendRequest),
+    Install(String, InstallRequest),
+}
+
 struct Link {
     rng: Rng,
     mode: Mode,
     crash_rounds: usize,
     partition_rounds: usize,
-    history: VecDeque<(String, AppendRequest)>,
+    history: VecDeque<Recorded>,
 }
 
 impl Link {
@@ -58,8 +65,19 @@ fn unavailable() -> ReplicaError {
 
 impl Node {
     pub fn new(seed: u64) -> Self {
+        Self::with_replica(seed, MemReplica::new())
+    }
+
+    pub fn with_compaction(seed: u64, compact_entries: u64, compact_bytes: usize) -> Self {
+        Self::with_replica(
+            seed,
+            MemReplica::with_compaction(compact_entries, compact_bytes),
+        )
+    }
+
+    fn with_replica(seed: u64, inner: MemReplica) -> Self {
         Self {
-            inner: MemReplica::new(),
+            inner,
             link: Mutex::new(Link {
                 rng: Rng(seed),
                 mode: Mode::Healthy,
@@ -91,9 +109,13 @@ impl Node {
         self.inner.entries(key)
     }
 
+    pub fn snapshot(&self, key: &str) -> (Option<Base>, Vec<Stored>) {
+        self.inner.snapshot(key)
+    }
+
     fn call<T>(
         &self,
-        append: Option<(&str, &AppendRequest)>,
+        record: Option<Recorded>,
         apply: impl FnOnce(&MemReplica) -> Result<T, ReplicaError>,
     ) -> Result<T, ReplicaError> {
         let (delay_request, delay_reply, lose_reply, replay) = {
@@ -136,15 +158,22 @@ impl Node {
             if link.down() {
                 return Err(unavailable());
             }
-            if let Some((key, req)) = replay {
-                self.inner.append(&key, &req)?;
+            if let Some(op) = replay {
+                match op {
+                    Recorded::Append(key, req) => {
+                        let _ = self.inner.append(&key, &req)?;
+                    }
+                    Recorded::Install(key, req) => {
+                        let _ = self.inner.install(&key, &req)?;
+                    }
+                }
             }
             let result = apply(&self.inner);
-            if let Some((key, req)) = append {
+            if let Some(op) = record {
                 if link.history.len() == 8 {
                     link.history.pop_front();
                 }
-                link.history.push_back((key.into(), req.clone()));
+                link.history.push_back(op);
             }
             result
         };
@@ -165,7 +194,9 @@ impl Replica for Node {
     }
 
     fn append(&self, key: &str, req: &AppendRequest) -> Result<AppendReply, ReplicaError> {
-        self.call(Some((key, req)), |r| r.append(key, req))
+        self.call(Some(Recorded::Append(key.into(), req.clone())), |r| {
+            r.append(key, req)
+        })
     }
 
     fn read(&self, key: &str, from: Seq, max: usize) -> Result<Vec<Stored>, ReplicaError> {
@@ -174,6 +205,20 @@ impl Replica for Node {
 
     fn due(&self, now: i64, limit: usize) -> Result<Vec<(String, i64)>, ReplicaError> {
         self.call(None, |r| r.due(now, limit))
+    }
+
+    fn install(&self, key: &str, req: &InstallRequest) -> Result<InstallReply, ReplicaError> {
+        self.call(Some(Recorded::Install(key.into(), req.clone())), |r| {
+            r.install(key, req)
+        })
+    }
+
+    fn base(&self, key: &str) -> Result<Option<Base>, ReplicaError> {
+        self.call(None, |r| r.base(key))
+    }
+
+    fn hints(&self, keys: &[String]) -> Result<Vec<Option<KeyHint>>, ReplicaError> {
+        self.call(None, |r| r.hints(keys))
     }
 }
 
@@ -188,6 +233,16 @@ impl Cluster {
             key,
             nodes: (0..n).map(|_| Arc::new(Node::new(rng.next()))).collect(),
         }
+    }
+
+    pub fn with_compaction(key: String, n: usize, rng: &mut Rng) -> Self {
+        let nodes = (0..n)
+            .map(|_| {
+                let threshold = 3 + rng.pick(5) as u64;
+                Arc::new(Node::with_compaction(rng.next(), threshold, 0))
+            })
+            .collect();
+        Self { key, nodes }
     }
 
     pub fn replicas(&self) -> Vec<Arc<dyn Replica>> {

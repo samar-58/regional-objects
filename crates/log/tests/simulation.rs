@@ -18,15 +18,25 @@ use regional_log::{quorum, Leader, LeaderError};
 
 const TIMEOUT: Duration = Duration::from_millis(200);
 const ROUNDS: usize = 40;
+const COMPACTION_ROUNDS: usize = 60;
 
 fn recover(cluster: &Cluster, epoch: u64) -> Result<Leader, LeaderError> {
     Leader::recover_with(&cluster.key, epoch, cluster.replicas(), TIMEOUT)
 }
 
-fn install(result: Result<Leader, LeaderError>, owners: &mut Vec<Leader>, oracle: &mut Oracle) {
+fn install(
+    result: Result<Leader, LeaderError>,
+    owners: &mut Vec<Leader>,
+    oracle: &mut Oracle,
+    retain_window: Option<usize>,
+) {
     match result {
-        Ok(owner) => {
+        Ok(mut owner) => {
             oracle.recovered(&owner);
+            if let Some(w) = retain_window {
+                oracle.check_recovered_image(&mut owner);
+                owner.set_retain_window(w);
+            }
             owners.push(owner);
         }
         Err(LeaderError::NoQuorum(_) | LeaderError::Fenced { .. }) => {}
@@ -43,21 +53,36 @@ fn pick_owner(owners: &[Leader], rng: &mut Rng) -> usize {
     }
 }
 
-fn scenario(seed: u64) {
+fn run_scenario(seed: u64, compaction: bool) {
     let mut rng = Rng(seed);
     let n = if rng.pick(4) == 0 { 5 } else { 3 };
-    let cluster = Cluster::new(format!("sim-{seed}"), n, &mut rng);
+    let cluster = if compaction {
+        Cluster::with_compaction(format!("sim-compact-{seed}"), n, &mut rng)
+    } else {
+        Cluster::new(format!("sim-{seed}"), n, &mut rng)
+    };
+    let retain_window = compaction.then(|| 8 + rng.pick(8));
+    let rounds = if compaction {
+        COMPACTION_ROUNDS
+    } else {
+        ROUNDS
+    };
     let clock = AtomicU64::new(0);
     let mut oracle = Oracle::default();
     let mut epoch = 1;
-    let mut owners = vec![recover(&cluster, epoch).unwrap()];
-    oracle.recovered(&owners[0]);
+    let mut first_owner = recover(&cluster, epoch).unwrap();
+    oracle.recovered(&first_owner);
+    if let Some(w) = retain_window {
+        oracle.check_recovered_image(&mut first_owner);
+        first_owner.set_retain_window(w);
+    }
+    let mut owners = vec![first_owner];
     let first = append(&mut owners[0], 0, &clock);
     first.result.as_ref().unwrap();
     oracle.attempt(first, epoch);
     cluster.set_mode(Mode::Noisy);
 
-    for round in 0..ROUNDS {
+    for round in 0..rounds {
         let tag = 1 + round as i64 * 2;
         let fence = oracle.recovered_epoch;
         let i = pick_owner(&owners, &mut rng);
@@ -67,7 +92,12 @@ fn scenario(seed: u64) {
         match rng.pick(12) {
             0..=2 => {
                 epoch += 1;
-                install(recover(&cluster, epoch), &mut owners, &mut oracle);
+                install(
+                    recover(&cluster, epoch),
+                    &mut owners,
+                    &mut oracle,
+                    retain_window,
+                );
             }
             3..=4 => {
                 // The new owner can seal while the old append's reply is in flight.
@@ -92,7 +122,7 @@ fn scenario(seed: u64) {
                 // Even an overlapping lower-epoch append that returns Ok must be
                 // present in the higher-epoch log, irrespective of reply order.
                 oracle.attempt(attempt, fence_at_start);
-                install(recovery, &mut owners, &mut oracle);
+                install(recovery, &mut owners, &mut oracle, retain_window);
             }
             5 if owners.len() > 1 => {
                 let stale_index = rng.pick(owners.len() - 1);
@@ -137,11 +167,19 @@ fn scenario(seed: u64) {
     majority_only(0);
     let mut owner = recover(&cluster, epoch + 1).unwrap();
     oracle.recovered(&owner);
+    if let Some(w) = retain_window {
+        oracle.check_recovered_image(&mut owner);
+        owner.set_retain_window(w);
+    }
     let attempt = append(&mut owner, i64::MAX, &clock);
     attempt.result.as_ref().unwrap();
     oracle.attempt(attempt, epoch + 1);
     majority_only(minority);
-    oracle.recovered(&recover(&cluster, epoch + 2).unwrap());
+    let mut final_owner = recover(&cluster, epoch + 2).unwrap();
+    oracle.recovered(&final_owner);
+    if compaction {
+        oracle.check_recovered_image(&mut final_owner);
+    }
 
     // The delivery lock in set_mode makes the final per-node snapshot stable
     // even for detached threads that have yet to enter the Replica wrapper.
@@ -149,37 +187,47 @@ fn scenario(seed: u64) {
     oracle.replicas(&cluster);
 }
 
-fn check_seed(seed: u64) {
-    if let Err(cause) = std::panic::catch_unwind(|| scenario(seed)) {
+fn check_seed(seed: u64, compaction: bool) {
+    if let Err(cause) = std::panic::catch_unwind(|| run_scenario(seed, compaction)) {
         let message = cause
             .downcast_ref::<String>()
             .map(String::as_str)
             .or_else(|| cause.downcast_ref::<&str>().copied())
             .unwrap_or("unknown panic");
-        panic!("SIM_START={seed} SIM_SEEDS=1: {message}");
+        let kind = if compaction { "compaction" } else { "standard" };
+        panic!("SIM_START={seed} SIM_SEEDS=1 ({kind}): {message}");
+    }
+}
+
+const FIXED_SEEDS: &[u64] = &[
+    0,
+    1,
+    2,
+    3,
+    7,
+    13,
+    31,
+    42,
+    97,
+    255,
+    1024,
+    8191,
+    65537,
+    0xdead_beef,
+    u64::MAX,
+];
+
+#[test]
+fn fixed_seeds() {
+    for &seed in FIXED_SEEDS {
+        check_seed(seed, false);
     }
 }
 
 #[test]
-fn fixed_seeds() {
-    for seed in [
-        0,
-        1,
-        2,
-        3,
-        7,
-        13,
-        31,
-        42,
-        97,
-        255,
-        1024,
-        8191,
-        65537,
-        0xdead_beef,
-        u64::MAX,
-    ] {
-        check_seed(seed);
+fn fixed_seeds_compaction() {
+    for &seed in FIXED_SEEDS {
+        check_seed(seed, true);
     }
 }
 
@@ -193,9 +241,7 @@ fn env_u64(name: &str, default: u64) -> u64 {
     }
 }
 
-#[test]
-#[ignore = "long-running seeded simulations"]
-fn soak() {
+fn run_soak(compaction: bool) {
     let start = env_u64("SIM_START", 0);
     let count = env_u64("SIM_SEEDS", 20_000);
     assert!(
@@ -210,15 +256,28 @@ fn soak() {
         for worker in 0..workers {
             scope.spawn(move || {
                 for offset in (worker as u64..count).step_by(workers) {
-                    check_seed(start + offset);
+                    check_seed(start + offset, compaction);
                 }
             });
         }
     });
+    let label = if compaction { "compaction" } else { "standard" };
     eprintln!(
-        "passed {count} seeds starting at {start} in {:.2?}",
+        "passed {count} {label} seeds starting at {start} in {:.2?}",
         now.elapsed()
     );
+}
+
+#[test]
+#[ignore = "long-running seeded simulations"]
+fn soak() {
+    run_soak(false);
+}
+
+#[test]
+#[ignore = "long-running compaction-enabled seeded simulations"]
+fn soak_compaction() {
+    run_soak(true);
 }
 
 #[test]

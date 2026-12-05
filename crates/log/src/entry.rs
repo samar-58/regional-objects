@@ -9,6 +9,7 @@ pub type Seq = u64;
 
 const ENTRY_MAGIC: &[u8; 4] = b"RLE1";
 const CHAIN_DOMAIN: &[u8] = b"regional-log/entry/v1";
+const BASE_DIGEST_DOMAIN: &[u8] = b"regional-log/base/v1";
 const TAG_EPOCH_START: u8 = 0;
 const TAG_TURN: u8 = 1;
 
@@ -242,6 +243,59 @@ pub fn chain(prev: &Hash, entry: &Entry) -> Hash {
     Hash(h.finalize().into())
 }
 
+/// SHA-256 digest of a base database image, with domain separation.
+pub fn base_digest(image: &[u8]) -> Hash {
+    let mut h = Sha256::new();
+    h.update(BASE_DIGEST_DOMAIN);
+    h.update(image);
+    Hash(h.finalize().into())
+}
+
+/// Compacted state after applying every log entry with `seq <= pos.seq`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Base {
+    pub pos: LogPos,
+    /// Number of `Payload::Turn` entries with `seq <= pos.seq`.
+    pub turns: u64,
+    /// Due time of the last `Payload::Turn` entry with `seq <= pos.seq`.
+    pub due: Option<i64>,
+    /// Materialized database image after all turns `<= pos.seq` (may be empty).
+    pub image: Vec<u8>,
+    /// Domain-separated SHA-256 of `image` (see [`base_digest`]).
+    pub digest: Hash,
+}
+
+impl Base {
+    /// Construct a [`Base`] with a freshly computed digest.
+    pub fn new(pos: LogPos, turns: u64, due: Option<i64>, image: Vec<u8>) -> Self {
+        let digest = base_digest(&image);
+        Self {
+            pos,
+            turns,
+            due,
+            image,
+            digest,
+        }
+    }
+
+    /// Verify metadata bounds and that `digest` matches `image`.
+    pub fn verify(&self) -> Result<(), CodecError> {
+        if self.pos.seq == 0 || self.pos.epoch == 0 {
+            return bad("base seq and epoch start at 1");
+        }
+        if self.turns > self.pos.seq {
+            return bad(format!(
+                "base turns {} exceeds base seq {}",
+                self.turns, self.pos.seq
+            ));
+        }
+        if base_digest(&self.image) != self.digest {
+            return bad("base digest mismatch");
+        }
+        Ok(())
+    }
+}
+
 /// An entry as stored by a replica, with its chain hash.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stored {
@@ -318,5 +372,45 @@ mod tests {
         let b = chain(&a, &e);
         assert_ne!(a, b);
         assert_eq!(a, chain(&Hash::GENESIS, &e));
+    }
+
+    #[test]
+    fn base_digest_verification() {
+        let pos = LogPos {
+            seq: 3,
+            epoch: 2,
+            hash: Hash([0xAA; 32]),
+        };
+        let b = Base::new(pos, 2, Some(100), vec![1, 2, 3, 4]);
+        assert!(b.verify().is_ok());
+
+        // Digest is domain-separated from raw SHA-256.
+        let raw = Hash(Sha256::digest(&b.image).into());
+        assert_ne!(b.digest, raw);
+
+        // Tampered image fails verification.
+        let mut tampered = b.clone();
+        tampered.image[0] ^= 1;
+        assert!(tampered.verify().is_err());
+
+        // Tampered digest fails verification.
+        let mut bad_digest = b.clone();
+        bad_digest.digest.0[0] ^= 1;
+        assert!(bad_digest.verify().is_err());
+
+        // Zero seq or epoch or turns > seq fail verification.
+        let mut bad_seq = b.clone();
+        bad_seq.pos.seq = 0;
+        assert!(bad_seq.verify().is_err());
+        let mut bad_epoch = b.clone();
+        bad_epoch.pos.epoch = 0;
+        assert!(bad_epoch.verify().is_err());
+        let mut bad_turns = b.clone();
+        bad_turns.turns = 4;
+        assert!(bad_turns.verify().is_err());
+
+        // Empty image is valid.
+        let empty = Base::new(pos, 0, None, Vec::new());
+        assert!(empty.verify().is_ok());
     }
 }

@@ -16,12 +16,17 @@ mod replica;
 #[cfg(feature = "sqlite")]
 mod wal;
 
-pub use entry::{chain, CodecError, Entry, Epoch, Hash, LogPos, PageDelta, Payload, Seq, Stored};
-pub use leader::{committed_empty, quorum, Leader, LeaderError};
-pub use pages::{apply_delta, apply_to_file, materialize};
+pub use entry::{
+    base_digest, chain, Base, CodecError, Entry, Epoch, Hash, LogPos, PageDelta, Payload, Seq,
+    Stored,
+};
+pub use leader::{committed_empty, quorum, Leader, LeaderError, DEFAULT_RETAIN_WINDOW};
+pub use pages::{apply_delta, apply_to_file, fold_base, materialize};
 pub use replica::{
-    last_turn_due, plan_append, plan_seal, AppendPlan, AppendReply, AppendRequest, KeyHint,
-    KeyMeta, MemReplica, Replica, ReplicaError, SealPlan, SealReply,
+    last_turn_due, last_turn_due_with_base, plan_append, plan_install, plan_seal,
+    stored_delta_bytes, AppendPlan, AppendReply, AppendRequest, InstallAction, InstallPlan,
+    InstallReply, InstallRequest, KeyHint, KeyMeta, MemReplica, Replica, ReplicaError, SealPlan,
+    SealReply, DEFAULT_COMPACT_BYTES, DEFAULT_COMPACT_ENTRIES,
 };
 #[cfg(feature = "sqlite")]
 pub use wal::{capture, open_object_db, restore_object_db, CaptureError};
