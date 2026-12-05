@@ -432,12 +432,14 @@ v2: send ~4–16 KB of changed pages        every turn</pre>
 
 <table>
   <tr><th>Piece</th><th>Who</th><th>Status</th></tr>
-  <tr><td>Log protocol: entries, hash chain, replica rules, owner recovery, quorum appends (<code>crates/log</code>)</td><td>Claude (lead)</td><td><span class="tag">done · 15 tests</span></td></tr>
-  <tr><td>Durable replica: SQLite storage, group commit, HTTP server and client (<code>crates/replica</code>)</td><td>Gemini Neon</td><td><span class="tag">in progress</span></td></tr>
-  <tr><td>Page capture from SQLite's WAL, with byte-exact replay tests</td><td>GPT Astra</td><td><span class="tag">in progress</span></td></tr>
-  <tr><td>Fault-injection simulation: crashes, lost replies, stale messages, racing owners</td><td>GPT Astra</td><td><span class="tag">in progress</span></td></tr>
-  <tr><td>Wire the runtime's turn path onto the log; keep handlers and agents unchanged</td><td>Claude</td><td><span class="tag">next</span></td></tr>
-  <tr><td>Benchmark vs v1 on the same machine; then direct routing and hot objects (milestone 2); compaction (milestone 3)</td><td>All</td><td><span class="tag">planned</span></td></tr>
+  <tr><td>Log protocol: entries, hash chain, replica rules, owner recovery, quorum appends, read barrier (<code>crates/log</code>)</td><td>Claude (lead)</td><td><span class="tag">done · 21 tests</span></td></tr>
+  <tr><td>Durable replica: SQLite storage, group commit, HTTP server and client (<code>crates/replica</code>)</td><td>Gemini Neon</td><td><span class="tag">done · 10 tests</span></td></tr>
+  <tr><td>Page capture from SQLite's WAL, with byte-exact replay tests</td><td>GPT Astra</td><td><span class="tag">done · 16,384 turns replayed</span></td></tr>
+  <tr><td>Fault-injection simulation: crashes, lost replies, stale messages, racing owners</td><td>GPT Astra</td><td><span class="tag">done · 20,000 seeds, 1 bug fixed</span></td></tr>
+  <tr><td>Wire the runtime's turn path onto the log; keep handlers and agents unchanged</td><td>Claude</td><td><span class="tag">done · full runtime suite passes on v2</span></td></tr>
+  <tr><td>Server and worker on v2, plus a v1-vs-v2 benchmark through the real HTTP server</td><td>GPT Astra</td><td><span class="tag">in progress</span></td></tr>
+  <tr><td>Independent correctness review of the protocol and backend</td><td>Gemini Neon</td><td><span class="tag">in progress</span></td></tr>
+  <tr><td>Direct routing and hot objects (milestone 2); compaction (milestone 3)</td><td>All</td><td><span class="tag">planned</span></td></tr>
 </table>
 
 <p>Each piece is reviewed before it's merged. The rule throughout: <strong>publish measured numbers only</strong>. If v2 is fast, the benchmark will show it.</p>

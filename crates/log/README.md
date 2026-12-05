@@ -32,7 +32,9 @@ A replica stores, for each key, a promise (the highest epoch it has sealed or ac
 
 `Leader::append(payload)` sends each replica everything after the last position known to match it, and returns once a majority has stored the new entry. A `Mismatch` reply rewinds that replica once to its own last position, if that position is on our log, and then to genesis.
 
-Any error poisons the leader. A poisoned leader must be discarded, and the key recovered under a **new** epoch. **An epoch must never be passed to `recover` twice.** Reusing one could create two different entries at the same `(epoch, seq)`, which breaks log matching.
+`Leader::confirm()` is a read barrier, like Raft's ReadIndex. It re-seals a majority at the leader's own epoch. Success proves that no newer owner had sealed a majority, so `log()` was the committed state at some point during the call. `committed_empty(key, …)` decides that a key has no committed entries without taking ownership. A committed entry is on a majority, and any two majorities intersect, so a majority of empty logs proves nothing is committed.
+
+Any error poisons the leader and truncates `log()` back to its committed prefix. A poisoned leader must be discarded, and the key recovered under a **new** epoch. **An epoch must never be passed to `recover` twice.** Reusing one could create two different entries at the same `(epoch, seq)`, which breaks log matching.
 
 ## Guarantees and their argument
 
@@ -40,6 +42,10 @@ Any error poisons the leader. A poisoned leader must be discarded, and the key r
 - **A fenced owner cannot commit.** A majority has promised a higher epoch, and any majority the old owner could reach includes one of those replicas.
 - **Reordered or duplicate requests are harmless.** A replica truncates only at the first entry that conflicts, never for a matching prefix.
 - **Uncertain outcomes are explicit.** `NoQuorum` from `append` means the entry may be committed (stored on a replica that a later seal includes) or lost. The runtime reports such a turn as unconfirmed and resolves it by receipt lookup after recovery. Effects run only for turns that were acknowledged cleanly.
+
+## Page capture and the runtime
+
+With the `sqlite` feature, `wal::capture` reads the pages one committed transaction wrote from an object database in WAL mode (see `src/wal.rs` for its preconditions). The runtime's `LogBackend` (`crates/runtime`, feature `replicated-log`) currently diffs each published image against the previous one instead, which needs no change to the runtime's local storage. Both produce the same `PageDelta`. `LogBackend` answers a turn's head check from the owner's memory, because publication is fenced, and puts reads through `confirm`.
 
 ## Milestone 1 limits
 
