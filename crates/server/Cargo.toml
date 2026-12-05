@@ -24,3 +24,9 @@ regional-agent = { path = "../agent" }
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
+regional-log = { path = "../log" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+[[example]]
+name = "hot_object"
+required-features = ["log"]

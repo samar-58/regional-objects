@@ -1243,9 +1243,11 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "regional-agent",
+ "regional-log",
  "regional-replica",
  "regional-runtime",
  "regional-store",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",
