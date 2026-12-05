@@ -29,4 +29,4 @@ pub use replica::{
     SealReply, DEFAULT_COMPACT_BYTES, DEFAULT_COMPACT_ENTRIES,
 };
 #[cfg(feature = "sqlite")]
-pub use wal::{capture, open_object_db, restore_object_db, CaptureError};
+pub use wal::{capture, open_object_db, restore_object_db, CaptureError, WalCapture};

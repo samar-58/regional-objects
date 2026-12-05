@@ -1,9 +1,9 @@
-//! Capture the current SQLite WAL generation before ending it with a checkpoint.
+//! Capture SQLite WAL frames for replication.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use rusqlite::{ffi, Connection};
@@ -43,6 +43,318 @@ pub fn open_object_db(path: impl AsRef<Path>) -> rusqlite::Result<Connection> {
     conn.pragma_update(None, "wal_autocheckpoint", 0)?;
     conn.pragma_update(None, "synchronous", "OFF")?;
     Ok(conn)
+}
+
+/// Captures newly committed pages from one exclusively owned object database.
+/// Use the same connection and transaction preconditions as [`capture`]. Discard
+/// the local database and capturer on error.
+pub struct WalCapture {
+    db_path: PathBuf,
+    wal_path: Option<PathBuf>,
+    wal: Option<TrackedWal>,
+    cursor: Option<CommitCursor>,
+    checkpoint_salts: Option<[u8; 8]>,
+    checkpoint_frames: u32,
+}
+
+struct TrackedWal {
+    file: File,
+    len: u64,
+    #[cfg(unix)]
+    identity: (u64, u64),
+}
+
+impl TrackedWal {
+    fn open(path: &Path) -> io::Result<Self> {
+        // An open file pins its inode on Unix. SQLite's Windows VFS already
+        // denies FILE_SHARE_DELETE while its connection has the WAL open.
+        let file = File::open(path)?;
+        let meta = file.metadata()?;
+        Ok(Self {
+            len: meta.len(),
+            #[cfg(unix)]
+            identity: {
+                use std::os::unix::fs::MetadataExt;
+                (meta.dev(), meta.ino())
+            },
+            file,
+        })
+    }
+
+    fn refresh(&mut self, path: &Path) -> Result<(), CaptureError> {
+        let meta = fs::metadata(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if self.identity != (meta.dev(), meta.ino()) {
+                return Err(CaptureError::InvalidWal("file was replaced"));
+            }
+        }
+        if meta.len() < self.len {
+            return Err(CaptureError::InvalidWal("file was truncated"));
+        }
+        self.len = meta.len();
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CommitCursor {
+    header: WalHeader,
+    frame: u32,
+    sums: [u32; 2],
+}
+
+impl WalCapture {
+    /// Checkpoint after more than 1024 committed frames have accumulated.
+    pub fn new(db_path: impl AsRef<Path>) -> Self {
+        Self {
+            db_path: db_path.as_ref().to_owned(),
+            wal_path: None,
+            wal: None,
+            cursor: None,
+            checkpoint_salts: None,
+            checkpoint_frames: 1024,
+        }
+    }
+
+    /// Checkpoint once the current generation contains more than `frames` committed frames.
+    pub fn with_checkpoint_frames(mut self, frames: u32) -> Self {
+        self.checkpoint_frames = frames;
+        self
+    }
+
+    /// Pages written by transactions committed since the previous capture.
+    pub fn capture(&mut self, conn: &Connection) -> Result<Option<PageDelta>, CaptureError> {
+        if !conn.is_autocommit()
+            || conn.transaction_state(None)? != rusqlite::TransactionState::None
+        {
+            return Err(CaptureError::ActiveTransaction);
+        }
+        if self.wal_path.is_none() {
+            self.wal_path = Some(sidecar(&fs::canonicalize(&self.db_path)?, "-wal"));
+        }
+        let path = self.wal_path.as_ref().unwrap();
+        let wal = match &mut self.wal {
+            Some(wal) => {
+                wal.refresh(path)?;
+                wal
+            }
+            None => match TrackedWal::open(path) {
+                Ok(wal) => self.wal.insert(wal),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    if sqlite_file(conn, ffi::SQLITE_FCNTL_JOURNAL_POINTER)?.is_some() {
+                        return Err(CaptureError::InvalidWal("open WAL is missing"));
+                    }
+                    return Ok(None);
+                }
+                Err(e) => return Err(e.into()),
+            },
+        };
+        let index = WalIndex::read(conn)?;
+        if self
+            .checkpoint_salts
+            .is_some_and(|salts| salts != index.salts)
+        {
+            return Err(CaptureError::InvalidWal(
+                "generation changed after checkpoint",
+            ));
+        }
+        if wal.len == 0 {
+            if index.frame != 0 {
+                return Err(CaptureError::InvalidWal("missing committed frames"));
+            }
+            return Ok(None);
+        }
+        wal.file.rewind()?;
+        let header = WalHeader::read(&mut wal.file)?;
+        let mut previous = self.cursor.unwrap_or(CommitCursor {
+            header,
+            frame: 0,
+            sums: header.sums,
+        });
+        if previous.header != header {
+            return Err(CaptureError::InvalidWal("generation changed"));
+        }
+        if index.frame < previous.frame {
+            return Err(CaptureError::InvalidWal("commit boundary moved backwards"));
+        }
+        // With only a rolled-back first spill SQLite has not published any
+        // frames or salts yet. The first real commit may choose fresh salts.
+        if index.frame == 0 {
+            return Ok(None);
+        }
+        let delta = previous.read_to(&mut wal.file, wal.len, &index)?;
+        if index.frame > self.checkpoint_frames {
+            let remaining = checkpoint(conn, "PRAGMA main.wal_checkpoint(TRUNCATE)")?;
+            if remaining != 0 {
+                return Err(CaptureError::InvalidWal("checkpoint did not truncate"));
+            }
+            // SQLite publishes the salts of the upcoming generation at TRUNCATE.
+            // Remember them so a second, external reset cannot hide a lost turn.
+            self.checkpoint_salts = Some(WalIndex::read(conn)?.salts);
+            self.cursor = None;
+            wal.len = 0;
+        } else {
+            self.checkpoint_salts = None;
+            self.cursor = Some(previous);
+        }
+        Ok(delta)
+    }
+}
+
+impl CommitCursor {
+    /// Read only the published interval (self.frame, index.frame]. SQLite may
+    /// overwrite anything beyond it before publishing the next commit.
+    fn read_to(
+        &mut self,
+        file: &mut (impl Read + Seek),
+        len: u64,
+        index: &WalIndex,
+    ) -> Result<Option<PageDelta>, CaptureError> {
+        if self.header.salts != index.salts
+            || self.header.page_size != index.page_size
+            || self.header.big_endian != index.big_endian
+        {
+            return Err(CaptureError::InvalidWal("WAL and index headers disagree"));
+        }
+
+        let stride = FRAME_HEADER + self.header.page_size as usize;
+        let end = |frame: u32| WAL_HEADER as u64 + u64::from(frame) * stride as u64;
+        if len < end(index.frame) {
+            return Err(CaptureError::InvalidWal("missing committed frames"));
+        }
+        let mut sums = self.sums;
+        let mut pages = BTreeMap::new();
+        if index.frame > self.frame {
+            file.seek(SeekFrom::Start(end(self.frame)))?;
+            let mut reader = BufReader::new(file.take(end(index.frame) - end(self.frame)));
+            let mut frame = vec![0; stride];
+            let mut final_size = 0;
+            for _ in self.frame..index.frame {
+                reader.read_exact(&mut frame)?;
+                let (pgno, size, next_sums) = self
+                    .header
+                    .frame(&frame, sums)
+                    .ok_or(CaptureError::InvalidWal("invalid committed frame"))?;
+                sums = next_sums;
+                if pgno <= index.db_pages {
+                    frame[FRAME_HEADER..].clone_into(pages.entry(pgno).or_default());
+                }
+                final_size = size;
+            }
+            if final_size == 0 || final_size != index.db_pages {
+                return Err(CaptureError::InvalidWal(
+                    "final commit size disagrees with index",
+                ));
+            }
+        }
+        if sums != index.sums {
+            return Err(CaptureError::InvalidWal(
+                "final frame checksum disagrees with index",
+            ));
+        }
+        let advanced = index.frame > self.frame;
+        self.frame = index.frame;
+        self.sums = sums;
+        Ok(advanced.then(|| PageDelta {
+            page_size: self.header.page_size,
+            db_pages: index.db_pages,
+            pages: pages.into_iter().collect(),
+        }))
+    }
+}
+
+// SQLite's documented WAL-index header layout (walformat.html). The committed
+// extent is independent of physical EOF: rolled-back cache spills may extend
+// well beyond it. Use SQLite's existing mapping; opening and closing -shm
+// ourselves could release SQLite's process-wide POSIX locks.
+struct WalIndex {
+    frame: u32,
+    db_pages: u32,
+    sums: [u32; 2],
+    salts: [u8; 8],
+    page_size: u32,
+    big_endian: bool,
+}
+
+// sqlite3_file_control returns VFS handles owned by the borrowed connection.
+// A pager with no open journal can return a handle with a null methods table.
+fn sqlite_file(
+    conn: &Connection,
+    operation: i32,
+) -> Result<Option<std::ptr::NonNull<ffi::sqlite3_file>>, CaptureError> {
+    debug_assert!(matches!(
+        operation,
+        ffi::SQLITE_FCNTL_FILE_POINTER | ffi::SQLITE_FCNTL_JOURNAL_POINTER
+    ));
+    let mut file: *mut ffi::sqlite3_file = std::ptr::null_mut();
+    // SAFETY: both file-pointer operations take a writable sqlite3_file**.
+    unsafe {
+        let rc = ffi::sqlite3_file_control(
+            conn.handle(),
+            c"main".as_ptr(),
+            operation,
+            (&raw mut file).cast(),
+        );
+        if rc != ffi::SQLITE_OK {
+            return Err(rusqlite::Error::SqliteFailure(ffi::Error::new(rc), None).into());
+        }
+        Ok(std::ptr::NonNull::new(file).filter(|p| !p.as_ref().pMethods.is_null()))
+    }
+}
+
+impl WalIndex {
+    fn read(conn: &Connection) -> Result<Self, CaptureError> {
+        // SAFETY: the connection borrow keeps the main sqlite3_file and its VFS
+        // alive. Region 0 of the standard WAL index is 32 KiB. Request an
+        // existing mapping only, copy both 48-byte headers, and retain no raw
+        // pointers. Capture requires exclusive ownership and a finished turn.
+        let (first, second) = unsafe {
+            let file = sqlite_file(conn, ffi::SQLITE_FCNTL_FILE_POINTER)?
+                .ok_or(CaptureError::InvalidWal("missing main file handle"))?;
+            let db_file = file.as_ptr();
+            let methods = &*file.as_ref().pMethods;
+            if methods.iVersion < 2 {
+                return Err(CaptureError::InvalidWal("VFS lacks shared memory"));
+            }
+            let map = methods
+                .xShmMap
+                .ok_or(CaptureError::InvalidWal("VFS lacks xShmMap"))?;
+            let barrier = methods
+                .xShmBarrier
+                .ok_or(CaptureError::InvalidWal("VFS lacks xShmBarrier"))?;
+            let mut region = std::ptr::null_mut();
+            let rc = map(db_file, 0, 32768, 0, &mut region);
+            if rc != ffi::SQLITE_OK {
+                return Err(rusqlite::Error::SqliteFailure(ffi::Error::new(rc), None).into());
+            }
+            if region.is_null() {
+                return Err(CaptureError::InvalidWal("missing WAL index"));
+            }
+            let headers = region.cast::<[u8; 48]>();
+            let first = headers.read_volatile();
+            barrier(db_file);
+            (first, headers.add(1).read_volatile())
+        };
+        let word = |at: usize| u32::from_ne_bytes(first[at..at + 4].try_into().unwrap());
+        if first != second
+            || word(0) != WAL_VERSION
+            || first[12] != 1
+            || checksum([0; 2], &first[..40], cfg!(target_endian = "big")) != [word(40), word(44)]
+        {
+            return Err(CaptureError::InvalidWal("invalid WAL index header"));
+        }
+        let size = u16::from_ne_bytes(first[14..16].try_into().unwrap());
+        Ok(Self {
+            frame: word(16),
+            db_pages: word(20),
+            sums: [word(24), word(28)],
+            salts: first[32..40].try_into().unwrap(),
+            page_size: if size == 1 { 65536 } else { u32::from(size) },
+            big_endian: first[13] != 0,
+        })
+    }
 }
 
 /// A capture failed before it could return a complete turn.
@@ -186,29 +498,61 @@ fn stored_sums(bytes: &[u8]) -> [u32; 2] {
     [be_word(bytes), be_word(&bytes[4..])]
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WalHeader {
+    salts: [u8; 8],
+    page_size: u32,
+    big_endian: bool,
+    sums: [u32; 2],
+}
+
+impl WalHeader {
+    fn read(mut reader: impl Read) -> Result<Self, CaptureError> {
+        let mut header = [0; WAL_HEADER];
+        reader.read_exact(&mut header)?;
+        let big_endian = match be_word(&header) {
+            0x377f0682 => false,
+            0x377f0683 => true,
+            _ => return Err(CaptureError::InvalidWal("magic")),
+        };
+        if be_word(&header[4..]) != WAL_VERSION {
+            return Err(CaptureError::InvalidWal("unsupported format version"));
+        }
+        let page_size = be_word(&header[8..]);
+        if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() {
+            return Err(CaptureError::InvalidWal("page size"));
+        }
+        let sums = checksum([0; 2], &header[..24], big_endian);
+        if sums != stored_sums(&header[24..]) {
+            return Err(CaptureError::InvalidWal("checksum"));
+        }
+
+        Ok(Self {
+            salts: header[16..24].try_into().unwrap(),
+            page_size,
+            big_endian,
+            sums,
+        })
+    }
+
+    fn frame(&self, frame: &[u8], prior: [u32; 2]) -> Option<(u32, u32, [u32; 2])> {
+        let pgno = be_word(frame);
+        if pgno == 0 || frame[8..16] != self.salts {
+            return None;
+        }
+        let sums = checksum(prior, &frame[..8], self.big_endian);
+        let sums = checksum(sums, &frame[FRAME_HEADER..], self.big_endian);
+        (sums == stored_sums(&frame[16..24])).then(|| (pgno, be_word(&frame[4..]), sums))
+    }
+}
+
 fn read_wal(mut reader: impl BufRead) -> Result<(u64, Option<PageDelta>), CaptureError> {
     if reader.fill_buf()?.is_empty() {
         return Ok((0, None));
     }
-    let mut header = [0; WAL_HEADER];
-    reader.read_exact(&mut header)?;
-    let big_endian = match be_word(&header) {
-        0x377f0682 => false,
-        0x377f0683 => true,
-        _ => return Err(CaptureError::InvalidWal("magic")),
-    };
-    if be_word(&header[4..]) != WAL_VERSION {
-        return Err(CaptureError::InvalidWal("unsupported format version"));
-    }
-    let page_size = be_word(&header[8..]);
-    if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() {
-        return Err(CaptureError::InvalidWal("page size"));
-    }
-    let mut sums = checksum([0; 2], &header[..24], big_endian);
-    if sums != stored_sums(&header[24..]) {
-        return Err(CaptureError::InvalidWal("checksum"));
-    }
-
+    let header = WalHeader::read(&mut reader)?;
+    let page_size = header.page_size;
+    let mut sums = header.sums;
     let mut frame = vec![0; FRAME_HEADER + page_size as usize];
     let mut pending = BTreeMap::<u32, Vec<u8>>::new();
     let mut committed = BTreeMap::new();
@@ -220,18 +564,11 @@ fn read_wal(mut reader: impl BufRead) -> Result<(u64, Option<PageDelta>), Captur
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
             Err(e) => return Err(e.into()),
         }
-        let pgno = be_word(&frame);
-        if pgno == 0 || frame[8..16] != header[16..24] {
+        let Some((pgno, size, next_sums)) = header.frame(&frame, sums) else {
             break;
-        }
-        let image = &frame[FRAME_HEADER..];
-        sums = checksum(sums, &frame[..8], big_endian);
-        sums = checksum(sums, image, big_endian);
-        if sums != stored_sums(&frame[16..24]) {
-            break;
-        }
-        image.clone_into(pending.entry(pgno).or_default());
-        let size = be_word(&frame[4..]);
+        };
+        sums = next_sums;
+        frame[FRAME_HEADER..].clone_into(pending.entry(pgno).or_default());
         if size != 0 {
             committed.append(&mut pending);
             db_pages = size;
@@ -362,6 +699,47 @@ mod tests {
                 delta.unwrap().pages,
                 [(1, vec![0x66; 512]), (2, vec![0x77; 512])]
             );
+        }
+    }
+
+    #[test]
+    fn unpublished_frame_is_read_when_its_transaction_commits() {
+        for big in [false, true] {
+            let wal = fixture(big);
+            let header = WalHeader::read(&wal[..]).unwrap();
+            let mut cursor = CommitCursor {
+                header,
+                frame: 0,
+                sums: header.sums,
+            };
+            let (a, b) = if big { BIG[3] } else { LITTLE[3] };
+            let mut index = WalIndex {
+                frame: 3,
+                db_pages: 2,
+                sums: [a, b],
+                salts: header.salts,
+                page_size: 512,
+                big_endian: big,
+            };
+            // Frame 4 contains the first page of the next transaction. It is
+            // already on disk when SQLite's committed boundary is still 3.
+            let mut source = io::Cursor::new(&wal[..WAL_HEADER + 4 * STRIDE]);
+            let len = source.get_ref().len() as u64;
+            let first = cursor.read_to(&mut source, len, &index).unwrap().unwrap();
+            assert_eq!(first.pages, [(1, vec![0x33; 512])]);
+            assert_eq!(source.position(), (WAL_HEADER + 3 * STRIDE) as u64);
+            assert!(cursor.read_to(&mut source, len, &index).unwrap().is_none());
+
+            let (a, b) = if big { BIG[5] } else { LITTLE[5] };
+            index.frame = 5;
+            index.sums = [a, b];
+            let mut source = io::Cursor::new(wal.as_slice());
+            let next = cursor
+                .read_to(&mut source, wal.len() as u64, &index)
+                .unwrap()
+                .unwrap();
+            assert_eq!(next.pages, [(1, vec![0x44; 512]), (2, vec![0x55; 512])]);
+            assert_eq!(source.position(), (WAL_HEADER + 5 * STRIDE) as u64);
         }
     }
 

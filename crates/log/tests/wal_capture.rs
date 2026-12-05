@@ -2,7 +2,9 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use regional_log::{
     apply_delta, capture, open_object_db, restore_object_db, CaptureError, PageDelta,
@@ -13,6 +15,7 @@ use tempfile::{tempdir, TempDir};
 struct Object {
     dir: TempDir,
     path: PathBuf,
+    capturer: Option<regional_log::WalCapture>,
     conn: Connection,
     image: Vec<u8>,
 }
@@ -25,17 +28,54 @@ impl Object {
         Self {
             dir,
             path,
+            capturer: None,
             conn,
             image: Vec::new(),
         }
     }
 
+    fn incremental(frames: u32) -> Self {
+        let mut ob = Self::new();
+        ob.capturer = Some(regional_log::WalCapture::new(&ob.path).with_checkpoint_frames(frames));
+        ob
+    }
+
+    fn capture(&mut self) -> Result<Option<PageDelta>, CaptureError> {
+        match &mut self.capturer {
+            Some(capture) => capture.capture(&self.conn),
+            None => capture(&self.conn, &self.path),
+        }
+    }
+
+    // Checkpointing the source would let SQLite restart its generation on the
+    // next write. Snapshot the quiescent main file and WAL and let SQLite
+    // independently recover and checkpoint that private copy.
+    fn checkpointed_copy(&self) -> Vec<u8> {
+        let copy = self.dir.path().join("oracle.sqlite");
+        fs::copy(&self.path, &copy).unwrap();
+        fs::copy(self.wal(), self.dir.path().join("oracle.sqlite-wal")).unwrap();
+        let oracle = Connection::open(&copy).unwrap();
+        pragma(&oracle, "schema_version");
+        let status: (i64, i64, i64) = oracle
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(status, (0, 0, 0));
+        drop(oracle);
+        fs::read(copy).unwrap()
+    }
+
     fn verify_capture(&mut self, seed: u64, turn: usize) -> Option<PageDelta> {
-        let delta = capture(&self.conn, &self.path).unwrap();
+        let delta = self.capture().unwrap();
         if let Some(delta) = &delta {
             apply_delta(&mut self.image, delta).unwrap();
         }
-        let live = fs::read(&self.path).unwrap();
+        let live = if self.capturer.is_some() {
+            self.checkpointed_copy()
+        } else {
+            fs::read(&self.path).unwrap()
+        };
         assert_eq!(live.len(), self.image.len(), "seed {seed}, turn {turn}");
         if live != self.image {
             let byte = live
@@ -201,8 +241,6 @@ fn restart_reuses_wal_with_a_stale_commit_beyond_the_new_generation() {
 
 #[test]
 fn checksum_failure_in_a_committed_frame_preserves_the_wal() {
-    use std::io::{Seek, SeekFrom, Write};
-
     let mut ob = Object::new();
     ob.schema();
     ob.conn
@@ -366,8 +404,8 @@ fn random_statement(conn: &Connection, rng: &mut Rng) {
     }
 }
 
-fn workload(seed: u64, turns: usize) {
-    let mut ob = Object::new();
+fn workload(seed: u64, turns: usize, threshold: Option<u32>) {
+    let mut ob = threshold.map_or_else(Object::new, Object::incremental);
     ob.schema();
     ob.conn.pragma_update(None, "cache_size", 4).unwrap();
     let mut rng = Rng(seed);
@@ -434,7 +472,9 @@ fn workload(seed: u64, turns: usize) {
 #[test]
 fn seeded_turns_replay_byte_for_byte() {
     for seed in 0..24 {
-        workload(seed, 48);
+        for threshold in [None, Some(1), Some(7), Some(1024)] {
+            workload(seed, 48, threshold);
+        }
     }
 }
 
@@ -442,6 +482,227 @@ fn seeded_turns_replay_byte_for_byte() {
 #[ignore = "long WAL replay workload"]
 fn seeded_turns_long() {
     for seed in 0..128 {
-        workload(seed, 128);
+        for threshold in [None, Some(1), Some(7), Some(1024)] {
+            workload(seed, 128, threshold);
+        }
+    }
+}
+
+#[test]
+fn incremental_starts_empty_and_rejects_an_open_read_cursor() {
+    let mut ob = Object::incremental(1024);
+    assert!(ob.capture().unwrap().is_none());
+    ob.schema();
+    let mut statement = ob.conn.prepare("SELECT name FROM sqlite_schema").unwrap();
+    let mut rows = statement.query([]).unwrap();
+    assert!(rows.next().unwrap().is_some());
+    assert!(matches!(
+        ob.capturer.as_mut().unwrap().capture(&ob.conn),
+        Err(CaptureError::ActiveTransaction)
+    ));
+    drop(rows);
+    drop(statement);
+    assert!(ob.capture().unwrap().is_none());
+}
+
+#[test]
+fn incremental_empty_wal_cannot_hide_a_commit() {
+    for external_checkpoint in [true, false] {
+        let mut ob = Object::incremental(0);
+        ob.schema();
+        ob.conn
+            .execute_batch("INSERT INTO items VALUES(1,1,x'00')")
+            .unwrap();
+        if external_checkpoint {
+            ob.conn
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+                .unwrap();
+            ob.conn.execute_batch("UPDATE items SET tag=2").unwrap();
+        } else {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(ob.wal())
+                .unwrap()
+                .set_len(0)
+                .unwrap();
+        }
+        assert!(matches!(ob.capture(), Err(CaptureError::InvalidWal(_))));
+    }
+}
+
+#[test]
+fn incremental_checkpoint_refuses_a_reader_without_advancing() {
+    let mut ob = Object::incremental(1024);
+    ob.schema();
+    ob.capturer = ob.capturer.take().map(|cap| cap.with_checkpoint_frames(0));
+    let reader = Connection::open(&ob.path).unwrap();
+    reader.execute_batch("BEGIN; SELECT * FROM items").unwrap();
+    ob.conn.busy_timeout(Duration::ZERO).unwrap();
+    ob.conn
+        .execute_batch("INSERT INTO items VALUES(1,1,x'00')")
+        .unwrap();
+    assert!(matches!(
+        ob.capture(),
+        Err(CaptureError::IncompleteCheckpoint { .. })
+    ));
+    reader.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(ob.verify_capture(0, 1).unwrap().pages.len(), 1);
+    assert_eq!(fs::metadata(ob.wal()).unwrap().len(), 0);
+}
+
+#[test]
+fn incremental_leaves_rollback_spill_for_future_commits() {
+    let mut ob = Object::incremental(1024);
+    ob.schema();
+    ob.conn
+        .execute_batch(
+            "PRAGMA cache_size=3; BEGIN;
+        INSERT INTO items VALUES(1,1,zeroblob(400000)); ROLLBACK",
+        )
+        .unwrap();
+    let spilled = fs::metadata(ob.wal()).unwrap().len();
+    assert!(spilled > 40000);
+    for turn in 1..=2 {
+        assert!(ob.verify_capture(0, turn).is_none());
+    }
+    // SQLite overwrites only the beginning of the spill on the next commit.
+    ob.conn
+        .execute_batch("INSERT INTO items VALUES(2,2,x'fe')")
+        .unwrap();
+    assert_eq!(ob.verify_capture(0, 3).unwrap().pages.len(), 1);
+    assert_eq!(fs::metadata(ob.wal()).unwrap().len(), spilled);
+}
+
+#[test]
+fn incremental_rejects_external_restart_and_truncate() {
+    for restart in [true, false] {
+        let mut ob = Object::incremental(1024);
+        ob.schema();
+        if restart {
+            let before = fs::read(ob.wal()).unwrap();
+            ob.conn
+                .execute_batch(
+                    "PRAGMA wal_checkpoint(RESTART);
+                INSERT INTO items VALUES(1,1,x'03')",
+                )
+                .unwrap();
+            assert_ne!(before[16..24], fs::read(ob.wal()).unwrap()[16..24]);
+        } else {
+            ob.conn
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+                .unwrap();
+            assert_eq!(fs::metadata(ob.wal()).unwrap().len(), 0);
+        }
+        assert!(matches!(ob.capture(), Err(CaptureError::InvalidWal(_))));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn incremental_rejects_a_byte_identical_replacement() {
+    let mut ob = Object::incremental(1024);
+    ob.schema();
+    let replacement = ob.dir.path().join("replacement");
+    fs::copy(ob.wal(), &replacement).unwrap();
+    fs::rename(replacement, ob.wal()).unwrap();
+    assert!(matches!(ob.capture(), Err(CaptureError::InvalidWal(_))));
+}
+
+#[test]
+fn incremental_shrink_and_multiple_commits() {
+    let mut ob = Object::incremental(1024);
+    ob.schema();
+    ob.conn
+        .execute_batch("INSERT INTO items VALUES(1,1,zeroblob(160000))")
+        .unwrap();
+    let large = ob.verify_capture(0, 1).unwrap();
+    ob.conn
+        .execute_batch(
+            "CREATE TABLE other(value INTEGER);
+        INSERT INTO other VALUES(5);
+        UPDATE other SET value=8;
+        DELETE FROM items",
+        )
+        .unwrap();
+    let small = ob.verify_capture(0, 2).unwrap();
+    assert!(small.db_pages < large.db_pages);
+    assert!(small.pages.iter().all(|(pgno, _)| *pgno <= small.db_pages));
+    assert!(fs::metadata(ob.wal()).unwrap().len() > 160000);
+    assert!(ob.verify_capture(0, 3).is_none());
+}
+
+#[test]
+fn incremental_rejects_a_missing_or_corrupt_new_commit() {
+    for truncate in [true, false] {
+        let mut ob = Object::incremental(1024);
+        ob.schema();
+        let old_len = fs::metadata(ob.wal()).unwrap().len();
+        ob.conn
+            .execute_batch("INSERT INTO items VALUES(1,1,x'03')")
+            .unwrap();
+        let mut file = fs::OpenOptions::new().write(true).open(ob.wal()).unwrap();
+        if truncate {
+            // The file still reaches the previous cursor exactly.
+            file.set_len(old_len).unwrap();
+        } else {
+            file.seek(SeekFrom::Start(old_len + 8)).unwrap();
+            let original = fs::read(ob.wal()).unwrap()[old_len as usize + 8];
+            file.write_all(&[original ^ 1]).unwrap();
+        }
+        assert!(matches!(ob.capture(), Err(CaptureError::InvalidWal(_))));
+    }
+}
+
+#[test]
+fn incremental_checkpoints_only_above_threshold() {
+    let mut ob = Object::incremental(1024);
+    ob.schema();
+    let frames = (fs::metadata(ob.wal()).unwrap().len() - 32) / (4096 + 24);
+    let mut cap = ob
+        .capturer
+        .take()
+        .unwrap()
+        .with_checkpoint_frames(frames as u32);
+    assert!(cap.capture(&ob.conn).unwrap().is_none());
+    assert!(fs::metadata(ob.wal()).unwrap().len() > 0);
+    ob.conn
+        .execute_batch("INSERT INTO items VALUES(1,1,x'00')")
+        .unwrap();
+    assert_eq!(cap.capture(&ob.conn).unwrap().unwrap().pages.len(), 1);
+    assert_eq!(fs::metadata(ob.wal()).unwrap().len(), 0);
+    assert!(cap.capture(&ob.conn).unwrap().is_none());
+    ob.conn.execute_batch("UPDATE items SET tag=2").unwrap();
+    assert_eq!(cap.capture(&ob.conn).unwrap().unwrap().pages.len(), 1);
+    assert!(fs::metadata(ob.wal()).unwrap().len() > 0);
+}
+
+#[test]
+#[ignore = "capture-only timing loop"]
+fn small_turn_capture_timing() {
+    const TURNS: u32 = 4096;
+    fn sample(incremental: bool) -> Duration {
+        let mut ob = Object::new();
+        if incremental {
+            ob.capturer = Some(regional_log::WalCapture::new(&ob.path));
+        }
+        ob.conn
+            .execute_batch("CREATE TABLE counter(n INTEGER); INSERT INTO counter VALUES(0)")
+            .unwrap();
+        ob.capture().unwrap().unwrap();
+        let mut elapsed = Duration::ZERO;
+        for _ in 0..TURNS {
+            ob.conn.execute_batch("UPDATE counter SET n=n+1").unwrap();
+            let start = Instant::now();
+            let delta = ob.capture().unwrap().unwrap();
+            elapsed += start.elapsed();
+            assert_eq!(delta.pages.len(), 1);
+        }
+        elapsed / TURNS
+    }
+    for incremental in [false, true, true, false] {
+        eprintln!(
+            "incremental={incremental}, {TURNS} captures, {:?}/capture",
+            sample(incremental)
+        );
     }
 }
