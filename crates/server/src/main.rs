@@ -1,3 +1,4 @@
+mod backend;
 mod grants;
 mod recovery;
 use axum::{
@@ -815,30 +816,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn open_runtime(limits: Limits) -> io::Result<Runtime> {
     let mut config = regional_runtime::Config::default();
     config.limits.max_inflight = limits.global_slots + 1;
-    let backend = env::var("REGIONAL_BACKEND").unwrap_or_else(|_| "sqlite".into());
-    match backend.as_str() {
-        "sqlite" => {
-            let db = PathBuf::from(
-                env::var_os("REGIONAL_DB").unwrap_or_else(|| "authority.sqlite".into()),
-            );
-            Runtime::open_with(&db, config).map_err(io::Error::other)
-        }
-        #[cfg(feature = "s3")]
-        "s3" => {
-            let bucket = env::var("REGIONAL_S3_BUCKET")
-                .map_err(|_| io::Error::other("missing REGIONAL_S3_BUCKET"))?;
-            let prefix = env::var("REGIONAL_S3_PREFIX")
-                .map_err(|_| io::Error::other("missing REGIONAL_S3_PREFIX"))?;
-            let cache = PathBuf::from(
-                env::var_os("REGIONAL_CACHE_DIR").unwrap_or_else(|| "regional-cache".into()),
-            );
-            let store = regional_store::RegionalStore::from_s3_env(&bucket, &prefix)
-                .map_err(|_| io::Error::other("invalid S3 configuration"))?;
-            let backend = regional_runtime::RegionalStoreBackend::new(store, 2, 16)?;
-            Runtime::open_with_backend(Arc::new(backend), &cache, config).map_err(io::Error::other)
-        }
-        _ => Err(io::Error::other("unsupported REGIONAL_BACKEND")),
-    }
+    let db = PathBuf::from(env::var_os("REGIONAL_DB").unwrap_or_else(|| "authority.sqlite".into()));
+    backend::open(&db, config)
 }
 async fn run(limits: Limits) -> Result<(), Box<dyn std::error::Error>> {
     let addr: SocketAddr = env::var("REGIONAL_BIND")

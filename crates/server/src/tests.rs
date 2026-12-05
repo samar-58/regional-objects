@@ -60,6 +60,50 @@ async fn call(api: &Router, method: Method, url: &str, token: &str, body: &str) 
         .await
         .unwrap()
 }
+#[cfg(feature = "log")]
+#[tokio::test]
+async fn log_router_recovers_acknowledged_receipt_in_a_fresh_runtime() {
+    use regional_runtime::{LogBackend, SqliteAuthority};
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        let epochs = SqliteAuthority::open(&dir.path().join("epochs"), 1).unwrap();
+        let replicas = (0..3)
+            .map(|n| {
+                Arc::new(
+                    regional_replica::SqliteReplica::open(dir.path().join(format!("replica-{n}")))
+                        .unwrap(),
+                ) as Arc<_>
+            })
+            .collect();
+        let runtime = Runtime::open_with_backend(
+            Arc::new(LogBackend::new(Arc::new(epochs), replicas)),
+            &dir.path().join("cache"),
+            Default::default(),
+        )
+        .unwrap();
+        router(App::new(runtime, entries(), Limits::default(), None).unwrap())
+    };
+    let api = open();
+    let request = r#"{"event_id":"requested","command":{"type":"Request","request_id":"review","expires_at":1}}"#;
+    let reply = call(&api, Method::POST, "/v1/approval/job/events", A, request).await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    let acknowledged = to_bytes(reply.into_body(), 8192).await.unwrap();
+    drop(api);
+    let reply = call(
+        &open(),
+        Method::GET,
+        "/v1/approval/job/receipts/requested",
+        A,
+        "",
+    )
+    .await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(reply.into_body(), 8192).await.unwrap(),
+        acknowledged
+    );
+}
+
 #[tokio::test]
 async fn ingress_checks_credentials_paths_roles_internal_commands_and_size() {
     let (_d, _app, api) = setup();

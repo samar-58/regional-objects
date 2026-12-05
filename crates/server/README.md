@@ -159,6 +159,15 @@ Override per-process admission with `REGIONAL_LIMITS`, a JSON object with option
 
 `REGIONAL_BACKEND=sqlite` is the default. `REGIONAL_DB` selects the authority database file and defaults to `authority.sqlite`. For staging, use the default-feature binary with `REGIONAL_BACKEND=s3`, `REGIONAL_S3_BUCKET`, and a nonempty `REGIONAL_S3_PREFIX` shared with the worker. `REGIONAL_CACHE_DIR` selects local disposable storage and defaults to `regional-cache`. Supply the object store's AWS region, credentials and optional endpoint through its environment configuration. The S3 endpoint must support conditional writes. Readiness performs a scheduled storage scan before admitting the process into a ready endpoint pool.
 
+The default server build includes the `log` and `s3` features. Select `REGIONAL_BACKEND=log` to commit turns to the replicated log. Set the following on every server and worker using it.
+
+- `REGIONAL_REPLICAS` lists one or more comma-separated HTTP(S) base URLs, one per distinct durable replica. Use the same fixed membership on all processes. An odd count is recommended. Three replicas can continue writing with one offline.
+- `REGIONAL_REPLICA_TOKEN` must match `REPLICA_TOKEN` on every replica.
+- `REGIONAL_EPOCHS` defaults to `sqlite`. All owners must share the same persistent `REGIONAL_DB` (default `authority.sqlite`) for ownership epochs. With `REGIONAL_EPOCHS=s3`, use the `s3` feature and the same S3 bucket, prefix and provider settings on all owners. Keep the epoch authority for the lifetime of the replica data.
+- `REGIONAL_CACHE_DIR` selects disposable local storage and defaults to `regional-cache`.
+
+Log mode reads object history and receipts from the configured replicas. Switching a populated v1 deployment requires migrating its existing objects separately.
+
 ## Shared-tenant qualification
 
 The historical development default leaves object names unbounded when `REGIONAL_OBJECT_GRANTS` is unset. For invite-only qualification, deploy the same fixed JSON policy to every HTTP server that serves the authority, including replacements after restart.

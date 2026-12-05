@@ -1243,6 +1243,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "regional-agent",
+ "regional-replica",
  "regional-runtime",
  "regional-store",
  "serde",
@@ -1252,6 +1253,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tower",
+ "url",
 ]
 
 [[package]]
@@ -1279,6 +1281,7 @@ dependencies = [
  "libc",
  "regional-agent",
  "regional-github",
+ "regional-replica",
  "regional-runtime",
  "regional-sandbox",
  "regional-store",
@@ -1287,6 +1290,7 @@ dependencies = [
  "signal-hook",
  "tempfile",
  "tokio",
+ "url",
 ]
 
 [[package]]

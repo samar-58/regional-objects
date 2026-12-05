@@ -1,3 +1,6 @@
+// Both deployable binaries use the same backend configuration.
+#[path = "../../server/src/backend.rs"]
+mod backend;
 mod effects;
 mod github;
 mod guest;
@@ -261,28 +264,9 @@ fn turn(
     Ok(())
 }
 fn authority(db: &Path) -> Result<Arc<Runtime>> {
-    match env::var("REGIONAL_BACKEND")
-        .unwrap_or_else(|_| "sqlite".into())
-        .as_str()
-    {
-        "sqlite" => Runtime::open(db).map(Arc::new).map_err(|e| e.to_string()),
-        #[cfg(feature = "s3")]
-        "s3" => {
-            let bucket = effects::setting("REGIONAL_S3_BUCKET")?;
-            let prefix = effects::setting("REGIONAL_S3_PREFIX")?;
-            let store = regional_store::RegionalStore::from_s3_env(&bucket, &prefix)
-                .map_err(|e| e.to_string())?;
-            let backend = regional_runtime::RegionalStoreBackend::new(store, 2, 16)
-                .map_err(|e| e.to_string())?;
-            let cache = PathBuf::from(
-                env::var_os("REGIONAL_CACHE_DIR").unwrap_or_else(|| "regional-cache".into()),
-            );
-            Runtime::open_with_backend(Arc::new(backend), &cache, Default::default())
-                .map(Arc::new)
-                .map_err(|e| e.to_string())
-        }
-        _ => Err("unsupported REGIONAL_BACKEND (build with --features s3 for S3)".into()),
-    }
+    backend::open(db, Default::default())
+        .map(Arc::new)
+        .map_err(|e| e.to_string())
 }
 fn run() -> Result<()> {
     let db = PathBuf::from(env::var_os("REGIONAL_DB").unwrap_or_else(|| "authority.sqlite".into()));

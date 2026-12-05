@@ -37,6 +37,15 @@ Create the configured pause file to stop admitting turns. Delete it to resume. S
 
 To use the regional object store, build the worker with the `s3` feature, set `REGIONAL_BACKEND=s3`, and supply the same `REGIONAL_S3_BUCKET`, `REGIONAL_S3_PREFIX` and provider credentials as the server. `REGIONAL_CACHE_DIR` selects the disposable local object cache. The SQLite default is `authority.sqlite`.
 
+Build the worker with `--features log` for SQLite epochs or `--features log,s3` for S3 epochs. Select `REGIONAL_BACKEND=log` to commit turns to the replicated log. Set the following on every server and worker using it.
+
+- `REGIONAL_REPLICAS` lists one or more comma-separated HTTP(S) base URLs, one per distinct durable replica. Use the same fixed membership on all processes. An odd count is recommended. Three replicas can continue writing with one offline.
+- `REGIONAL_REPLICA_TOKEN` must match `REPLICA_TOKEN` on every replica.
+- `REGIONAL_EPOCHS` defaults to `sqlite`. All owners must share the same persistent `REGIONAL_DB` (default `authority.sqlite`) for ownership epochs. With `REGIONAL_EPOCHS=s3`, use the `s3` feature and the same S3 bucket, prefix and provider settings on all owners. Keep the epoch authority for the lifetime of the replica data.
+- `REGIONAL_CACHE_DIR` selects disposable local storage and defaults to `regional-cache`.
+
+Log mode reads object history and receipts from the configured replicas. Switching a populated v1 deployment requires migrating its existing objects separately.
+
 ## Offline guest and external agents
 
 Set `REGIONAL_GUEST_CONFIG` to a JSON file containing an absolute Node executable path (`node`), the deployed `guest-shell` directory (`package_dir`) and the authorized `tenants` array. This selects the offline workspace executor for those tenants. Overlapping Daytona and Unkernel grants fail at startup. `REGIONAL_MODEL=external` lets external clients drive the tools with their own model. The [external agent guide](../../integrations/mcp/README.md) includes the deployment commands and MCP configuration.
