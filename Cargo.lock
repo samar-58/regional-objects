@@ -1179,6 +1179,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "regional-log"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "regional-objects"
 version = "0.1.0"
 dependencies = [
