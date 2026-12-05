@@ -12,7 +12,7 @@ npm ci --ignore-scripts --prefix integrations/mcp
 python3 -B ops/demo/external_agent.py
 ```
 
-The bundled external client writes `names.txt`, sorts it in Linux, reads the result through MCP, and checks it again after a server restart. The command uses a disposable database and needs no model account. To also run a signed-in Claude Code client against the two MCP tools, add `--claude`. That option uses the configured Claude account and requests Opus 5.5 High with a $1 CLI budget.
+The bundled external client writes `names.txt`, sorts it in Linux, reads the result through MCP, and checks it again after a server restart. The command uses a disposable database and needs no model account. To also run a signed-in Claude Code client against the MCP bridge, add `--claude`. That option uses the configured Claude account and requests Opus 5.5 High with a $1 CLI budget.
 
 To check the bridge on its own after installing its dependencies, run `node --test integrations/mcp/workspace.test.mjs` from the repository root. The fixture starts the stdio bridge, captures its outgoing batch on loopback and checks that invalid tool arguments fail before any HTTP submission.
 
@@ -61,6 +61,8 @@ Point a stdio server entry at the absolute bridge path. Supply `REGIONAL_TOKEN` 
 ```
 
 `regional_run` queues a batch. `regional_status` reads `GET /v1/agent/{name}/runs/{run_id}` and returns the run status and ordered call results. When a human decision can be accepted, the response includes `pending_approval` with the exact `prompt` and `call_id`. This field appears after earlier tools complete and disappears after decision or cancellation. An archived run returns its final status with `archived: true` and an empty call list. A client can reconnect with the same object and run ID. To stop a run, call `regional_cancel` with e.g. `{"run_id":"sort1","event_id":"cancel-sort1"}`. Choose an event ID unused on this object and reuse it for retries. Pending and awaiting calls become cancelled. A started external call becomes unknown and can require operator reconciliation. A completed run retains its final status. To confine a Claude Code run to this workspace, launch it with the bridge as its only MCP server and disable built-in tools, as in the live demo. Other tools enabled in the client keep their own permissions.
+
+If the connection drops after submission, call `regional_receipt` with the original event ID, for example `{"event_id":"sort1"}`. For a cancellation, use its separate event ID. This read returns the stored receipt for that event on the configured object. Use `regional_status` for subsequent execution results. A 404 means the server has no retained receipt for that ID. The original request may still be in flight or its receipt may have expired.
 
 ### Direct HTTP
 

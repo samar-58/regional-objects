@@ -14,7 +14,7 @@ async function call(name, args) {
   return JSON.parse(result.content[0].text);
 }
 try {
-  assert.deepEqual((await client.listTools()).tools.map(t => t.name).sort(), ["regional_cancel","regional_run","regional_status"]);
+  assert.deepEqual((await client.listTools()).tools.map(t => t.name).sort(), ["regional_cancel","regional_receipt","regional_run","regional_status"]);
   const run_id = "sdk-sort";
   const batch = {run_id, tools: [
     {op:"write_file",path:"names.txt",content:"pear\napple\n"},
@@ -23,7 +23,14 @@ try {
   ]};
   const accepted = await call("regional_run", batch);
   assert.equal(accepted.run_id, run_id);
+  const admission = await call("regional_receipt", { event_id: run_id });
+  assert.equal(admission.event_id, run_id);
+  assert.deepEqual(admission.reply, accepted);
   assert.deepEqual(await call("regional_run", batch), accepted);
+  assert.deepEqual(await call("regional_receipt", { event_id: run_id }), admission);
+  const missing = await client.callTool({ name: "regional_receipt", arguments: { event_id: "missing" } });
+  assert.equal(missing.isError, true);
+  assert.match(missing.content[0].text, /HTTP 404/);
   const deadline = Date.now() + 40000;
   while (true) {
     const state = await call("regional_status", {run_id});
@@ -47,6 +54,9 @@ try {
   const cancel = { run_id: parked, event_id: "sdk-approval-cancel" };
   const cancelled = await call("regional_cancel", cancel);
   assert.deepEqual(cancelled, { run_id: parked, status: "cancelled" });
+  const cancellation = await call("regional_receipt", { event_id: cancel.event_id });
+  assert.equal(cancellation.event_id, cancel.event_id);
+  assert.deepEqual(cancellation.reply, cancelled);
   assert.deepEqual(await call("regional_cancel", cancel), cancelled);
   const stopped = await call("regional_status", { run_id: parked });
   assert.equal(stopped.pending_approval, undefined);

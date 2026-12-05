@@ -68,6 +68,14 @@ server.registerTool("regional_status", {
   return reply(await request(`/runs/${run_id}`));
 });
 
+server.registerTool("regional_receipt", {
+  description: "Look up a retained public event receipt after a lost response. Supply the run_id for a regional_run submission or the event_id for regional_cancel. This read never dispatches work.",
+  inputSchema: { event_id: id },
+  annotations: { readOnlyHint: true },
+}, async ({ event_id }) => {
+  return reply(await request(`/receipts/${event_id}`));
+});
+
 server.registerTool("regional_cancel", {
   description: "Cancel a named run. Supply a fresh event_id distinct from the run ID and reuse that event_id when retrying the cancellation. Already-started external actions may need reconciliation.",
   inputSchema: { run_id: id, event_id: id },
