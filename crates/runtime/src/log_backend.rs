@@ -23,8 +23,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use regional_log::{
-    apply_delta, committed_empty, materialize, quorum, KeyHint, Leader, LeaderError, PageDelta,
-    Payload, Replica, ReplicaError,
+    apply_delta, committed_empty, quorum, KeyHint, Leader, LeaderError, PageDelta, Payload,
+    Replica, ReplicaError,
 };
 
 use crate::backend::{
@@ -41,15 +41,28 @@ const HINT_GRACE: Duration = Duration::from_millis(20);
 
 struct Owned {
     leader: Leader,
-    /// Published revisions: the number of turn entries in the committed log.
+    /// Published revisions: the number of turn entries in the committed log,
+    /// including those folded into a base.
     revision: i64,
-    image: Vec<u8>,
+    /// Head image, kept only until someone needs it. Delta publication drops
+    /// it, because the runtime owns the open database; a later reader that
+    /// needs the image recovers it from the replicas.
+    image: Option<Vec<u8>>,
     due: Option<i64>,
 }
 
 impl Owned {
+    /// The head. Call only when `has_head_image`.
     fn head(&self) -> Option<Head> {
-        (self.revision > 0).then(|| (self.revision, self.image.clone(), self.due))
+        (self.revision > 0).then(|| {
+            let image = self.image.clone().expect("head image present");
+            (self.revision, image, self.due)
+        })
+    }
+
+    /// Whether `head` can be built without recovering.
+    fn has_head_image(&self) -> bool {
+        self.revision == 0 || self.image.is_some()
     }
 
     fn check(&self, cached: i64) -> HeadCheck {
@@ -133,15 +146,23 @@ impl LogBackend {
             .ok()
             .filter(|e| *e > 0)
             .ok_or_else(|| BackendError::Invalid(format!("epoch source returned {epoch}")))?;
-        let leader = Leader::recover_with(key, e, self.replicas.clone(), self.timeout)
+        let mut leader = Leader::recover_with(key, e, self.replicas.clone(), self.timeout)
             .map_err(leader_err)?;
-        let entries: Vec<_> = leader.log().iter().map(|s| &s.entry).collect();
-        let image = materialize(entries.iter().copied())
-            .map_err(|e| BackendError::Invalid(format!("{key}: {e}")))?;
-        let mut revision = 0;
-        let mut due = None;
-        for entry in &entries {
-            if let Payload::Turn { due: d, .. } = &entry.payload {
+        // The committed state is the recovered base (if any) plus the tail.
+        let corrupt = |m: String| BackendError::Invalid(format!("{key}: {m}"));
+        let (mut revision, mut due, mut image) = match leader.base() {
+            Some((_, turns, base_due)) => (
+                i64::try_from(turns).map_err(|_| corrupt("base turn count overflows".into()))?,
+                base_due,
+                leader
+                    .take_base_image()
+                    .ok_or_else(|| corrupt("recovered base without its image".into()))?,
+            ),
+            None => (0, None, Vec::new()),
+        };
+        for stored in leader.log() {
+            if let Payload::Turn { due: d, delta } = &stored.entry.payload {
+                apply_delta(&mut image, delta).map_err(|e| corrupt(e.to_string()))?;
                 revision += 1;
                 due = *d;
             }
@@ -149,7 +170,7 @@ impl LogBackend {
         *guard = Some(Owned {
             leader,
             revision,
-            image,
+            image: Some(image),
             due,
         });
         Ok(epoch)
@@ -167,7 +188,14 @@ impl LogBackend {
     /// Run `f` on the committed state for a linearizable read: an owned key
     /// passes a read barrier, anything else recovers. `None` means the key
     /// has no committed entries; that is decided without taking ownership.
-    fn read<T>(&self, key: &str, f: impl FnOnce(Option<&Owned>) -> T) -> BackendResult<T> {
+    /// `need_image` says whether `f` will build the head from this state;
+    /// if so and the image was dropped, the state is recovered first.
+    fn read<T>(
+        &self,
+        key: &str,
+        need_image: impl Fn(&Owned) -> bool,
+        f: impl FnOnce(Option<&Owned>) -> T,
+    ) -> BackendResult<T> {
         let slot = match self.existing(key) {
             Some(slot) => slot,
             None => {
@@ -180,7 +208,11 @@ impl LogBackend {
         let mut guard = lock(&slot);
         if let Some(owned) = guard.as_mut().filter(|o| o.usable()) {
             match owned.leader.confirm() {
-                Ok(()) => return Ok(f(Some(owned))),
+                Ok(()) if owned.has_head_image() || !need_image(owned) => {
+                    return Ok(f(Some(owned)))
+                }
+                // Recover the image below.
+                Ok(()) => {}
                 Err(LeaderError::NoQuorum(m)) => return Err(BackendError::Unavailable(m)),
                 // Fenced or corrupt: recover below.
                 Err(_) => {}
@@ -291,21 +323,29 @@ impl Backend for LogBackend {
     }
 
     fn load(&self, key: &str) -> BackendResult<Option<Head>> {
-        self.read(key, |o| o.and_then(Owned::head))
+        self.read(key, |_| true, |o| o.and_then(Owned::head))
     }
 
     fn load_changed(&self, key: &str, cached: i64) -> BackendResult<HeadCheck> {
-        self.read(key, |o| match o {
-            Some(owned) => owned.check(cached),
-            None if cached == 0 => HeadCheck::Unchanged,
-            None => HeadCheck::Changed(None),
-        })
+        self.read(
+            key,
+            |o| o.revision != cached,
+            |o| match o {
+                Some(owned) => owned.check(cached),
+                None if cached == 0 => HeadCheck::Unchanged,
+                None => HeadCheck::Changed(None),
+            },
+        )
     }
 
     fn turn_head(&self, key: &str, cached: i64) -> BackendResult<HeadCheck> {
         let slot = self.slot(key);
         let mut guard = lock(&slot);
-        Ok(self.ensure(key, &mut guard)?.check(cached))
+        let owned = self.ensure(key, &mut guard)?;
+        if owned.revision != cached && !owned.has_head_image() {
+            self.take(key, &mut guard)?;
+        }
+        Ok(guard.as_ref().expect("owned").check(cached))
     }
 
     fn turn_head_is_linearizable(&self) -> bool {
@@ -326,7 +366,12 @@ impl Backend for LogBackend {
         // An earlier append with an unknown outcome, or lost ownership, is
         // resolved by recovering: the committed log then says whether this
         // exact publication already landed.
-        let recovered = !guard.as_ref().is_some_and(Owned::usable);
+        let mut recovered = !guard.as_ref().is_some_and(Owned::usable);
+        if !recovered && !guard.as_ref().is_some_and(Owned::has_head_image) {
+            // Snapshot publication diffs against the head image.
+            self.take(key, &mut guard)?;
+            recovered = true;
+        }
         let owned = self.ensure(key, &mut guard)?;
         if epoch > owned.leader.epoch() as i64 {
             return Err(BackendError::Invalid(format!(
@@ -335,7 +380,7 @@ impl Backend for LogBackend {
         }
         if recovered
             && owned.revision == previous + 1
-            && owned.image == snapshot
+            && owned.image.as_deref() == Some(snapshot)
             && owned.due == due
         {
             return Ok(true);
@@ -343,10 +388,10 @@ impl Backend for LogBackend {
         if owned.revision != previous {
             return Ok(false);
         }
-        let delta = diff_pages(&owned.image, snapshot)?;
+        let delta = diff_pages(owned.image.as_deref().unwrap_or_default(), snapshot)?;
         match owned.leader.append(Payload::Turn { due, delta }) {
             Ok(_) => {
-                owned.image = snapshot.to_vec();
+                owned.image = Some(snapshot.to_vec());
                 owned.revision += 1;
                 owned.due = due;
                 Ok(true)
@@ -461,10 +506,8 @@ impl DeltaBackend for LogBackend {
             .collect();
         match owned.leader.append_batch(payloads) {
             Ok(_) => {
-                for t in turns {
-                    apply_delta(&mut owned.image, &t.delta)
-                        .map_err(|e| BackendError::Invalid(format!("{key}: {e}")))?;
-                }
+                // The runtime holds the open database; keep no copy here.
+                owned.image = None;
                 owned.revision += turns.len() as i64;
                 owned.due = turns.last().and_then(|t| t.due);
                 Ok(true)

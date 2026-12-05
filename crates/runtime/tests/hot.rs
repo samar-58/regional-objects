@@ -30,8 +30,12 @@ struct Wire {
 
 impl Wire {
     fn new(delay: Duration) -> Arc<Self> {
+        Self::with(MemReplica::new(), delay)
+    }
+
+    fn with(inner: MemReplica, delay: Duration) -> Arc<Self> {
         Arc::new(Self {
-            inner: MemReplica::new(),
+            inner,
             delay,
             mode: AtomicU8::new(NORMAL),
         })
@@ -59,6 +63,16 @@ impl Replica for Wire {
     fn hints(&self, keys: &[String]) -> Result<Vec<Option<regional_log::KeyHint>>, ReplicaError> {
         self.inner.hints(keys)
     }
+    fn base(&self, k: &str) -> Result<Option<regional_log::Base>, ReplicaError> {
+        self.inner.base(k)
+    }
+    fn install(
+        &self,
+        k: &str,
+        r: &regional_log::InstallRequest,
+    ) -> Result<regional_log::InstallReply, ReplicaError> {
+        self.inner.install(k, r)
+    }
 }
 
 struct Cluster {
@@ -71,6 +85,21 @@ impl Cluster {
         Self {
             dir: tempdir().unwrap(),
             wires: (0..3).map(|_| Wire::new(delay)).collect(),
+        }
+    }
+
+    /// Replicas that fold their committed prefix every `entries` entries.
+    fn compacting(entries: u64) -> Self {
+        Self {
+            dir: tempdir().unwrap(),
+            wires: (0..3)
+                .map(|_| {
+                    Wire::with(
+                        MemReplica::with_compaction(entries, usize::MAX),
+                        Duration::ZERO,
+                    )
+                })
+                .collect(),
         }
     }
 
@@ -240,4 +269,34 @@ fn a_turn_ships_only_the_pages_it_wrote() {
     rt.send(KEY, "small", json!({"add": 1})).unwrap();
     let shipped = rt.commit_metrics().snapshot_read_bytes_total - before;
     assert!(shipped <= 8 * 4096, "small turn shipped {shipped} bytes");
+}
+
+#[test]
+fn objects_recover_from_a_compacted_base() {
+    let c = Cluster::compacting(8);
+    let rt = c.worker();
+    rt.send(KEY, "big", json!({"blob": 50_000})).unwrap();
+    for i in 0..120 {
+        rt.send(KEY, &format!("e{i}"), json!({"add": 1, "alarm": 1000 + i}))
+            .unwrap();
+    }
+    for w in &c.wires {
+        let (base, tail) = w.inner.snapshot(KEY);
+        let base = base.expect("replica compacted");
+        assert!(base.pos.seq > 100, "base at {}", base.pos.seq);
+        assert!(tail.len() <= 16, "tail of {}", tail.len());
+    }
+    drop(rt);
+    // A cold owner rebuilds the object from a base plus the tail.
+    let cold = c.worker();
+    assert_eq!(cold.inspect(KEY).unwrap().unwrap()["n"], 120);
+    let (fresh, _) = cold
+        .send_fresh(KEY, "e5", json!({"add": 1, "alarm": 1005}))
+        .unwrap();
+    assert!(!fresh, "receipts survive compaction");
+    assert_eq!(
+        cold.send(KEY, "after", json!({"add": 1})).unwrap()["reply"]["n"],
+        121
+    );
+    assert_eq!(cold.wake_state(KEY).unwrap().unwrap()["next_alarm"], 1119);
 }
