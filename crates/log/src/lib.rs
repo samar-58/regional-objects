@@ -15,7 +15,7 @@ mod pages;
 mod replica;
 
 pub use entry::{chain, CodecError, Entry, Epoch, Hash, LogPos, PageDelta, Payload, Seq, Stored};
-pub use leader::{quorum, Leader, LeaderError};
+pub use leader::{committed_empty, quorum, Leader, LeaderError};
 pub use pages::{apply_delta, apply_to_file, materialize};
 pub use replica::{
     plan_append, plan_seal, AppendPlan, AppendReply, AppendRequest, KeyMeta, MemReplica, Replica,

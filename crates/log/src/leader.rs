@@ -197,14 +197,74 @@ impl Leader {
         self.poisoned.as_ref()
     }
 
+    /// Read barrier (Raft's ReadIndex). Returns once a majority has confirmed
+    /// that it has promised no epoch above ours. Every write this leader
+    /// committed is in `log()`, and no other owner can commit until it seals a
+    /// majority, so `log()` is the committed state at some point during this
+    /// call. A `Fenced` or `NoQuorum` result poisons the leader.
+    pub fn confirm(&mut self) -> Result<(), LeaderError> {
+        if let Some(e) = &self.poisoned {
+            return Err(e.clone());
+        }
+        let n = self.replicas.len();
+        let need = quorum(n);
+        let deadline = Instant::now() + self.timeout;
+        let (tx, rx) = mpsc::channel();
+        for (i, r) in self.replicas.iter().enumerate() {
+            let (r, key, tx, epoch) =
+                (Arc::clone(r), Arc::clone(&self.key), tx.clone(), self.epoch);
+            thread::spawn(move || {
+                let _ = tx.send((i, r.seal(&key, epoch)));
+            });
+        }
+        drop(tx);
+        let mut confirmed = 0;
+        let mut answered = 0;
+        let mut failure = None;
+        while confirmed < need && answered < n {
+            let Some((_, res)) = recv_until(&rx, deadline) else {
+                break;
+            };
+            answered += 1;
+            match res {
+                Ok(SealReply::Sealed { .. }) => confirmed += 1,
+                Ok(SealReply::Fenced { promised }) => {
+                    failure = Some(LeaderError::Fenced { promised });
+                    break;
+                }
+                Err(ReplicaError::Invalid(m)) => {
+                    failure = Some(LeaderError::Corrupt(m));
+                    break;
+                }
+                Err(ReplicaError::Unavailable(_)) => {}
+            }
+        }
+        let failure = failure.or_else(|| {
+            (confirmed < need).then(|| {
+                LeaderError::NoQuorum(format!("confirmed by {confirmed} of {n}, need {need}"))
+            })
+        });
+        match failure {
+            None => Ok(()),
+            Some(e) => {
+                self.poisoned = Some(e.clone());
+                Err(e)
+            }
+        }
+    }
+
     /// Append one entry created by this epoch and return once a majority has
     /// stored it. On `Err` the leader is poisoned.
     pub fn append(&mut self, payload: Payload) -> Result<LogPos, LeaderError> {
         if let Some(e) = &self.poisoned {
             return Err(e.clone());
         }
+        let committed = self.log.len();
         let result = self.replicate(payload);
         if let Err(e) = &result {
+            // `log()` promises committed entries only. The uncertain entry may
+            // still survive on replicas, where a later recovery decides it.
+            self.log.truncate(committed);
             self.poisoned = Some(e.clone());
         }
         result
@@ -307,6 +367,50 @@ impl Leader {
         thread::spawn(move || {
             let _ = tx.send((i, r.append(&key, &req)));
         });
+    }
+}
+
+/// Whether `key` has no committed entries, decided without taking ownership.
+/// A committed entry is stored on a majority, and any two majorities
+/// intersect, so a majority of empty logs proves nothing is committed.
+/// `Ok(false)` means some replica holds entries, which may or may not be
+/// committed: recover to find out.
+pub fn committed_empty(
+    key: &str,
+    replicas: &[Arc<dyn Replica>],
+    timeout: Duration,
+) -> Result<bool, LeaderError> {
+    let n = replicas.len();
+    let need = quorum(n);
+    let deadline = Instant::now() + timeout;
+    let key: Arc<str> = key.into();
+    let (tx, rx) = mpsc::channel();
+    for (i, r) in replicas.iter().enumerate() {
+        let (r, key, tx) = (Arc::clone(r), Arc::clone(&key), tx.clone());
+        thread::spawn(move || {
+            let _ = tx.send((i, r.read(&key, 1, 1)));
+        });
+    }
+    drop(tx);
+    let (mut empty, mut answered) = (0, 0);
+    while empty < need && answered < n {
+        let Some((_, res)) = recv_until(&rx, deadline) else {
+            break;
+        };
+        answered += 1;
+        match res {
+            Ok(entries) if entries.is_empty() => empty += 1,
+            Ok(_) => return Ok(false),
+            Err(ReplicaError::Invalid(m)) => return Err(LeaderError::Corrupt(m)),
+            Err(ReplicaError::Unavailable(_)) => {}
+        }
+    }
+    if empty >= need {
+        Ok(true)
+    } else {
+        Err(LeaderError::NoQuorum(format!(
+            "{empty} of {n} replicas answered empty, need {need}"
+        )))
     }
 }
 
@@ -485,6 +589,46 @@ mod tests {
         assert!(matches!(
             a.append(turn(1)),
             Err(LeaderError::Fenced { promised: 2 })
+        ));
+    }
+
+    #[test]
+    fn confirm_detects_a_newer_owner() {
+        let (_mem, reps) = cluster(3);
+        let mut a = Leader::recover("k", 1, reps.clone()).unwrap();
+        a.confirm().unwrap();
+        let _b = Leader::recover("k", 2, reps).unwrap();
+        assert!(matches!(
+            a.confirm(),
+            Err(LeaderError::Fenced { promised: 2 })
+        ));
+        assert!(a.poisoned().is_some());
+    }
+
+    #[test]
+    fn confirm_needs_a_majority() {
+        let (mem, reps) = cluster(3);
+        let mut a = Leader::recover_with("k", 1, reps, Duration::from_millis(100)).unwrap();
+        mem[0].set_down(true);
+        a.confirm().unwrap();
+        mem[1].set_down(true);
+        assert!(matches!(a.confirm(), Err(LeaderError::NoQuorum(_))));
+    }
+
+    #[test]
+    fn committed_empty_without_taking_ownership() {
+        let (mem, reps) = cluster(3);
+        let t = Duration::from_millis(100);
+        assert!(committed_empty("k", &reps, t).unwrap());
+        assert_eq!(mem[0].promised("k"), 0, "probe seals nothing");
+        let mut a = Leader::recover("k", 1, reps.clone()).unwrap();
+        a.append(turn(1)).unwrap();
+        assert!(!committed_empty("k", &reps, t).unwrap());
+        mem[0].set_down(true);
+        mem[1].set_down(true);
+        assert!(matches!(
+            committed_empty("k2", &reps, t),
+            Err(LeaderError::NoQuorum(_))
         ));
     }
 

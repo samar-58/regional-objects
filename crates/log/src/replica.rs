@@ -166,8 +166,14 @@ pub fn plan_append(meta: &KeyMeta, req: &AppendRequest) -> Result<AppendPlan, Re
     }
     let mut prev_epoch = 0;
     for (i, e) in req.entries.iter().enumerate() {
-        if e.seq != req.prev_seq + 1 + i as u64 {
+        let expected = req.prev_seq.checked_add(1 + i as u64);
+        if Some(e.seq) != expected {
             return invalid(format!("entry {i} has seq {}, not contiguous", e.seq));
+        }
+        if let Payload::Turn { delta, .. } = &e.payload {
+            delta
+                .validate()
+                .map_err(|err| ReplicaError::Invalid(format!("entry seq {}: {err}", e.seq)))?;
         }
         if e.epoch == 0 || e.epoch > req.leader_epoch {
             return invalid(format!(
@@ -443,6 +449,32 @@ mod tests {
         ));
         assert!(matches!(
             r.append("k", &req(2, None, vec![start(1, 2), start(2, 1)])),
+            Err(ReplicaError::Invalid(_))
+        ));
+        let overflow = AppendRequest {
+            leader_epoch: 1,
+            prev_seq: u64::MAX,
+            prev_hash: Hash([1; 32]),
+            entries: vec![start(1, 1)],
+        };
+        assert!(matches!(
+            r.append("k", &overflow),
+            Err(ReplicaError::Invalid(_))
+        ));
+        let bad_delta = Entry {
+            seq: 1,
+            epoch: 1,
+            payload: Payload::Turn {
+                due: None,
+                delta: crate::entry::PageDelta {
+                    page_size: 512,
+                    db_pages: 1,
+                    pages: vec![(2, vec![0; 512])],
+                },
+            },
+        };
+        assert!(matches!(
+            r.append("k", &req(1, None, vec![bad_delta])),
             Err(ReplicaError::Invalid(_))
         ));
     }
