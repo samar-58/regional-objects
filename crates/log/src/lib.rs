@@ -13,6 +13,8 @@ mod entry;
 mod leader;
 mod pages;
 mod replica;
+#[cfg(feature = "sqlite")]
+mod wal;
 
 pub use entry::{chain, CodecError, Entry, Epoch, Hash, LogPos, PageDelta, Payload, Seq, Stored};
 pub use leader::{committed_empty, quorum, Leader, LeaderError};
@@ -21,3 +23,5 @@ pub use replica::{
     plan_append, plan_seal, AppendPlan, AppendReply, AppendRequest, KeyMeta, MemReplica, Replica,
     ReplicaError, SealPlan, SealReply,
 };
+#[cfg(feature = "sqlite")]
+pub use wal::{capture, open_object_db, restore_object_db, CaptureError};
