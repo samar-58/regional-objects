@@ -12,7 +12,7 @@ agent = ["dep:regional-agent"]
 # Adapter for the async object-store authority in crates/regional-store.
 regional-store = ["dep:regional-store", "dep:tokio"]
 # v2 commit path: page deltas on a replicated log (crates/log).
-replicated-log = ["dep:regional-log"]
+replicated-log = ["dep:regional-log", "regional-log/sqlite"]
 
 [dependencies]
 regional-objects = { path = "../.." }

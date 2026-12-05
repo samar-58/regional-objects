@@ -23,11 +23,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use regional_log::{
-    committed_empty, materialize, quorum, KeyHint, Leader, LeaderError, PageDelta, Payload,
-    Replica, ReplicaError,
+    apply_delta, committed_empty, materialize, quorum, KeyHint, Leader, LeaderError, PageDelta,
+    Payload, Replica, ReplicaError,
 };
 
-use crate::backend::{Backend, BackendError, BackendResult, Head, HeadCheck};
+use crate::backend::{
+    Backend, BackendError, BackendResult, DeltaBackend, Head, HeadCheck, TurnDelta,
+};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_DUE_HINTS: usize = 4096;
@@ -363,6 +365,10 @@ impl Backend for LogBackend {
         }
     }
 
+    fn deltas(&self) -> Option<&dyn DeltaBackend> {
+        Some(self)
+    }
+
     fn due_keys(&self, now: i64) -> BackendResult<Vec<String>> {
         let need = quorum(self.replicas.len());
         let lists = self.fan_out(Arc::new(move |r: &dyn Replica| r.due(now, MAX_DUE_HINTS)));
@@ -415,6 +421,64 @@ impl Backend for LogBackend {
             .collect();
         due.sort();
         Ok(due.into_iter().map(|(_, k)| k).collect())
+    }
+}
+
+impl DeltaBackend for LogBackend {
+    fn publish_turns(
+        &self,
+        key: &str,
+        epoch: i64,
+        previous: i64,
+        turns: &[TurnDelta],
+    ) -> BackendResult<bool> {
+        if turns.is_empty() {
+            return Ok(true);
+        }
+        let slot = self.slot(key);
+        let mut guard = lock(&slot);
+        // Unlike snapshot publication there is no image to compare after a
+        // recovery, so lost or poisoned ownership is reported as stale. The
+        // caller reloads, and its event IDs settle any unknown outcome.
+        let Some(owned) = guard.as_mut().filter(|o| o.usable()) else {
+            *guard = None;
+            return Ok(false);
+        };
+        if epoch > owned.leader.epoch() as i64 {
+            return Err(BackendError::Invalid(format!(
+                "epoch {epoch} was not issued by this backend"
+            )));
+        }
+        if owned.revision != previous {
+            return Ok(false);
+        }
+        let payloads = turns
+            .iter()
+            .map(|t| Payload::Turn {
+                due: t.due,
+                delta: t.delta.clone(),
+            })
+            .collect();
+        match owned.leader.append_batch(payloads) {
+            Ok(_) => {
+                for t in turns {
+                    apply_delta(&mut owned.image, &t.delta)
+                        .map_err(|e| BackendError::Invalid(format!("{key}: {e}")))?;
+                }
+                owned.revision += turns.len() as i64;
+                owned.due = turns.last().and_then(|t| t.due);
+                Ok(true)
+            }
+            Err(LeaderError::Fenced { .. }) => {
+                *guard = None;
+                Ok(false)
+            }
+            Err(LeaderError::NoQuorum(m)) => Err(BackendError::Unavailable(m)),
+            Err(LeaderError::Corrupt(m)) => {
+                *guard = None;
+                Err(BackendError::Invalid(m))
+            }
+        }
     }
 }
 

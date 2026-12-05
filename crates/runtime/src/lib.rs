@@ -27,6 +27,8 @@ pub use approval::Approval;
 #[cfg(feature = "regional-store")]
 pub use backend::RegionalStoreBackend;
 pub use backend::{Backend, BackendError, BackendResult, Head, HeadCheck, SqliteAuthority};
+#[cfg(feature = "replicated-log")]
+pub use backend::{DeltaBackend, TurnDelta};
 pub use commit_metrics::{CommitMetricsSnapshot, CommitStageMetrics, COMMIT_STAGE_BOUNDS_NS};
 pub use error::{Error, Result};
 pub use handler::{

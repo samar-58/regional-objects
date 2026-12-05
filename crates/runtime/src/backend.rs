@@ -105,6 +105,44 @@ pub trait Backend: Send + Sync + 'static {
         op_id: &str,
     ) -> BackendResult<bool>;
     fn due_keys(&self, now: i64) -> BackendResult<Vec<String>>;
+    /// Page-delta publication, when the backend supports it. The runtime
+    /// then keeps owned objects open and publishes only the pages each turn
+    /// wrote (see [`DeltaBackend`]).
+    #[cfg(feature = "replicated-log")]
+    fn deltas(&self) -> Option<&dyn DeltaBackend> {
+        None
+    }
+}
+
+/// One published turn: the pages it wrote and the object's wake hint after it.
+#[cfg(feature = "replicated-log")]
+#[derive(Clone, Debug)]
+pub struct TurnDelta {
+    pub delta: regional_log::PageDelta,
+    pub due: Option<i64>,
+}
+
+/// Publication of consecutive turns as page deltas.
+///
+/// `publish_turns(key, epoch, previous, turns)` publishes revisions
+/// `previous + 1 ..= previous + turns.len()` atomically as a group:
+///
+/// * `Ok(true)`: all of them are committed.
+/// * `Ok(false)`: none of them was published (the head is not `previous`,
+///   or this owner was superseded). Reload and retry.
+/// * `Err(_)`: the outcome is unknown. Some prefix of the turns may be
+///   committed. Reload before staging again.
+///
+/// The head image is the previous image with the deltas applied in order.
+#[cfg(feature = "replicated-log")]
+pub trait DeltaBackend: Send + Sync {
+    fn publish_turns(
+        &self,
+        key: &str,
+        epoch: i64,
+        previous: i64,
+        turns: &[TurnDelta],
+    ) -> BackendResult<bool>;
 }
 
 /// The root crate's single-file SQLite authority.
