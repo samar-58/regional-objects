@@ -1,0 +1,33 @@
+{
+  "command": [
+    "/Library/Frameworks/Python.framework/Versions/3.14/bin/python3",
+    "/private/tmp/regional-endurance-ph97lpnj/run.py",
+    "--server-bin",
+    "/private/tmp/regional-endurance-ph97lpnj/regional-server",
+    "--duration",
+    "5",
+    "--rate",
+    "0.2",
+    "--peer-rate",
+    "0.1",
+    "--concurrency",
+    "3",
+    "--hot-keys",
+    "128",
+    "--cold-keys",
+    "512",
+    "--hot-percent",
+    "10"
+  ],
+  "start_utc": "2026-12-05T11:19:15.741548+00:00",
+  "status": "finished",
+  "updated_utc": "2026-12-05T11:19:23.780318+00:00",
+  "wall_seconds": 8.329158782958984,
+  "monotonic_seconds": 8.329111875034869,
+  "peak_sampled_fixture_bytes": 921376,
+  "minimum_sampled_free_bytes": 22504738816,
+  "max_wall_gap_seconds": 1.007037878036499,
+  "end_utc": "2026-12-05T11:19:24.071082+00:00",
+  "exit_code": 0,
+  "guard_error": null
+}
