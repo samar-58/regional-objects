@@ -78,6 +78,38 @@ pub trait Replica: Send + Sync {
     /// Keys whose last stored turn set a due time `<= now`, ordered by
     /// `(due, key)`. A hint only: the entry may be uncommitted or superseded.
     fn due(&self, now: i64, limit: usize) -> Result<Vec<(String, i64)>, ReplicaError>;
+    /// For each key, in order, the replica's last stored entry and the due
+    /// time of its last stored turn (`None` for a key with no entries). An
+    /// owner-less reader uses the freshest position across a majority to
+    /// resolve one hint per key. The default reads whole logs; durable
+    /// replicas should override it.
+    fn hints(&self, keys: &[String]) -> Result<Vec<Option<KeyHint>>, ReplicaError> {
+        keys.iter()
+            .map(|key| {
+                let entries = self.read(key, 1, usize::MAX)?;
+                Ok(entries.last().map(|last| KeyHint {
+                    last: last.pos(),
+                    due: last_turn_due(&entries),
+                }))
+            })
+            .collect()
+    }
+}
+
+/// A replica's latest view of one key. See [`Replica::hints`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyHint {
+    pub last: LogPos,
+    pub due: Option<i64>,
+}
+
+/// Due time set by the last turn entry, if any. `EpochStart` entries do not
+/// change the object, so they keep the previous turn's due time.
+pub fn last_turn_due(entries: &[Stored]) -> Option<i64> {
+    entries.iter().rev().find_map(|s| match &s.entry.payload {
+        Payload::Turn { due, .. } => Some(*due),
+        Payload::EpochStart => None,
+    })?
 }
 
 /// What a replica must know about one key to plan a request: its promise and
@@ -245,13 +277,7 @@ impl MemKey {
     }
 
     fn due(&self) -> Option<i64> {
-        self.entries
-            .iter()
-            .rev()
-            .find_map(|s| match &s.entry.payload {
-                Payload::Turn { due, .. } => Some(*due),
-                Payload::EpochStart => None,
-            })?
+        last_turn_due(&self.entries)
     }
 }
 
@@ -336,6 +362,21 @@ impl Replica for MemReplica {
                     .collect()
             })
             .unwrap_or_default())
+    }
+
+    fn hints(&self, keys: &[String]) -> Result<Vec<Option<KeyHint>>, ReplicaError> {
+        self.check_up()?;
+        let map = self.keys.lock().unwrap();
+        Ok(keys
+            .iter()
+            .map(|key| {
+                let k = map.get(key)?;
+                Some(KeyHint {
+                    last: k.entries.last()?.pos(),
+                    due: k.due(),
+                })
+            })
+            .collect())
     }
 
     fn due(&self, now: i64, limit: usize) -> Result<Vec<(String, i64)>, ReplicaError> {

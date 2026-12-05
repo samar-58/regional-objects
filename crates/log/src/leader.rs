@@ -102,10 +102,8 @@ impl Leader {
 
         let (tx, rx) = mpsc::channel();
         for (i, r) in replicas.iter().enumerate() {
-            let (r, key, tx) = (Arc::clone(r), Arc::clone(&key), tx.clone());
-            thread::spawn(move || {
-                let _ = tx.send((i, r.seal(&key, epoch)));
-            });
+            let (r, key) = (Arc::clone(r), Arc::clone(&key));
+            call(&tx, i, move || r.seal(&key, epoch));
         }
         drop(tx);
         let mut sealed: Vec<(usize, Option<LogPos>)> = Vec::new();
@@ -134,6 +132,12 @@ impl Leader {
             .map(|(_, last)| *last)
             .max_by_key(|last| LogPos::order(last.as_ref()))
             .flatten();
+        if let Some(target) = best.filter(|t| t.epoch >= epoch) {
+            return Err(LeaderError::Corrupt(format!(
+                "epoch {epoch} was already used: the log holds an entry from epoch {}",
+                target.epoch
+            )));
+        }
         let log = match best {
             None => Vec::new(),
             Some(target) => {
@@ -144,7 +148,7 @@ impl Leader {
                     .collect();
                 let mut fetched = Err(LeaderError::NoQuorum("no source".into()));
                 for i in sources {
-                    fetched = fetch_log(replicas[i].as_ref(), &key, target);
+                    fetched = fetch_log_until(Arc::clone(&replicas[i]), &key, target, deadline);
                     if fetched.is_ok() {
                         break;
                     }
@@ -170,7 +174,12 @@ impl Leader {
             timeout,
             poisoned: None,
         };
+        // The whole recovery shares the caller's deadline.
+        leader.timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
         leader.append(Payload::EpochStart)?;
+        leader.timeout = timeout;
         Ok(leader)
     }
 
@@ -201,7 +210,8 @@ impl Leader {
     /// that it has promised no epoch above ours. Every write this leader
     /// committed is in `log()`, and no other owner can commit until it seals a
     /// majority, so `log()` is the committed state at some point during this
-    /// call. A `Fenced` or `NoQuorum` result poisons the leader.
+    /// call. `Fenced` poisons the leader. `NoQuorum` does not, because a
+    /// barrier writes nothing.
     pub fn confirm(&mut self) -> Result<(), LeaderError> {
         if let Some(e) = &self.poisoned {
             return Err(e.clone());
@@ -211,11 +221,8 @@ impl Leader {
         let deadline = Instant::now() + self.timeout;
         let (tx, rx) = mpsc::channel();
         for (i, r) in self.replicas.iter().enumerate() {
-            let (r, key, tx, epoch) =
-                (Arc::clone(r), Arc::clone(&self.key), tx.clone(), self.epoch);
-            thread::spawn(move || {
-                let _ = tx.send((i, r.seal(&key, epoch)));
-            });
+            let (r, key, epoch) = (Arc::clone(r), Arc::clone(&self.key), self.epoch);
+            call(&tx, i, move || r.seal(&key, epoch));
         }
         drop(tx);
         let mut confirmed = 0;
@@ -246,6 +253,9 @@ impl Leader {
         });
         match failure {
             None => Ok(()),
+            // A barrier writes nothing, so missing replies leave the leader
+            // usable. A newer epoch or a protocol violation does not.
+            Some(e @ LeaderError::NoQuorum(_)) => Err(e),
             Some(e) => {
                 self.poisoned = Some(e.clone());
                 Err(e)
@@ -344,7 +354,7 @@ impl Leader {
     /// Send replica `i` everything after the last position known to match.
     /// An unknown position optimistically sends only the newest entry; a
     /// `Mismatch` reply then rewinds.
-    fn send(&self, i: usize, tx: &mpsc::Sender<(usize, Result<AppendReply, ReplicaError>)>) {
+    fn send(&self, i: usize, tx: &mpsc::Sender<Reply<AppendReply>>) {
         let len = self.log.len() as u64;
         let from = self.matched[i].unwrap_or(len - 1).min(len - 1);
         let req = AppendRequest {
@@ -359,14 +369,8 @@ impl Leader {
                 .map(|s| s.entry.clone())
                 .collect(),
         };
-        let (r, key, tx) = (
-            Arc::clone(&self.replicas[i]),
-            Arc::clone(&self.key),
-            tx.clone(),
-        );
-        thread::spawn(move || {
-            let _ = tx.send((i, r.append(&key, &req)));
-        });
+        let (r, key) = (Arc::clone(&self.replicas[i]), Arc::clone(&self.key));
+        call(tx, i, move || r.append(&key, &req));
     }
 }
 
@@ -386,10 +390,8 @@ pub fn committed_empty(
     let key: Arc<str> = key.into();
     let (tx, rx) = mpsc::channel();
     for (i, r) in replicas.iter().enumerate() {
-        let (r, key, tx) = (Arc::clone(r), Arc::clone(&key), tx.clone());
-        thread::spawn(move || {
-            let _ = tx.send((i, r.read(&key, 1, 1)));
-        });
+        let (r, key) = (Arc::clone(r), Arc::clone(&key));
+        call(&tx, i, move || r.read(&key, 1, 1));
     }
     drop(tx);
     let (mut empty, mut answered) = (0, 0);
@@ -414,6 +416,29 @@ pub fn committed_empty(
     }
 }
 
+type Reply<T> = (usize, Result<T, ReplicaError>);
+
+/// Run one replica call on its own thread and send its result to `tx`. A
+/// thread that cannot be spawned reports the replica as unavailable.
+fn call<T: Send + 'static>(
+    tx: &mpsc::Sender<Reply<T>>,
+    i: usize,
+    f: impl FnOnce() -> Result<T, ReplicaError> + Send + 'static,
+) {
+    let sender = tx.clone();
+    let spawned = thread::Builder::new()
+        .name("regional-log-rpc".into())
+        .spawn(move || {
+            let _ = sender.send((i, f()));
+        });
+    if spawned.is_err() {
+        let _ = tx.send((
+            i,
+            Err(ReplicaError::Unavailable("cannot spawn thread".into())),
+        ));
+    }
+}
+
 fn recv_until<T>(rx: &mpsc::Receiver<T>, deadline: Instant) -> Option<T> {
     let wait = deadline.saturating_duration_since(Instant::now());
     rx.recv_timeout(wait).ok()
@@ -424,8 +449,27 @@ fn position_matches(log: &[Stored], p: &LogPos) -> bool {
 }
 
 /// Read and verify a replica's log through `target`.
+/// `fetch_log` on its own thread, abandoned at `deadline`.
+fn fetch_log_until(
+    replica: Arc<dyn Replica>,
+    key: &str,
+    target: LogPos,
+    deadline: Instant,
+) -> Result<Vec<Stored>, LeaderError> {
+    let (tx, rx) = mpsc::channel();
+    let key = key.to_string();
+    call(&tx, 0, move || {
+        Ok(fetch_log(replica.as_ref(), &key, target))
+    });
+    match recv_until(&rx, deadline) {
+        Some((_, Ok(result))) => result,
+        Some((_, Err(e))) => Err(LeaderError::NoQuorum(format!("read: {e}"))),
+        None => Err(LeaderError::NoQuorum("read timed out".into())),
+    }
+}
+
 fn fetch_log(replica: &dyn Replica, key: &str, target: LogPos) -> Result<Vec<Stored>, LeaderError> {
-    let mut log: Vec<Stored> = Vec::with_capacity(target.seq as usize);
+    let mut log: Vec<Stored> = Vec::with_capacity((target.seq as usize).min(READ_CHUNK));
     let mut prev = Hash::GENESIS;
     let mut prev_epoch = 0;
     while (log.len() as u64) < target.seq {
@@ -443,6 +487,17 @@ fn fetch_log(replica: &dyn Replica, key: &str, target: LogPos) -> Result<Vec<Sto
         }
         for (k, s) in chunk.into_iter().enumerate() {
             let seq = from + k as u64;
+            // Each read is a consistent snapshot of the replica's log, but a
+            // newer owner may truncate it between reads. A break at the start
+            // of a later chunk is that race, not corruption.
+            if k == 0
+                && from > 1
+                && (s.entry.epoch < prev_epoch || chain(&prev, &s.entry) != s.hash)
+            {
+                return Err(LeaderError::NoQuorum(
+                    "replica log changed during recovery".into(),
+                ));
+            }
             if s.entry.seq != seq || s.entry.epoch < prev_epoch {
                 return Err(LeaderError::Corrupt(format!(
                     "read returned bad entry at {seq}"
@@ -628,6 +683,77 @@ mod tests {
         mem[1].set_down(true);
         assert!(matches!(
             committed_empty("k2", &reps, t),
+            Err(LeaderError::NoQuorum(_))
+        ));
+    }
+
+    #[test]
+    fn truncation_between_read_chunks_is_retryable() {
+        use crate::replica::AppendRequest;
+        use std::sync::Mutex;
+
+        /// Truncates its log right after serving the first read chunk.
+        struct Racing {
+            inner: MemReplica,
+            hook: Mutex<Option<AppendRequest>>,
+        }
+        impl Replica for Racing {
+            fn seal(&self, k: &str, e: Epoch) -> Result<SealReply, ReplicaError> {
+                self.inner.seal(k, e)
+            }
+            fn append(&self, k: &str, r: &AppendRequest) -> Result<AppendReply, ReplicaError> {
+                self.inner.append(k, r)
+            }
+            fn read(&self, k: &str, from: Seq, max: usize) -> Result<Vec<Stored>, ReplicaError> {
+                let out = self.inner.read(k, from, max);
+                if let Some(req) = self.hook.lock().unwrap().take() {
+                    self.inner.append(k, &req).unwrap();
+                }
+                out
+            }
+            fn due(&self, now: i64, limit: usize) -> Result<Vec<(String, i64)>, ReplicaError> {
+                self.inner.due(now, limit)
+            }
+        }
+
+        let (mem, reps) = cluster(1);
+        let mut a = Leader::recover("k", 1, reps).unwrap();
+        for t in 0..299u16 {
+            a.append(turn(t as u8)).unwrap();
+        }
+        let entries = mem[0].entries("k");
+        let target = entries.last().unwrap().pos();
+        assert!(target.seq as usize > READ_CHUNK);
+        // A newer owner replaces everything from seq 200 on.
+        let racing = Racing {
+            inner: MemReplica::new(),
+            hook: Mutex::new(Some(AppendRequest {
+                leader_epoch: 9,
+                prev_seq: 199,
+                prev_hash: entries[198].hash,
+                entries: (200..=260)
+                    .map(|seq| Entry {
+                        seq,
+                        epoch: 9,
+                        payload: Payload::EpochStart,
+                    })
+                    .collect(),
+            })),
+        };
+        racing
+            .inner
+            .append(
+                "k",
+                &AppendRequest {
+                    leader_epoch: 1,
+                    prev_seq: 0,
+                    prev_hash: Hash::GENESIS,
+                    entries: entries.iter().map(|s| s.entry.clone()).collect(),
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            fetch_log(&racing, "k", target),
             Err(LeaderError::NoQuorum(_))
         ));
     }

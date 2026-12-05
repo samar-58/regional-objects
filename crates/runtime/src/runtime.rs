@@ -819,12 +819,17 @@ impl Runtime {
             };
             // `st.rev` is only ever a confirmed published revision, so a
             // present copy at that revision needs no snapshot transfer.
+            // Set when the head came from a non-linearizable owner check.
+            let mut unverified = false;
             let prev = metrics.time(Stage::Head, || {
                 let head = match st.rev.filter(|_| path.exists()) {
-                    Some(rev) => match self.call(|b| b.turn_head(key, rev))? {
-                        HeadCheck::Unchanged => return Ok(rev),
-                        HeadCheck::Changed(head) => head,
-                    },
+                    Some(rev) => {
+                        unverified = !self.worker.backend.turn_head_is_linearizable();
+                        match self.call(|b| b.turn_head(key, rev))? {
+                            HeadCheck::Unchanged => return Ok(rev),
+                            HeadCheck::Changed(head) => head,
+                        }
+                    }
                     None => self.call(|b| b.load(key))?,
                 };
                 let bytes = head.as_ref().map_or(0, |(_, bytes, _)| bytes.len());
@@ -852,6 +857,16 @@ impl Runtime {
                     st.rev = None;
                     return Err(e);
                 }
+                // Nothing to publish means no fenced publication confirmed the
+                // head this turn read. Recheck it linearizably before
+                // concluding there is no work.
+                Ok(Staged::Idle) if unverified => match self.call(|b| b.load_changed(key, prev))? {
+                    HeadCheck::Unchanged => return Ok(TurnOut::Idle),
+                    HeadCheck::Changed(head) => {
+                        restore_head(&mut st, &path, head)?;
+                        continue;
+                    }
+                },
                 Ok(Staged::Idle) => return Ok(TurnOut::Idle),
                 Ok(Staged::Existing(s)) => return Ok(TurnOut::Existing(s)),
                 Ok(Staged::Committed { receipt, hint }) => (receipt, hint),

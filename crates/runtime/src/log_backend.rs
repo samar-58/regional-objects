@@ -3,26 +3,39 @@
 //! Ownership epochs still come from a conditional-write authority, but only
 //! on takeover. Each publication becomes one log entry carrying the pages that
 //! changed since the previous published image. It is acknowledged once a
-//! majority of replicas have stored it. The owner answers head checks from
-//! memory at the start of a turn: a stale owner may run a turn on old state,
-//! but its append is fenced by the replicas, so it can never publish. Reads
-//! pass a read barrier first, so they never observe a superseded owner's
-//! state.
+//! majority of replicas have stored it.
 //!
-//! Milestone 1 limits: every owned key keeps its image and full log in
-//! memory, and a read of an existing key this process does not own takes
-//! ownership.
+//! Turns check the head from the owner's memory ([`Backend::turn_head`]):
+//! publication appends through the owner's leader, so a superseded owner is
+//! fenced by the replicas and never publishes. Publication is a compare on
+//! the committed revision, not on the runtime's epoch, because every epoch this
+//! backend hands out belongs to the same process. Reads pass a read barrier,
+//! and absent keys read without taking ownership. Wake hints resolve each key
+//! to the freshest replica position across a majority.
+//!
+//! Milestone 1 limits: an owned key keeps its image and full log in memory
+//! (bounded by evicting idle keys), and a read of an existing key this
+//! process does not own takes ownership.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use regional_log::{materialize, Leader, LeaderError, PageDelta, Payload, Replica};
+use regional_log::{
+    committed_empty, materialize, quorum, KeyHint, Leader, LeaderError, PageDelta, Payload,
+    Replica, ReplicaError,
+};
 
 use crate::backend::{Backend, BackendError, BackendResult, Head, HeadCheck};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_DUE_HINTS: usize = 4096;
+/// Owned keys kept before idle ones are evicted. Eviction drops in-memory
+/// state only; the next access recovers it from the replicas.
+const MAX_SLOTS: usize = 4096;
+/// After a majority has answered a hint scan, how long to wait for the rest.
+const HINT_GRACE: Duration = Duration::from_millis(20);
 
 struct Owned {
     leader: Leader,
@@ -36,9 +49,22 @@ impl Owned {
     fn head(&self) -> Option<Head> {
         (self.revision > 0).then(|| (self.revision, self.image.clone(), self.due))
     }
+
+    fn check(&self, cached: i64) -> HeadCheck {
+        if self.revision == cached {
+            HeadCheck::Unchanged
+        } else {
+            HeadCheck::Changed(self.head())
+        }
+    }
+
+    fn usable(&self) -> bool {
+        self.leader.poisoned().is_none()
+    }
 }
 
 type Slot = Arc<Mutex<Option<Owned>>>;
+type ReplicaCall<T> = Arc<dyn Fn(&dyn Replica) -> Result<T, ReplicaError> + Send + Sync>;
 
 pub struct LogBackend {
     epochs: Arc<dyn Backend>,
@@ -49,6 +75,17 @@ pub struct LogBackend {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn leader_err(e: LeaderError) -> BackendError {
+    match e {
+        // A concurrent takeover won. The caller may retry with a newer epoch.
+        LeaderError::Fenced { promised } => {
+            BackendError::Busy(format!("fenced by epoch {promised}"))
+        }
+        LeaderError::NoQuorum(m) => BackendError::Unavailable(m),
+        LeaderError::Corrupt(m) => BackendError::Invalid(m),
+    }
 }
 
 impl LogBackend {
@@ -71,8 +108,19 @@ impl LogBackend {
         }
     }
 
+    fn existing(&self, key: &str) -> Option<Slot> {
+        lock(&self.owned).get(key).cloned()
+    }
+
     fn slot(&self, key: &str) -> Slot {
-        Arc::clone(lock(&self.owned).entry(key.to_string()).or_default())
+        let mut map = lock(&self.owned);
+        if let Some(slot) = map.get(key) {
+            return Arc::clone(slot);
+        }
+        if map.len() >= MAX_SLOTS {
+            evict(&mut map);
+        }
+        Arc::clone(map.entry(key.to_string()).or_default())
     }
 
     /// Take a fresh epoch and recover the key's committed log under it.
@@ -85,12 +133,12 @@ impl LogBackend {
             .ok_or_else(|| BackendError::Invalid(format!("epoch source returned {epoch}")))?;
         let leader = Leader::recover_with(key, e, self.replicas.clone(), self.timeout)
             .map_err(leader_err)?;
-        let turns: Vec<_> = leader.log().iter().map(|s| &s.entry).collect();
-        let image = materialize(turns.iter().copied())
+        let entries: Vec<_> = leader.log().iter().map(|s| &s.entry).collect();
+        let image = materialize(entries.iter().copied())
             .map_err(|e| BackendError::Invalid(format!("{key}: {e}")))?;
         let mut revision = 0;
         let mut due = None;
-        for entry in &turns {
+        for entry in &entries {
             if let Payload::Turn { due: d, .. } = &entry.payload {
                 revision += 1;
                 due = *d;
@@ -105,43 +153,96 @@ impl LogBackend {
         Ok(epoch)
     }
 
-    /// The live owned state for `key`, taking ownership if needed.
-    fn owned<'a>(&self, key: &str, guard: &'a mut Option<Owned>) -> BackendResult<&'a Owned> {
-        if guard.as_ref().is_none_or(|o| o.leader.poisoned().is_some()) {
+    /// Usable owned state, recovering under a new epoch if there is none or
+    /// the leader is poisoned (fenced, or an append left an unknown outcome).
+    fn ensure<'a>(&self, key: &str, guard: &'a mut Option<Owned>) -> BackendResult<&'a mut Owned> {
+        if !guard.as_ref().is_some_and(Owned::usable) {
             self.take(key, guard)?;
         }
-        Ok(guard.as_ref().expect("owned after take"))
+        Ok(guard.as_mut().expect("owned after take"))
     }
 
-    /// Committed head for a read. An owned key is confirmed with a read
-    /// barrier; a fenced owner drops its state and recovers. An unowned key
-    /// with no committed entries reads as absent without taking ownership.
-    fn read_head(&self, key: &str) -> BackendResult<Option<Head>> {
-        let slot = self.slot(key);
-        let mut guard = lock(&slot);
-        if let Some(owned) = guard.as_mut() {
-            if owned.leader.confirm().is_ok() {
-                return Ok(owned.head());
+    /// Run `f` on the committed state for a linearizable read: an owned key
+    /// passes a read barrier, anything else recovers. `None` means the key
+    /// has no committed entries; that is decided without taking ownership.
+    fn read<T>(&self, key: &str, f: impl FnOnce(Option<&Owned>) -> T) -> BackendResult<T> {
+        let slot = match self.existing(key) {
+            Some(slot) => slot,
+            None => {
+                if committed_empty(key, &self.replicas, self.timeout).map_err(leader_err)? {
+                    return Ok(f(None));
+                }
+                self.slot(key)
             }
-            *guard = None;
-        } else if regional_log::committed_empty(key, &self.replicas, self.timeout)
-            .map_err(leader_err)?
-        {
-            return Ok(None);
+        };
+        let mut guard = lock(&slot);
+        if let Some(owned) = guard.as_mut().filter(|o| o.usable()) {
+            match owned.leader.confirm() {
+                Ok(()) => return Ok(f(Some(owned))),
+                Err(LeaderError::NoQuorum(m)) => return Err(BackendError::Unavailable(m)),
+                // Fenced or corrupt: recover below.
+                Err(_) => {}
+            }
+        }
+        *guard = None;
+        if committed_empty(key, &self.replicas, self.timeout).map_err(leader_err)? {
+            return Ok(f(None));
         }
         self.take(key, &mut guard)?;
-        Ok(guard.as_ref().and_then(Owned::head))
+        Ok(f(guard.as_ref()))
+    }
+
+    /// Run `f` on every replica in parallel. Returns the successful answers
+    /// once all have replied, or a majority has replied and a short grace
+    /// period has passed, or the timeout expires.
+    fn fan_out<T: Send + 'static>(&self, f: ReplicaCall<T>) -> Vec<T> {
+        let n = self.replicas.len();
+        let need = quorum(n);
+        let (tx, rx) = mpsc::channel();
+        for r in &self.replicas {
+            let (r, f, tx) = (Arc::clone(r), Arc::clone(&f), tx.clone());
+            let _ = thread::Builder::new()
+                .name("regional-log-hints".into())
+                .spawn(move || {
+                    let _ = tx.send(f(r.as_ref()));
+                });
+        }
+        drop(tx);
+        let mut deadline = Instant::now() + self.timeout;
+        let mut ok = Vec::new();
+        for _ in 0..n {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(wait) {
+                Ok(Ok(v)) => {
+                    ok.push(v);
+                    if ok.len() == need {
+                        deadline = deadline.min(Instant::now() + HINT_GRACE);
+                    }
+                }
+                Ok(Err(_)) => {}
+                Err(_) => break,
+            }
+        }
+        ok
     }
 }
 
-fn leader_err(e: LeaderError) -> BackendError {
-    match e {
-        // A concurrent takeover won. The caller may retry with a newer epoch.
-        LeaderError::Fenced { promised } => {
-            BackendError::Busy(format!("fenced by epoch {promised}"))
-        }
-        LeaderError::NoQuorum(m) => BackendError::Unavailable(m),
-        LeaderError::Corrupt(m) => BackendError::Invalid(m),
+/// Drop idle slots: unowned ones first, then owned ones nobody is using.
+fn evict(map: &mut HashMap<String, Slot>) {
+    map.retain(|_, slot| {
+        Arc::strong_count(slot) > 1 || slot.try_lock().map_or(true, |g| g.is_some())
+    });
+    if map.len() >= MAX_SLOTS {
+        let target = MAX_SLOTS / 2;
+        let mut excess = map.len().saturating_sub(target);
+        map.retain(|_, slot| {
+            if excess > 0 && Arc::strong_count(slot) == 1 && slot.try_lock().is_ok() {
+                excess -= 1;
+                false
+            } else {
+                true
+            }
+        });
     }
 }
 
@@ -181,26 +282,32 @@ impl Backend for LogBackend {
     fn acquire(&self, key: &str) -> BackendResult<i64> {
         let slot = self.slot(key);
         let mut guard = lock(&slot);
-        self.take(key, &mut guard)
+        match guard.as_ref().filter(|o| o.usable()) {
+            Some(owned) => Ok(owned.leader.epoch() as i64),
+            None => self.take(key, &mut guard),
+        }
     }
 
     fn load(&self, key: &str) -> BackendResult<Option<Head>> {
-        self.read_head(key)
+        self.read(key, |o| o.and_then(Owned::head))
     }
 
     fn load_changed(&self, key: &str, cached: i64) -> BackendResult<HeadCheck> {
-        Ok(HeadCheck::compare(self.read_head(key)?, cached))
+        self.read(key, |o| match o {
+            Some(owned) => owned.check(cached),
+            None if cached == 0 => HeadCheck::Unchanged,
+            None => HeadCheck::Changed(None),
+        })
     }
 
     fn turn_head(&self, key: &str, cached: i64) -> BackendResult<HeadCheck> {
         let slot = self.slot(key);
         let mut guard = lock(&slot);
-        let owned = self.owned(key, &mut guard)?;
-        if owned.revision == cached {
-            Ok(HeadCheck::Unchanged)
-        } else {
-            Ok(HeadCheck::Changed(owned.head()))
-        }
+        Ok(self.ensure(key, &mut guard)?.check(cached))
+    }
+
+    fn turn_head_is_linearizable(&self) -> bool {
+        false
     }
 
     fn publish(
@@ -214,14 +321,21 @@ impl Backend for LogBackend {
     ) -> BackendResult<bool> {
         let slot = self.slot(key);
         let mut guard = lock(&slot);
-        let Some(owned) = guard.as_mut() else {
-            return Ok(false);
-        };
-        if owned.leader.epoch() as i64 != epoch || owned.leader.poisoned().is_some() {
-            return Ok(false);
+        // An earlier append with an unknown outcome, or lost ownership, is
+        // resolved by recovering: the committed log then says whether this
+        // exact publication already landed.
+        let recovered = !guard.as_ref().is_some_and(Owned::usable);
+        let owned = self.ensure(key, &mut guard)?;
+        if epoch > owned.leader.epoch() as i64 {
+            return Err(BackendError::Invalid(format!(
+                "epoch {epoch} was not issued by this backend"
+            )));
         }
-        // A retry of a publication this process already committed.
-        if owned.revision == previous + 1 && owned.image == snapshot && owned.due == due {
+        if recovered
+            && owned.revision == previous + 1
+            && owned.image == snapshot
+            && owned.due == due
+        {
             return Ok(true);
         }
         if owned.revision != previous {
@@ -239,12 +353,9 @@ impl Backend for LogBackend {
                 *guard = None;
                 Ok(false)
             }
-            Err(LeaderError::NoQuorum(m)) => {
-                // Outcome unknown. Drop ownership so the next read recovers
-                // under a new epoch and observes whether the entry survived.
-                *guard = None;
-                Err(BackendError::Unavailable(m))
-            }
+            // The poisoned leader stays, so a retry recovers and reports
+            // whether the entry survived.
+            Err(LeaderError::NoQuorum(m)) => Err(BackendError::Unavailable(m)),
             Err(LeaderError::Corrupt(m)) => {
                 *guard = None;
                 Err(BackendError::Invalid(m))
@@ -253,45 +364,57 @@ impl Backend for LogBackend {
     }
 
     fn due_keys(&self, now: i64) -> BackendResult<Vec<String>> {
-        let mut due: HashMap<String, i64> = HashMap::new();
-        let mut answered = 0;
-        for r in &self.replicas {
-            if let Ok(hints) = r.due(now, MAX_DUE_HINTS) {
-                answered += 1;
-                for (key, d) in hints {
-                    due.entry(key).and_modify(|v| *v = (*v).min(d)).or_insert(d);
-                }
-            }
-        }
-        if answered < regional_log::quorum(self.replicas.len()) {
+        let need = quorum(self.replicas.len());
+        let lists = self.fan_out(Arc::new(move |r: &dyn Replica| r.due(now, MAX_DUE_HINTS)));
+        if lists.len() < need {
             return Err(BackendError::Unavailable(format!(
-                "due hints from {answered} of {} replicas",
+                "due hints from {} of {} replicas",
+                lists.len(),
                 self.replicas.len()
             )));
         }
-        // Replica hints can lag or lead the committed state. For keys this
-        // process owns, the owner's committed due time replaces them.
-        let slots: Vec<(String, Slot)> = lock(&self.owned)
-            .iter()
-            .map(|(k, s)| (k.clone(), Arc::clone(s)))
+        let mut keys: Vec<String> = lists
+            .into_iter()
+            .flatten()
+            .map(|(k, _)| k)
+            .collect::<HashSet<_>>()
+            .into_iter()
             .collect();
-        for (key, slot) in slots {
-            let Ok(guard) = slot.try_lock() else { continue };
-            let Some(owned) = guard.as_ref().filter(|o| o.leader.poisoned().is_none()) else {
-                continue;
-            };
-            match owned.due.filter(|d| *d <= now) {
-                Some(d) => {
-                    due.insert(key, d);
-                }
-                None => {
-                    due.remove(&key);
-                }
-            }
+        if keys.is_empty() {
+            return Ok(Vec::new());
         }
-        let mut out: Vec<(i64, String)> = due.into_iter().map(|(k, d)| (d, k)).collect();
-        out.sort();
-        Ok(out.into_iter().map(|(_, k)| k).collect())
+        keys.sort();
+        // A lagging replica can report an old hint. Resolve each candidate to
+        // the hint at the freshest position a majority can see, which is at
+        // least the last committed entry.
+        let keys = Arc::new(keys);
+        let asked = Arc::clone(&keys);
+        let answers: Vec<Vec<Option<KeyHint>>> = self
+            .fan_out(Arc::new(move |r: &dyn Replica| r.hints(&asked)))
+            .into_iter()
+            .filter(|a| a.len() == keys.len())
+            .collect();
+        if answers.len() < need {
+            return Err(BackendError::Unavailable(format!(
+                "key positions from {} of {} replicas",
+                answers.len(),
+                self.replicas.len()
+            )));
+        }
+        let mut due: Vec<(i64, String)> = keys
+            .iter()
+            .enumerate()
+            .filter_map(|(i, key)| {
+                let freshest = answers
+                    .iter()
+                    .filter_map(|a| a[i].as_ref())
+                    .max_by_key(|h| (h.last.epoch, h.last.seq))?;
+                let d = freshest.due.filter(|d| *d <= now)?;
+                Some((d, key.clone()))
+            })
+            .collect();
+        due.sort();
+        Ok(due.into_iter().map(|(_, k)| k).collect())
     }
 }
 

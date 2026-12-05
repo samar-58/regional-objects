@@ -88,6 +88,13 @@ pub trait Backend: Send + Sync + 'static {
     fn turn_head(&self, key: &str, cached: i64) -> BackendResult<HeadCheck> {
         self.load_changed(key, cached)
     }
+    /// Whether `turn_head` is as linearizable as `load_changed`. If not, a
+    /// turn that would publish nothing rechecks with `load_changed` before
+    /// concluding there is no work, since it never reaches the fenced
+    /// `publish`.
+    fn turn_head_is_linearizable(&self) -> bool {
+        true
+    }
     fn publish(
         &self,
         key: &str,

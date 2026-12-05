@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use network::{Cluster, Mode, Rng};
 use oracle::{append, tick, turn, Oracle};
-use regional_log::{chain, quorum, Entry, Leader, LeaderError, LogPos};
+use regional_log::{quorum, Leader, LeaderError};
 
 const TIMEOUT: Duration = Duration::from_millis(200);
 const ROUNDS: usize = 40;
@@ -245,30 +245,18 @@ fn uncertain_turn_can_be_inherited_or_absent() {
 }
 
 #[test]
-fn epoch_reuse_makes_position_identity_ambiguous() {
-    // This test alone deliberately violates the epoch allocator's precondition.
-    // Recovery accepts the duplicate epoch. Inspect the first owner's next
-    // candidate alongside the barrier already committed by the second owner.
+fn reused_epoch_is_rejected_when_its_entries_are_visible() {
+    // This test deliberately violates the epoch allocator's precondition.
+    // Reusing an epoch could create two different entries at one
+    // `(epoch, seq)`. Recovery refuses an epoch that already appears in the
+    // adopted log. Reuse whose entries never reached the sealed majority stays
+    // undetectable, so the allocator's uniqueness remains a precondition.
     let cluster = Cluster::new("reused-epoch".into(), 3, &mut Rng(0));
-    let first = recover(&cluster, 1).unwrap();
-    let second = recover(&cluster, 1).unwrap();
-    let prev = first.last().unwrap();
-    let entry = Entry {
-        seq: prev.seq + 1,
-        epoch: first.epoch(),
-        payload: turn(1),
-    };
-    let candidate = LogPos {
-        seq: entry.seq,
-        epoch: entry.epoch,
-        hash: chain(&prev.hash, &entry),
-    };
-    let barrier = second.last().unwrap();
-    assert_eq!(
-        LogPos::order(Some(&candidate)),
-        LogPos::order(Some(&barrier))
-    );
-    assert_ne!(candidate.hash, barrier.hash);
+    let _first = recover(&cluster, 1).unwrap();
+    assert!(matches!(
+        recover(&cluster, 1),
+        Err(LeaderError::Corrupt(m)) if m.contains("already used")
+    ));
 }
 
 #[test]
