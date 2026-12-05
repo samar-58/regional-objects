@@ -9,7 +9,7 @@ use crate::entry::{CodecError, Entry, PageDelta, Payload};
 pub fn apply_delta(db: &mut Vec<u8>, delta: &PageDelta) -> Result<(), CodecError> {
     delta.validate()?;
     let size = delta.page_size as usize;
-    if !db.is_empty() && db.len() % size != 0 {
+    if !db.is_empty() && !db.len().is_multiple_of(size) {
         return Err(CodecError(format!(
             "image of {} bytes is not a multiple of page size {size}",
             db.len()
