@@ -39,6 +39,9 @@ use crate::store::{self, Staged, Turn};
 /// them into the database file (about 1 MiB at 4 KiB pages).
 const CHECKPOINT_FRAMES: u32 = 256;
 
+/// SQLite page cache per open object, in KiB.
+const CACHE_KIB: i64 = 256;
+
 /// Open objects owned by one worker.
 pub(crate) struct Hot {
     dir: PathBuf,
@@ -229,6 +232,9 @@ impl Runtime {
                 conn
             }
         };
+        // Many objects stay open at once; keep each one's page cache small
+        // so memory is bounded by max_cached_objects times this cache.
+        conn.pragma_update(None, "cache_size", -CACHE_KIB)?;
         st.conn = Some(conn);
         st.capture = Some(WalCapture::new(&slot.path).with_checkpoint_frames(CHECKPOINT_FRAMES));
         Ok(true)
