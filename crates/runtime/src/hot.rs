@@ -61,12 +61,26 @@ struct HotSlot {
 impl Drop for HotSlot {
     fn drop(&mut self) {
         // Close the connection before deleting its files.
-        self.state
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .conn
-            .take();
+        discard(
+            self.state
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .conn
+                .take(),
+        );
         store::remove(&self.path);
+    }
+}
+
+/// Close a local copy that is about to be deleted. Closing the last WAL-mode
+/// connection normally checkpoints the WAL into the database file, which is
+/// wasted I/O here (up to the checkpoint threshold per object).
+fn discard(conn: Option<Connection>) {
+    if let Some(conn) = conn {
+        let _ = conn.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        );
     }
 }
 
@@ -167,7 +181,15 @@ impl Hot {
                 Ok(s)
             }
         };
-        drop(evicted);
+        // Closing and deleting evicted copies is file I/O. Keep it off the
+        // request that happened to trigger eviction.
+        if !evicted.is_empty() {
+            let reaped = std::thread::Builder::new()
+                .name("regional-hot-evict".into())
+                .spawn(move || drop(evicted));
+            // If no thread can be spawned, the copies are dropped here.
+            drop(reaped);
+        }
         result
     }
 }
@@ -175,7 +197,7 @@ impl Hot {
 /// Close and delete the local copy without touching ownership or the queue.
 fn unload(st: &mut HotState, path: &Path) {
     st.capture = None;
-    st.conn = None;
+    discard(st.conn.take());
     store::remove(path);
     st.committed = 0;
     st.local = 0;
