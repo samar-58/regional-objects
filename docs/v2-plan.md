@@ -58,6 +58,15 @@ Every step in milestones 2–4 is built, tested and committed on `v2/replicated-
 | **M3:** suites pass on v1 and v2 | **Met.** This includes 3,000-seed simulations with batched appends in both modes. | Test commands in the commits |
 | **M4:** memory, replica disk and recovery time flat | **Met for 60 minutes**, with caveats. Replica RSS was flat. Recovery settled at 253–300 ms. Abandoned caches are swept. Server RSS still rose about 50 MiB/h. Replica databases grew about 5–6 MiB/h while objects accumulated receipts up to their 4,096 retention limit. 24-hour behavior is unmeasured. | `qualification/soak/results/long-60m.json` |
 
+### Pre-M5 follow-up (December 6, 2026)
+
+| Item | Result |
+| --- | --- |
+| Cheaper first-touch loads | **Done.** Lazy takeover commits `EpochStart` with the first commit group instead of in its own round. Turn loads skip the read barrier. Recovery skips `base()` when the seal reported none. A same-conditions A/B shows mean acquisition about 15–25% and cold-object loading about 25% cheaper. Safety: adopted state is never exposed before it is settled. A runtime test fails without that guard, and lazy recovery is in the fault simulation (6,000 seeds). |
+| Replica I/O stalls | **Hypothesis rejected; cause open.** Moving WAL checkpoints off the commit path made v2 slower (one object: 776→517 turns/s) and was reverted. |
+| Long soak | Running separately; see `qualification/soak/`. |
+| M2 p99 gate | **Not re-measured on a quiet host.** Round 4 ran on a busy host where even v1's p99 tripled. Re-run the round 3 series on an idle host to decide it. |
+
 Next work, in order of measured impact:
 1. **Make first-touch loads cheaper.** Combine the takeover's seal with the read barrier, skip the redundant probe after a fresh takeover, and pre-create local databases. This targets tenant B's 7.8 ms p50 and the slow first runs.
 2. **Investigate the replica I/O stalls behind the two slow runs:** checkpoint timing, and compaction folds inside the writer batch.
