@@ -1,0 +1,6 @@
+backend=log keys=1 callers=1 seconds=10.0 turns=5883 failed=0 throughput=588/s per_key=588/s p50=1.20ms p95=1.62ms p99=12.96ms max=617.10ms groups=5884 turns_per_group=1.0
+backend=log keys=1 callers=8 seconds=10.0 turns=12342 failed=0 throughput=1234/s per_key=1234/s p50=5.12ms p95=19.91ms p99=28.41ms max=226.98ms groups=3067 turns_per_group=4.0
+backend=log keys=1 callers=32 seconds=10.0 turns=14923 failed=0 throughput=1489/s per_key=1489/s p50=17.57ms p95=44.13ms p99=46.64ms max=75.42ms groups=930 turns_per_group=16.0
+backend=sqlite keys=1 callers=1 seconds=10.0 turns=3448 failed=0 throughput=345/s per_key=345/s p50=2.88ms p95=3.93ms p99=4.81ms max=65.60ms groups=3449 turns_per_group=1.0
+backend=sqlite keys=1 callers=8 seconds=10.0 turns=3508 failed=0 throughput=349/s per_key=349/s p50=23.11ms p95=30.80ms p99=33.28ms max=99.67ms groups=3509 turns_per_group=1.0
+backend=sqlite keys=1 callers=32 seconds=10.1 turns=3387 failed=0 throughput=334/s per_key=334/s p50=92.72ms p95=129.01ms p99=213.25ms max=333.26ms groups=3388 turns_per_group=1.0

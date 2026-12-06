@@ -1,6 +1,6 @@
 # HTTP commit-path qualification
 
-**Latest: round 3** (hot owner path), below.
+**Latest quiet-host results: round 3** (hot owner path). Round 4 adds same-condition A/B evidence on a busy host.
 
 The same release server ran with a local SQLite authority (v1) and with three durable HTTP log replicas plus a local SQLite epoch authority (v2). Each row covers the paced phase of a separate 60-second run, starting with empty databases. A synchronized burst preceded each soak. After the soak, the harness checked sampled receipts, killed and relaunched the server, then checked the receipts again. The replicas kept their processes and databases through the server restart.
 
@@ -73,6 +73,25 @@ Release binaries built from the commit that adds this section, on the same host:
 Run 15 used the round 2 build before the replica storage fix; the v1 path does not use replicas. Mean v2 commit stages in run 14 were 1.54 ms for acquisition (n = 2,687) and 1.95 ms for publication (n = 24,383). In run 12 they were 20.03 ms and 98.66 ms. In run 19 the harness killed the third replica at 30.03 s, after which tenant A received 6,100 and B 288 successful openings. Every round 2 run that passed its gate recovered the sampled receipts after the server restart.
 
 Neither backend reached the 250 ms p99 target together with 200 accepted openings/s at 590+10. Measured on a single host, v2 is still slower than v1 at the tail (p99 roughly 1.5–2× higher at 195+10). v1 needs one local fsync per commit. v2 needs a quorum of three replica fsyncs on the same SSD, over loopback HTTP, with one OS thread per replica call.
+
+## Round 4: lazy takeover, and a reverted checkpointer
+
+Round 4 measured the pre-M5 changes on the same host as round 3. By then the host was busy with other applications (load average 3.5–4.5 against round 3's quiet host). **Absolute numbers from round 4 are not comparable with round 3.** The v1 control shows the shift: its tenant-A p99 rose from 39.5–77.0 ms to 265.7–427.8 ms, with p50 unchanged at 2.5 ms. Conclusions below come only from comparisons made under the same conditions.
+
+**Lazy takeover (`6a1f492`, `81e39a1`, `4dd479a`).** Same-conditions A/B on the log backend at 195+10: three alternating runs each of the round 3 build (`1b26526`, before lazy takeover) and the current build (`b7b40a8`). [Raw reports](results/round4-ab/)
+
+| Build | Accepted/s | Tenant A p50 ms | Tenant A p99 ms | Tenant B p50 ms | Mean acquire ms | Mean head ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| before lazy takeover | 181.7–185.4 | 12.6–29.7 | 517.7–569.4 | 16.7–29.7 | 14.1–27.5 | 6.9–7.2 |
+| lazy takeover | 183.9–185.1 | 18.4–22.3 | 470.6–569.4 | 18.4 | 11.6–22.9 | 4.7–5.5 |
+
+Lazy takeover cuts mean acquisition by about 15–25% and mean head loading (cold objects) by about 25%. Latency percentiles overlap, because the busy host dominates them. It is not a regression.
+
+**Background checkpointer, reverted.** `9879e5f` moved replica WAL checkpoints to a background thread, to test whether SQLite's inline auto-checkpoint caused round 3's two slow runs. On `hot_object` it cut v2 throughput from 776 to 517 turns/s with one caller, and from 1,300 to 824 with eight. Maximum latency rose from 27 to 376 ms. A variant that checkpointed only past 4 MiB of WAL was also worse (589 and 685 turns/s). `b7b40a8` reverts it. The cause of round 3's slow runs remains open.
+
+**Hot object** (current build, busy host, [raw](results/hot-object-round4.txt)): v2 at 1,234 turns/s with 8 callers and 1,489 with 32; v1 at 334–349. These are in line with round 3, since a single object is far less sensitive to the background load.
+
+The round 4 HTTP runs on the current build, runs 50–62, are kept for completeness. Read them only alongside their v1 controls.
 
 ## Round 3: the hot owner path (milestones 2–4)
 
