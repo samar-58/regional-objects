@@ -88,8 +88,7 @@ pub fn fold_base(base: Option<&Base>, entries: &[Stored]) -> Result<Base, CodecE
     let mut image = base.map_or_else(Vec::new, |b| b.image.clone());
     let mut turns = base.map_or(0, |b| b.turns);
     let mut due = base.and_then(|b| b.due);
-    let mut expected = base_seq + 1;
-    for stored in entries {
+    for (expected, stored) in (base_seq + 1..).zip(entries) {
         if stored.entry.seq != expected {
             return Err(CodecError(format!(
                 "fold gap: expected seq {expected}, got {}",
@@ -101,7 +100,6 @@ pub fn fold_base(base: Option<&Base>, entries: &[Stored]) -> Result<Base, CodecE
             turns += 1;
             due = *d;
         }
-        expected += 1;
     }
     let pos = entries.last().unwrap().pos();
     Ok(Base::new(pos, turns, due, image))

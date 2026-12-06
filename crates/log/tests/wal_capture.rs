@@ -185,7 +185,9 @@ fn repeated_spills_and_full_vacuum_shrink() {
     let wal = fs::read(ob.wal()).unwrap();
     let mut pages = HashSet::new();
     assert!(wal[32..]
-        .chunks_exact(24 + 4096)
+        .as_chunks::<{ 24 + 4096 }>()
+        .0
+        .iter()
         .any(|f| !pages.insert(&f[..4])));
     let large = ob.verify_capture(0, 1).unwrap();
     ob.conn

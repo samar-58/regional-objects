@@ -487,7 +487,7 @@ fn checksum(mut sums: [u32; 2], data: &[u8], big_endian: bool) -> [u32; 2] {
             u32::from_le_bytes(bytes)
         }
     };
-    for pair in data.chunks_exact(8) {
+    for pair in data.as_chunks::<8>().0 {
         sums[0] = sums[0].wrapping_add(word(&pair[..4])).wrapping_add(sums[1]);
         sums[1] = sums[1].wrapping_add(word(&pair[4..])).wrapping_add(sums[0]);
     }
@@ -755,7 +755,7 @@ mod tests {
         let mut sums = checksum([0; 2], &restarted[..24], false);
         restarted[24..32].copy_from_slice(&[sums[0].to_be_bytes(), sums[1].to_be_bytes()].concat());
         let salts: [u8; 8] = restarted[16..24].try_into().unwrap();
-        for frame in restarted[WAL_HEADER..cut].chunks_exact_mut(STRIDE) {
+        for frame in restarted[WAL_HEADER..cut].as_chunks_mut::<STRIDE>().0 {
             frame[8..16].copy_from_slice(&salts);
             sums = checksum(
                 checksum(sums, &frame[..8], false),
