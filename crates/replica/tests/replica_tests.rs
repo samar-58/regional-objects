@@ -2033,3 +2033,52 @@ fn http_cluster_compaction_install_catchup_and_reopen() {
         srv.stop();
     }
 }
+
+#[test]
+fn background_checkpoints_keep_the_wal_bounded_and_data_durable() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("r.sqlite");
+    let wal = dir.path().join("r.sqlite-wal");
+    // No compaction, so every page image stays in the log.
+    let cfg = SqliteConfig {
+        compact_entries: 0,
+        compact_bytes: 0,
+        ..SqliteConfig::default()
+    };
+    let replica = Arc::new(SqliteReplica::open_with(&db, cfg.clone()).unwrap());
+    let replicas: Vec<Arc<dyn regional_log::Replica>> = vec![replica.clone()];
+    let mut leader = regional_log::Leader::recover("k", 1, replicas).unwrap();
+    // About 32 MiB of page images: twice the WAL size limit.
+    let mut largest_wal = 0;
+    for round in 0..400u32 {
+        let batch = (0..20)
+            .map(|i| Payload::Turn {
+                due: None,
+                delta: PageDelta {
+                    page_size: 4096,
+                    db_pages: 1,
+                    pages: vec![(1, vec![((round * 20 + i) % 251) as u8; 4096])],
+                },
+            })
+            .collect();
+        leader.append_batch(batch).unwrap();
+        if round % 20 == 0 {
+            thread::sleep(Duration::from_millis(120));
+            largest_wal = largest_wal.max(std::fs::metadata(&wal).map_or(0, |m| m.len()));
+        }
+    }
+    assert!(replica.checkpoints() > 0, "background checkpointer ran");
+    assert!(
+        largest_wal < 24 * 1024 * 1024,
+        "WAL reached {largest_wal} bytes"
+    );
+    let last = leader.last().unwrap();
+    drop(leader);
+    drop(replica);
+
+    let reopened = Arc::new(SqliteReplica::open_with(&db, cfg).unwrap());
+    let replicas: Vec<Arc<dyn regional_log::Replica>> = vec![reopened];
+    let recovered = regional_log::Leader::recover("k", 2, replicas).unwrap();
+    assert!(recovered.log().iter().any(|s| s.pos() == last));
+    assert_eq!(turn_tags(recovered.log()).len(), 8000);
+}
