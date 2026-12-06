@@ -3,9 +3,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -24,15 +23,6 @@ const DEFAULT_IDLE_LINGER: Duration = Duration::from_micros(250);
 const DEFAULT_MAX_READ_CONNS: usize = 16;
 const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITER_QUEUE_CAP: usize = 4096;
-/// How often the background checkpointer runs a PASSIVE checkpoint.
-const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(100);
-/// WAL file size the writer truncates back to when it restarts the WAL.
-const JOURNAL_SIZE_LIMIT: i64 = 16 * 1024 * 1024;
-/// If the WAL file still grows past this (the checkpointer cannot keep up, or
-/// a reader pins old frames), the writer checkpoints itself after a commit.
-const WAL_HARD_CAP: u64 = 64 * 1024 * 1024;
-/// Batches between the writer's WAL size checks.
-const WAL_CHECK_BATCHES: u64 = 64;
 
 /// Tuning parameters for [`SqliteReplica`].
 #[derive(Clone, Debug)]
@@ -225,73 +215,6 @@ pub struct SqliteReplica {
     tx: Option<mpsc::SyncSender<WriteCmd>>,
     writer: Option<JoinHandle<()>>,
     readers: ReadPool,
-    checkpointer: Option<Checkpointer>,
-}
-
-/// Background WAL checkpoints, so a checkpoint never runs inside the
-/// writer's group commit. The writer connection disables automatic
-/// checkpoints. This thread runs PASSIVE checkpoints on its own connection,
-/// which copy committed frames into the database without blocking the
-/// writer. SQLite restarts the WAL from the beginning on the next write once
-/// every frame is copied, and `journal_size_limit` shrinks the file then.
-struct Checkpointer {
-    stop: Arc<(Mutex<bool>, std::sync::Condvar)>,
-    handle: Option<JoinHandle<()>>,
-    runs: Arc<AtomicU64>,
-}
-
-impl Checkpointer {
-    fn start(path: PathBuf, busy_ms: u64, runs: Arc<AtomicU64>) -> std::io::Result<Self> {
-        let stop = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-        let signal = Arc::clone(&stop);
-        let counter = Arc::clone(&runs);
-        let handle = thread::Builder::new()
-            .name("replica-checkpoint".into())
-            .spawn(move || {
-                let Ok(conn) = Connection::open_with_flags(
-                    &path,
-                    OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                ) else {
-                    return;
-                };
-                let _ = conn.pragma_update(None, "busy_timeout", busy_ms);
-                let (lock, cvar) = &*signal;
-                let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
-                while !*stopped {
-                    let (guard, _) = cvar
-                        .wait_timeout(stopped, CHECKPOINT_INTERVAL)
-                        .unwrap_or_else(|e| e.into_inner());
-                    stopped = guard;
-                    if *stopped {
-                        break;
-                    }
-                    if passive_checkpoint(&conn).is_ok() {
-                        counter.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            })?;
-        Ok(Self {
-            stop,
-            handle: Some(handle),
-            runs,
-        })
-    }
-}
-
-impl Drop for Checkpointer {
-    fn drop(&mut self) {
-        let (lock, cvar) = &*self.stop;
-        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        cvar.notify_all();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-/// `PRAGMA wal_checkpoint(PASSIVE)`: never waits for the writer or readers.
-fn passive_checkpoint(conn: &Connection) -> rusqlite::Result<()> {
-    conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))
 }
 
 impl SqliteReplica {
@@ -308,17 +231,10 @@ impl SqliteReplica {
         init_schema(&conn)?;
 
         let (tx, rx) = mpsc::sync_channel(WRITER_QUEUE_CAP);
-        let wal_path = PathBuf::from(format!("{}-wal", path.display()));
-        let checkpointer = Checkpointer::start(path.clone(), busy_ms, Arc::new(AtomicU64::new(0)))
-            .map_err(|e| {
-                rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(format!(
-                    "spawn checkpoint thread: {e}"
-                ))))
-            })?;
         let readers = ReadPool::new(path, cfg.busy_timeout, cfg.max_read_conns);
         let writer = thread::Builder::new()
             .name("replica-writer".into())
-            .spawn(move || writer_loop(conn, rx, cfg, wal_path))
+            .spawn(move || writer_loop(conn, rx, cfg))
             .map_err(|e| {
                 rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(format!(
                     "spawn writer thread: {e}"
@@ -329,15 +245,7 @@ impl SqliteReplica {
             tx: Some(tx),
             writer: Some(writer),
             readers,
-            checkpointer: Some(checkpointer),
         })
-    }
-
-    /// Background checkpoints completed so far.
-    pub fn checkpoints(&self) -> u64 {
-        self.checkpointer
-            .as_ref()
-            .map_or(0, |c| c.runs.load(Ordering::Relaxed))
     }
 
     /// Async seal for callers on a Tokio runtime (waits on the writer thread's
@@ -419,7 +327,6 @@ impl Drop for SqliteReplica {
         if let Some(handle) = self.writer.take() {
             let _ = handle.join();
         }
-        self.checkpointer.take();
         self.readers.drain();
     }
 }
@@ -692,9 +599,6 @@ fn open_write_conn(path: &Path, busy_ms: u64) -> Result<Connection, rusqlite::Er
     }
     conn.pragma_update(None, "synchronous", "FULL")?;
     conn.pragma_update(None, "cache_size", -CACHE_KIB)?;
-    // Checkpoints run on the background checkpointer, not inside commits.
-    conn.pragma_update(None, "wal_autocheckpoint", 0)?;
-    conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT)?;
     Ok(conn)
 }
 
@@ -831,22 +735,14 @@ struct WriterState {
     metas: HashMap<String, KeyCache>,
 }
 
-fn writer_loop(conn: Connection, rx: mpsc::Receiver<WriteCmd>, cfg: SqliteConfig, wal: PathBuf) {
+fn writer_loop(conn: Connection, rx: mpsc::Receiver<WriteCmd>, cfg: SqliteConfig) {
     let mut state = WriterState {
         conn,
         metas: HashMap::new(),
     };
     let mut batch = Vec::with_capacity(cfg.max_batch.max(1));
-    let mut batches = 0u64;
     while collect_batch(&rx, &cfg, &mut batch) {
         process_batch(&mut state, &cfg, &mut batch);
-        batches += 1;
-        // Last resort only: if the WAL keeps growing, checkpoint here.
-        if batches.is_multiple_of(WAL_CHECK_BATCHES)
-            && std::fs::metadata(&wal).is_ok_and(|m| m.len() > WAL_HARD_CAP)
-        {
-            let _ = passive_checkpoint(&state.conn);
-        }
     }
 }
 
