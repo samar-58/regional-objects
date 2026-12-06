@@ -45,6 +45,25 @@ Logs stop growing without bound. Recovery reads a base image plus a short tail. 
 
 Exit: memory, replica disk and recovery time stay flat over the soak.
 
+## Outcome (December 6, 2026)
+
+Every step in milestones 2–4 is built, tested and committed on `v2/replicated-log`. Measurements come from one Apple M2 host with all replicas on one SSD. [Benchmarks](../qualification/v2-commit/README.md) · [Soak](../qualification/soak/README.md)
+
+| Gate | Result | Evidence |
+| --- | --- | --- |
+| **M2:** mean local turn work below 0.5 ms | **Not met.** `local_stage` averaged 0.58–1.50 ms on v2 against 1.56–1.82 ms on v1 under the HTTP workload. It includes handler work and per-object queueing. | Round 3 stage histograms |
+| **M2:** v2 p99 at 195+10 no worse than v1 local SQLite | **Partly met.** p99 was within v1's range (39.5–77.0 ms) in three of five runs (57.8–112.7 ms) and worse in two (292, 518 ms). Throughput and p50 match. First-touch objects cost more on v2 (tenant B p50 7.8 ms against 2.7 ms). | Round 3 runs 30–39 |
+| **M2:** agents keep one owner | **Met.** A remote-mode worker completes an agent run on the log backend with exactly one takeover. | `crates/worker/tests/process.rs` |
+| **M3:** one object sustains ≥ 1,000 turns/s | **Met.** 1,294 turns/s with 8 callers and 1,501 with 32. v1 manages 348–362 on the same host. | `hot_object` benchmark |
+| **M3:** suites pass on v1 and v2 | **Met.** This includes 3,000-seed simulations with batched appends in both modes. | Test commands in the commits |
+| **M4:** memory, replica disk and recovery time flat | **Met for 60 minutes**, with caveats. Replica RSS was flat. Recovery settled at 253–300 ms. Abandoned caches are swept. Server RSS still rose about 50 MiB/h. Replica databases grew about 5–6 MiB/h while objects accumulated receipts up to their 4,096 retention limit. 24-hour behavior is unmeasured. | `qualification/soak/results/long-60m.json` |
+
+Next work, in order of measured impact:
+1. **Make first-touch loads cheaper.** Combine the takeover's seal with the read barrier, skip the redundant probe after a fresh takeover, and pre-create local databases. This targets tenant B's 7.8 ms p50 and the slow first runs.
+2. **Investigate the replica I/O stalls behind the two slow runs:** checkpoint timing, and compaction folds inside the writer batch.
+3. **Run longer soaks** on a host that doesn't sleep, to see the receipt-retention plateau.
+4. **Measure across separate hosts and zones (M5)** before making any comparison with Durable Objects.
+
 ## Working rules
 
 - Delegates work in one shared checkout. Each owns explicit paths and does not run state-changing git commands. The lead reviews each change and commits it with Conventional Commits (`type(scope): summary`).

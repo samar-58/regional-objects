@@ -427,22 +427,20 @@ v2: send ~4–16 KB of changed pages        every turn</pre>
 
 <div class="warnbox"><b>One rule you must never break</b>An epoch number may be used for recovery <strong>only once, ever</strong>. If the same epoch recovered twice, two different entries could claim the same slot and break the guarantees. The S3 conditional write is what makes every epoch unique, which is why it stays in the design.</div>
 
-<h2 id="s10"><span class="num">10</span>What's being built right now</h2>
-<p class="sub">Milestone 1: the fast commit path. Work runs in parallel.</p>
+<h2 id="s10"><span class="num">10</span>What has been built, and what was measured</h2>
+<p class="sub">Milestones 1–4 are built. These are the measured results on one Mac, with every replica on the same SSD.</p>
 
 <table>
-  <tr><th>Piece</th><th>Who</th><th>Status</th></tr>
-  <tr><td>Log protocol: entries, hash chain, replica rules, owner recovery, quorum appends, read barrier (<code>crates/log</code>)</td><td>Claude (lead)</td><td><span class="tag">done · 21 tests</span></td></tr>
-  <tr><td>Durable replica: SQLite storage, group commit, HTTP server and client (<code>crates/replica</code>)</td><td>Gemini Neon</td><td><span class="tag">done · 10 tests</span></td></tr>
-  <tr><td>Page capture from SQLite's WAL, with byte-exact replay tests</td><td>GPT Astra</td><td><span class="tag">done · 16,384 turns replayed</span></td></tr>
-  <tr><td>Fault-injection simulation: crashes, lost replies, stale messages, racing owners</td><td>GPT Astra</td><td><span class="tag">done · 20,000 seeds, 1 bug fixed</span></td></tr>
-  <tr><td>Wire the runtime's turn path onto the log; keep handlers and agents unchanged</td><td>Claude</td><td><span class="tag">done · full runtime suite passes on v2</span></td></tr>
-  <tr><td>Server and worker on v2, plus a v1-vs-v2 benchmark through the real HTTP server</td><td>GPT Astra, then Claude</td><td><span class="tag">done · 202/s, p99 85–113 ms (v1: 204/s, 43–58 ms), survives a replica kill</span></td></tr>
-  <tr><td>Independent correctness review of the protocol and backend</td><td>Gemini Neon</td><td><span class="tag">done · protocol sound, 8 backend bugs fixed</span></td></tr>
-  <tr><td>Direct routing and hot objects (milestone 2); compaction (milestone 3)</td><td>All</td><td><span class="tag">planned</span></td></tr>
+  <tr><th>Milestone</th><th>What it added</th><th>Result</th></tr>
+  <tr><td>M1: replicated log</td><td>Page-delta log on 3 replicas, epochs and sealing, hash chain, fault simulation</td><td><span class="tag">done</span></td></tr>
+  <tr><td>M2: hot owner</td><td>Objects stay open; pages come straight from SQLite's WAL; workers send agent effects to the owner instead of taking objects over</td><td><span class="tag">built · p99 matches v1 in 3 of 5 runs</span></td></tr>
+  <tr><td>M3: pipelined commits</td><td>Turns keep running while earlier ones are made durable; several turns per quorum round; bounded replica transport</td><td><span class="tag">done · 1,300–1,500 turns/s on one object (v1: ~355)</span></td></tr>
+  <tr><td>M4: compaction</td><td>Replicas fold history into a snapshot ("base"); recovery reads base + short tail; owners keep no copies of whole databases</td><td><span class="tag">done · 60-minute soak passed</span></td></tr>
 </table>
 
-<p>Each piece is reviewed before it's merged. The rule throughout: <strong>publish measured numbers only</strong>. If v2 is fast, the benchmark will show it.</p>
+<p>Plainly: on a single hot object, v2 is about <strong>four times faster</strong> than v1 and has lower worst-case latency. Across thousands of objects, v2 keeps up with v1 and replies just as fast for a typical request. Its slowest 1% of requests is sometimes worse, mostly because bringing a cold object into memory costs several replica round trips. Every v2 write is on 3 replicas before the reply, and one replica can die mid-run without errors.</p>
+
+<div class="warnbox"><b>Not proven yet</b>All numbers come from one machine with no real network between replicas. Comparing with Durable Objects requires measuring across separate machines and availability zones (milestone 5). Until then, treat "Durable Objects-class" as a goal, not a claim.</div>
 
 <h2 id="s11"><span class="num">11</span>Map of the code</h2>
 <p class="sub">Where each idea lives.</p>
