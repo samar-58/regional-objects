@@ -44,7 +44,11 @@ pub struct DispatcherStats {
     pub rejected_busy: u64,
 }
 
-type JobFn = Box<dyn FnOnce(&dyn Replica) + Send + 'static>;
+/// Runs the replica call and returns the step that delivers its result. The
+/// worker releases the call's slot between the two, so a caller that has its
+/// reply never finds its own finished call still counted against the cap.
+type JobFn = Box<dyn FnOnce(&dyn Replica) -> Deliver + Send + 'static>;
+type Deliver = Box<dyn FnOnce() + Send + 'static>;
 
 struct Job {
     replica_id: usize,
@@ -286,7 +290,10 @@ impl Dispatcher {
             lane,
             replica: Arc::clone(replica),
             run: Box::new(move |r: &dyn Replica| {
-                let _ = sender.send((index, f(r)));
+                let result = f(r);
+                Box::new(move || {
+                    let _ = sender.send((index, result));
+                })
             }),
         };
 
@@ -654,11 +661,13 @@ fn worker_main(inner: Arc<Inner>, first_job: Job) {
             lane,
             active: true,
         };
-        (job.run)(replica.as_ref());
+        let deliver = (job.run)(replica.as_ref());
         guard.active = false;
-        // Release the per-replica slot while `replica` is still alive, then
-        // drop `replica` outside the lock so idle workers never retain it.
+        // Release the per-replica slot while `replica` is still alive, and
+        // before the reply is visible, then drop `replica` outside the lock so
+        // idle workers never retain it.
         next_job = inner.release_and_try_pop(replica_id, lane);
+        deliver();
         drop(replica);
         if next_job.is_none() {
             next_job = inner.wait_for_job();
