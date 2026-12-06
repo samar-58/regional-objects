@@ -475,14 +475,16 @@ impl Leader {
         let result = self.replicate(payloads);
         match result {
             Ok(mut positions) => {
+                // The commit index covers every replicated entry, including
+                // an internal EpochStart that callers do not see.
+                if let Some(last) = positions.last() {
+                    self.commit = last.seq;
+                }
                 if start {
                     // Committing this epoch's start commits every entry it
                     // inherited.
                     self.pending_start = false;
                     positions.remove(0);
-                }
-                if let Some(last) = positions.last() {
-                    self.commit = last.seq;
                 }
                 if trim {
                     self.trim_tail();
