@@ -13,12 +13,29 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use network::{Cluster, Mode, Rng};
-use oracle::{append, tick, turn, Oracle};
-use regional_log::{quorum, Leader, LeaderError};
+use oracle::{append, append_batch, tick, turn, Attempt, Oracle};
+use regional_log::{quorum, Leader, LeaderError, Payload, Stored};
 
 const TIMEOUT: Duration = Duration::from_millis(200);
 const ROUNDS: usize = 40;
 const COMPACTION_ROUNDS: usize = 60;
+
+/// Wait until every replica holds exactly the turns `tags` (stragglers from a
+/// majority-acknowledged append can still be in flight).
+fn settle(cluster: &Cluster, tags: &[i64]) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while cluster
+        .nodes
+        .iter()
+        .any(|n| turn_tags(&n.entries(&cluster.key)) != tags)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "replicas did not settle on {tags:?}"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
 
 fn recover(cluster: &Cluster, epoch: u64) -> Result<Leader, LeaderError> {
     Leader::recover_with(&cluster.key, epoch, cluster.replicas(), TIMEOUT)
@@ -53,6 +70,42 @@ fn pick_owner(owners: &[Leader], rng: &mut Rng) -> usize {
     }
 }
 
+fn alloc_tags(next_tag: &mut i64, count: usize) -> Vec<i64> {
+    let start = *next_tag;
+    *next_tag += count as i64;
+    (start..start + count as i64).collect()
+}
+
+fn pick_append_count(rng: &mut Rng, retain_window: Option<usize>) -> usize {
+    match rng.pick(10) {
+        0..=3 => 1,
+        4..=8 => 2 + rng.pick(5),
+        _ => match retain_window {
+            // Cross both replica compaction thresholds (3..=7) and the leader's
+            // retain window in a single batch.
+            Some(w) => w + 1 + rng.pick(3),
+            None => 2 + rng.pick(5),
+        },
+    }
+}
+
+fn run_append(owner: &mut Leader, tags: &[i64], clock: &AtomicU64) -> Attempt {
+    if tags.len() == 1 {
+        append(owner, tags[0], clock)
+    } else {
+        append_batch(owner, tags, clock)
+    }
+}
+
+fn turn_tags(log: &[Stored]) -> Vec<i64> {
+    log.iter()
+        .filter_map(|s| match &s.entry.payload {
+            Payload::Turn { due, .. } => *due,
+            Payload::EpochStart => None,
+        })
+        .collect()
+}
+
 fn run_scenario(seed: u64, compaction: bool) {
     let mut rng = Rng(seed);
     let n = if rng.pick(4) == 0 { 5 } else { 3 };
@@ -61,7 +114,7 @@ fn run_scenario(seed: u64, compaction: bool) {
     } else {
         Cluster::new(format!("sim-{seed}"), n, &mut rng)
     };
-    let retain_window = compaction.then(|| 8 + rng.pick(8));
+    let retain_window = compaction.then(|| 4 + rng.pick(9));
     let rounds = if compaction {
         COMPACTION_ROUNDS
     } else {
@@ -70,6 +123,7 @@ fn run_scenario(seed: u64, compaction: bool) {
     let clock = AtomicU64::new(0);
     let mut oracle = Oracle::default();
     let mut epoch = 1;
+    let mut next_tag = 1i64;
     let mut first_owner = recover(&cluster, epoch).unwrap();
     oracle.recovered(&first_owner);
     if let Some(w) = retain_window {
@@ -82,8 +136,7 @@ fn run_scenario(seed: u64, compaction: bool) {
     oracle.attempt(first, epoch);
     cluster.set_mode(Mode::Noisy);
 
-    for round in 0..rounds {
-        let tag = 1 + round as i64 * 2;
+    for _round in 0..rounds {
         let fence = oracle.recovered_epoch;
         let i = pick_owner(&owners, &mut rng);
         for node in &cluster.nodes {
@@ -100,14 +153,16 @@ fn run_scenario(seed: u64, compaction: bool) {
                 );
             }
             3..=4 => {
-                // The new owner can seal while the old append's reply is in flight.
+                // The new owner can seal while the old append or batch reply is in flight.
                 epoch += 1;
+                let count = pick_append_count(&mut rng, retain_window);
+                let tags = alloc_tags(&mut next_tag, count);
                 let barrier = Barrier::new(2);
                 let (attempt, recovery, completed) = thread::scope(|scope| {
                     let owner = &mut owners[i];
                     let pending = scope.spawn(|| {
                         barrier.wait();
-                        append(owner, tag, &clock)
+                        run_append(owner, &tags, &clock)
                     });
                     barrier.wait();
                     let recovery = recover(&cluster, epoch);
@@ -119,22 +174,26 @@ fn run_scenario(seed: u64, compaction: bool) {
                 } else {
                     fence
                 };
-                // Even an overlapping lower-epoch append that returns Ok must be
+                // Even an overlapping lower-epoch append or batch that returns Ok must be
                 // present in the higher-epoch log, irrespective of reply order.
                 oracle.attempt(attempt, fence_at_start);
                 install(recovery, &mut owners, &mut oracle, retain_window);
             }
             5 if owners.len() > 1 => {
                 let stale_index = rng.pick(owners.len() - 1);
+                let count_a = pick_append_count(&mut rng, retain_window);
+                let tags_a = alloc_tags(&mut next_tag, count_a);
+                let count_b = pick_append_count(&mut rng, retain_window);
+                let tags_b = alloc_tags(&mut next_tag, count_b);
                 let (current, old) = owners.split_last_mut().unwrap();
                 let barrier = Barrier::new(2);
                 let (a, b) = thread::scope(|scope| {
                     let pending = scope.spawn(|| {
                         barrier.wait();
-                        append(&mut old[stale_index], tag, &clock)
+                        run_append(&mut old[stale_index], &tags_a, &clock)
                     });
                     barrier.wait();
-                    let b = append(current, tag + 1, &clock);
+                    let b = run_append(current, &tags_b, &clock);
                     (pending.join().unwrap(), b)
                 });
                 oracle.attempt(a, fence);
@@ -149,7 +208,11 @@ fn run_scenario(seed: u64, compaction: bool) {
                 };
                 cluster.nodes[rng.pick(n)].set_mode(mode);
             }
-            _ => oracle.attempt(append(&mut owners[i], tag, &clock), fence),
+            _ => {
+                let count = pick_append_count(&mut rng, retain_window);
+                let tags = alloc_tags(&mut next_tag, count);
+                oracle.attempt(run_append(&mut owners[i], &tags, &clock), fence);
+            }
         }
         oracle.replicas(&cluster);
     }
@@ -171,7 +234,9 @@ fn run_scenario(seed: u64, compaction: bool) {
         oracle.check_recovered_image(&mut owner);
         owner.set_retain_window(w);
     }
-    let attempt = append(&mut owner, i64::MAX, &clock);
+    let final_count = if rng.pick(2) == 0 { 1 } else { 2 + rng.pick(5) };
+    let final_tags = alloc_tags(&mut next_tag, final_count);
+    let attempt = run_append(&mut owner, &final_tags, &clock);
     attempt.result.as_ref().unwrap();
     oracle.attempt(attempt, epoch + 1);
     majority_only(minority);
@@ -333,4 +398,259 @@ fn committed_log_excludes_a_turn_dropped_by_every_replica() {
         .iter()
         .all(|s| s.entry.payload != turn(1))));
     assert_eq!(owner.log(), confirmed);
+}
+
+#[test]
+fn failed_batch_partial_prefix_recovers_consistently() {
+    // Case 1: a majority stores only the first two entries of a 4-entry batch
+    // before the owner dies. Any recovery majority intersects that majority and
+    // adopts the exact 2-entry prefix consistently across all replicas.
+    {
+        let cluster = Cluster::new("batch-partial-majority".into(), 3, &mut Rng(1));
+        let clock = AtomicU64::new(0);
+        let mut oracle = Oracle::default();
+        let mut owner1 = recover(&cluster, 1).unwrap();
+        oracle.recovered(&owner1);
+        let base = append(&mut owner1, 1, &clock);
+        base.result.as_ref().unwrap();
+        oracle.attempt(base, 1);
+        // The append returned at a majority. Let the third replica's copy land
+        // before injecting faults, so the expected replica states hold.
+        settle(&cluster, &[1]);
+
+        cluster.nodes[0].set_mode(Mode::PartialPrefix(2));
+        cluster.nodes[1].set_mode(Mode::PartialPrefix(2));
+        cluster.nodes[2].set_mode(Mode::DropRequest);
+
+        let failed = append_batch(&mut owner1, &[10, 11, 12, 13], &clock);
+        assert!(matches!(failed.result, Err(LeaderError::NoQuorum(_))));
+        assert!(owner1.poisoned().is_some());
+        assert_eq!(turn_tags(owner1.log()), vec![1]);
+        assert_eq!(
+            turn_tags(&cluster.nodes[0].entries(&cluster.key)),
+            vec![1, 10, 11]
+        );
+        assert_eq!(
+            turn_tags(&cluster.nodes[1].entries(&cluster.key)),
+            vec![1, 10, 11]
+        );
+        assert_eq!(turn_tags(&cluster.nodes[2].entries(&cluster.key)), vec![1]);
+        oracle.attempt(failed, 1);
+        oracle.replicas(&cluster);
+        drop(owner1);
+
+        // Seal {0, 2}: node 0 holds the 2-entry prefix while node 2 does not.
+        cluster.nodes[0].set_mode(Mode::Healthy);
+        cluster.nodes[1].set_mode(Mode::DropRequest);
+        cluster.nodes[2].set_mode(Mode::Healthy);
+        let mut owner2 = recover(&cluster, 2).unwrap();
+        oracle.recovered(&owner2);
+        assert_eq!(turn_tags(owner2.log()), vec![1, 10, 11]);
+
+        // Bring node 1 back and commit a follow-up turn through {1, 2} so all
+        // three replicas converge on the adopted prefix.
+        cluster.nodes[0].set_mode(Mode::DropRequest);
+        cluster.nodes[1].set_mode(Mode::Healthy);
+        let follow = append(&mut owner2, 20, &clock);
+        follow.result.as_ref().unwrap();
+        oracle.attempt(follow, 2);
+
+        cluster.set_mode(Mode::Healthy);
+        let owner3 = recover(&cluster, 3).unwrap();
+        oracle.recovered(&owner3);
+        assert_eq!(turn_tags(owner3.log()), vec![1, 10, 11, 20]);
+        oracle.replicas(&cluster);
+    }
+
+    // Case 2: only a minority stores the first two entries of a 4-entry batch,
+    // and the new owner seals the complementary majority. Recovery adopts
+    // nothing from the batch and overwrites the minority's uncommitted prefix.
+    {
+        let cluster = Cluster::new("batch-partial-minority".into(), 3, &mut Rng(2));
+        let clock = AtomicU64::new(0);
+        let mut oracle = Oracle::default();
+        let mut owner1 = recover(&cluster, 1).unwrap();
+        oracle.recovered(&owner1);
+        let base = append(&mut owner1, 1, &clock);
+        base.result.as_ref().unwrap();
+        oracle.attempt(base, 1);
+
+        cluster.nodes[0].set_mode(Mode::PartialPrefix(2));
+        cluster.nodes[1].set_mode(Mode::DropRequest);
+        cluster.nodes[2].set_mode(Mode::DropRequest);
+
+        let failed = append_batch(&mut owner1, &[10, 11, 12, 13], &clock);
+        assert!(matches!(failed.result, Err(LeaderError::NoQuorum(_))));
+        assert_eq!(
+            turn_tags(&cluster.nodes[0].entries(&cluster.key)),
+            vec![1, 10, 11]
+        );
+        assert_eq!(turn_tags(&cluster.nodes[1].entries(&cluster.key)), vec![1]);
+        assert_eq!(turn_tags(&cluster.nodes[2].entries(&cluster.key)), vec![1]);
+        oracle.attempt(failed, 1);
+        oracle.replicas(&cluster);
+        drop(owner1);
+
+        cluster.nodes[0].set_mode(Mode::DropRequest);
+        cluster.nodes[1].set_mode(Mode::Healthy);
+        cluster.nodes[2].set_mode(Mode::Healthy);
+        let mut owner2 = recover(&cluster, 2).unwrap();
+        oracle.recovered(&owner2);
+        assert_eq!(turn_tags(owner2.log()), vec![1]);
+
+        // Force catch-up onto node 0; its uncommitted [10, 11] prefix must be truncated.
+        cluster.nodes[0].set_mode(Mode::Healthy);
+        cluster.nodes[1].set_mode(Mode::DropRequest);
+        let follow = append(&mut owner2, 20, &clock);
+        follow.result.as_ref().unwrap();
+        oracle.attempt(follow, 2);
+        assert_eq!(
+            turn_tags(&cluster.nodes[0].entries(&cluster.key)),
+            vec![1, 20]
+        );
+
+        cluster.set_mode(Mode::Healthy);
+        let owner3 = recover(&cluster, 3).unwrap();
+        oracle.recovered(&owner3);
+        assert_eq!(turn_tags(owner3.log()), vec![1, 20]);
+        oracle.replicas(&cluster);
+    }
+}
+
+#[test]
+fn batch_crossing_replica_compaction_boundary() {
+    let cluster = Cluster::with_fixed_compaction("batch-compact".into(), 3, 4, 0, &mut Rng(3));
+    let clock = AtomicU64::new(0);
+    let mut oracle = Oracle::default();
+    let mut owner1 = recover(&cluster, 1).unwrap();
+    oracle.recovered(&owner1);
+    oracle.check_recovered_image(&mut owner1);
+
+    // Partition node 2 and commit a 5-entry batch (seqs 2..=6). `req.commit` is
+    // 1 (< threshold 4), so no replica compacts yet.
+    cluster.nodes[2].set_mode(Mode::DropRequest);
+    let b1 = append_batch(&mut owner1, &[1, 2, 3, 4, 5], &clock);
+    assert_eq!(
+        b1.result
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|p| p.seq)
+            .collect::<Vec<_>>(),
+        vec![2, 3, 4, 5, 6]
+    );
+    oracle.attempt(b1, 1);
+    assert!(cluster.nodes[0].snapshot(&cluster.key).0.is_none());
+    assert!(cluster.nodes[1].snapshot(&cluster.key).0.is_none());
+
+    // Reconnect node 2 and take node 0 down. The next batch (seqs 7..=11)
+    // carries `commit = 6 >= 4`, so node 1 compacts 1..=6 while appending the
+    // batch, and node 2 rewinds with [2..=11] crossing the compaction boundary
+    // inside a single AppendRequest.
+    cluster.nodes[2].set_mode(Mode::Healthy);
+    cluster.nodes[0].set_mode(Mode::DropRequest);
+    let b2 = append_batch(&mut owner1, &[6, 7, 8, 9, 10], &clock);
+    assert_eq!(
+        b2.result
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|p| p.seq)
+            .collect::<Vec<_>>(),
+        vec![7, 8, 9, 10, 11]
+    );
+    oracle.attempt(b2, 1);
+    for idx in [1, 2] {
+        let (base, tail) = cluster.nodes[idx].snapshot(&cluster.key);
+        let base = base.expect("replica should have compacted at seq 6");
+        assert_eq!(base.pos.seq, 6);
+        assert_eq!(turn_tags(&tail), vec![6, 7, 8, 9, 10]);
+    }
+    oracle.replicas(&cluster);
+
+    // Shrink the leader's retain window below the next batch size so the batch
+    // crosses both the replica compaction threshold (4) and retain window (4).
+    owner1.set_retain_window(4);
+    cluster.nodes[0].set_mode(Mode::Healthy);
+    let b3 = append_batch(&mut owner1, &[11, 12, 13, 14, 15, 16], &clock);
+    assert_eq!(
+        b3.result
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|p| p.seq)
+            .collect::<Vec<_>>(),
+        vec![12, 13, 14, 15, 16, 17]
+    );
+    oracle.attempt(b3, 1);
+    assert!(owner1.log().len() <= 4);
+
+    let mut owner2 = recover(&cluster, 2).unwrap();
+    let (base_pos, base_turns, _) = owner2.base().expect("recovered from compacted base");
+    assert!(base_pos.seq >= 11);
+    assert_eq!(base_turns, base_pos.seq - 1);
+    oracle.recovered(&owner2);
+    oracle.check_recovered_image(&mut owner2);
+    oracle.replicas(&cluster);
+}
+
+#[test]
+fn batch_to_replica_needing_install_first() {
+    let cluster = Cluster::with_fixed_compaction("batch-install".into(), 3, 3, 0, &mut Rng(4));
+    let clock = AtomicU64::new(0);
+    let mut oracle = Oracle::default();
+    let mut owner1 = recover(&cluster, 1).unwrap();
+    oracle.recovered(&owner1);
+    oracle.check_recovered_image(&mut owner1);
+    owner1.set_retain_window(4);
+
+    // Partition node 2 at seq 1 while committing 3 batches on {0, 1} so both
+    // replicas compact and the leader's base advances well past seq 1.
+    cluster.nodes[2].set_mode(Mode::DropRequest);
+    for batch in [&[1, 2, 3, 4][..], &[5, 6, 7, 8], &[9, 10, 11, 12]] {
+        let attempt = append_batch(&mut owner1, batch, &clock);
+        attempt.result.as_ref().unwrap();
+        oracle.attempt(attempt, 1);
+        assert!(owner1.log().len() <= 4);
+    }
+    assert!(owner1.base().unwrap().0.seq >= 9);
+    assert!(cluster.nodes[2].snapshot(&cluster.key).0.is_none());
+    assert_eq!(cluster.nodes[2].entries(&cluster.key).len(), 1);
+    assert!(cluster.nodes[0].snapshot(&cluster.key).0.is_some());
+    assert!(cluster.nodes[1].snapshot(&cluster.key).0.is_some());
+
+    // Bring node 2 back and take node 0 down so node 2 must catch up via
+    // `install` + tail before committing a 5-entry batch (also > retain_window).
+    cluster.nodes[2].set_mode(Mode::Healthy);
+    cluster.nodes[0].set_mode(Mode::DropRequest);
+    let attempt = append_batch(&mut owner1, &[13, 14, 15, 16, 17], &clock);
+    assert_eq!(
+        attempt
+            .result
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|p| p.seq)
+            .collect::<Vec<_>>(),
+        vec![14, 15, 16, 17, 18]
+    );
+    oracle.attempt(attempt, 1);
+    assert!(owner1.log().len() <= 4);
+    let (installed_base, tail) = cluster.nodes[2].snapshot(&cluster.key);
+    assert!(
+        installed_base.is_some(),
+        "lagging replica should have installed a base"
+    );
+    assert_eq!(tail.last().unwrap().entry.seq, 18);
+    oracle.replicas(&cluster);
+
+    // Take node 1 down and bring node 0 up so node 2 is the only replica in the
+    // seal quorum holding seqs 14..=18, then recover and verify the full image.
+    cluster.nodes[1].set_mode(Mode::DropRequest);
+    cluster.nodes[0].set_mode(Mode::Healthy);
+    let mut owner2 = recover(&cluster, 2).unwrap();
+    oracle.recovered(&owner2);
+    oracle.check_recovered_image(&mut owner2);
+    assert_eq!(owner2.last().unwrap().seq, 19);
+    oracle.replicas(&cluster);
 }

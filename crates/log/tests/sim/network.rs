@@ -32,6 +32,10 @@ pub enum Mode {
     Noisy,
     DropRequest,
     LoseReply,
+    /// On `append`, apply only the first `k` entries of the request and then
+    /// fail with `Unavailable` (simulating a partial batch write before crash).
+    /// Non-append RPCs behave as `Healthy`.
+    PartialPrefix(usize),
 }
 
 #[derive(Clone)]
@@ -181,7 +185,104 @@ impl Node {
             thread::sleep(Duration::from_millis(2));
         }
         if lose_reply {
-            Err(unavailable())
+            match result {
+                Err(e @ ReplicaError::Invalid(_)) => Err(e),
+                _ => Err(unavailable()),
+            }
+        } else {
+            result
+        }
+    }
+
+    fn call_append(&self, key: &str, req: &AppendRequest) -> Result<AppendReply, ReplicaError> {
+        let (delay_request, delay_reply, lose_reply, replay, prefix_len) = {
+            let mut link = self.link.lock().unwrap();
+            if link.down() {
+                return Err(unavailable());
+            }
+            match link.mode {
+                Mode::Noisy => {
+                    match link.rng.pick(32) {
+                        0 => {
+                            link.crash_rounds = 1 + link.rng.pick(4);
+                            return Err(unavailable());
+                        }
+                        1..=4 => return Err(unavailable()),
+                        _ => {}
+                    }
+                    let replay = if !link.history.is_empty() && link.rng.pick(4) == 0 {
+                        let count = link.history.len();
+                        let index = link.rng.pick(count);
+                        Some(link.history[index].clone())
+                    } else {
+                        None
+                    };
+                    let partial = if req.entries.len() > 1 && link.rng.pick(8) == 0 {
+                        Some(1 + link.rng.pick(req.entries.len() - 1))
+                    } else {
+                        None
+                    };
+                    let lose_reply = partial.is_some() || link.rng.pick(7) == 0;
+                    (
+                        link.rng.pick(8) == 0,
+                        link.rng.pick(8) == 0,
+                        lose_reply,
+                        replay,
+                        partial,
+                    )
+                }
+                Mode::PartialPrefix(k) => {
+                    (false, false, true, None, Some(k.min(req.entries.len())))
+                }
+                Mode::LoseReply => (false, false, true, None, None),
+                Mode::Healthy | Mode::DropRequest => (false, false, false, None, None),
+            }
+        };
+        if delay_request {
+            thread::sleep(Duration::from_millis(2));
+        }
+        let effective = match prefix_len {
+            Some(k) => AppendRequest {
+                leader_epoch: req.leader_epoch,
+                prev_seq: req.prev_seq,
+                prev_hash: req.prev_hash,
+                entries: req.entries[..k].to_vec(),
+                commit: req.commit,
+            },
+            None => req.clone(),
+        };
+        let result = {
+            let mut link = self.link.lock().unwrap();
+            // A delayed request can arrive after a partition or after the scenario closed.
+            if link.down() {
+                return Err(unavailable());
+            }
+            if let Some(op) = replay {
+                match op {
+                    Recorded::Append(k, r) => {
+                        let _ = self.inner.append(&k, &r)?;
+                    }
+                    Recorded::Install(k, r) => {
+                        let _ = self.inner.install(&k, &r)?;
+                    }
+                }
+            }
+            let result = self.inner.append(key, &effective);
+            if link.history.len() == 8 {
+                link.history.pop_front();
+            }
+            link.history
+                .push_back(Recorded::Append(key.into(), effective));
+            result
+        };
+        if delay_reply {
+            thread::sleep(Duration::from_millis(2));
+        }
+        if lose_reply {
+            match result {
+                Err(e @ ReplicaError::Invalid(_)) => Err(e),
+                _ => Err(unavailable()),
+            }
         } else {
             result
         }
@@ -194,9 +295,7 @@ impl Replica for Node {
     }
 
     fn append(&self, key: &str, req: &AppendRequest) -> Result<AppendReply, ReplicaError> {
-        self.call(Some(Recorded::Append(key.into(), req.clone())), |r| {
-            r.append(key, req)
-        })
+        self.call_append(key, req)
     }
 
     fn read(&self, key: &str, from: Seq, max: usize) -> Result<Vec<Stored>, ReplicaError> {
@@ -240,6 +339,25 @@ impl Cluster {
             .map(|_| {
                 let threshold = 3 + rng.pick(5) as u64;
                 Arc::new(Node::with_compaction(rng.next(), threshold, 0))
+            })
+            .collect();
+        Self { key, nodes }
+    }
+
+    pub fn with_fixed_compaction(
+        key: String,
+        n: usize,
+        compact_entries: u64,
+        compact_bytes: usize,
+        rng: &mut Rng,
+    ) -> Self {
+        let nodes = (0..n)
+            .map(|_| {
+                Arc::new(Node::with_compaction(
+                    rng.next(),
+                    compact_entries,
+                    compact_bytes,
+                ))
             })
             .collect();
         Self { key, nodes }
