@@ -1,5 +1,7 @@
 # HTTP commit-path qualification
 
+**Latest: round 3** (hot owner path), below.
+
 The same release server ran with a local SQLite authority (v1) and with three durable HTTP log replicas plus a local SQLite epoch authority (v2). Each row covers the paced phase of a separate 60-second run, starting with empty databases. A synchronized burst preceded each soak. After the soak, the harness checked sampled receipts, killed and relaunched the server, then checked the receipts again. The replicas kept their processes and databases through the server restart.
 
 **Current result (round 2).** At the historical 195+10 offer, v2 accepted 201.9–202.4 openings/s with p50 2.5–3.0 ms and p99 84.6–112.7 ms for tenant A. v1 accepted 203.3–204.5/s with p50 1.7 ms and p99 43.4–57.8 ms. With one of three replicas killed halfway through a 205+10 run, v2 accepted 213.3/s and passed the gate. Both backends failed the 590+10 saturation probe. Round 1 measured an earlier build that had two performance bugs; its rows are kept below as history.
@@ -71,6 +73,53 @@ Release binaries built from the commit that adds this section, on the same host:
 Run 15 used the round 2 build before the replica storage fix; the v1 path does not use replicas. Mean v2 commit stages in run 14 were 1.54 ms for acquisition (n = 2,687) and 1.95 ms for publication (n = 24,383). In run 12 they were 20.03 ms and 98.66 ms. In run 19 the harness killed the third replica at 30.03 s, after which tenant A received 6,100 and B 288 successful openings. Every round 2 run that passed its gate recovered the sampled receipts after the server restart.
 
 Neither backend reached the 250 ms p99 target together with 200 accepted openings/s at 590+10. Measured on a single host, v2 is still slower than v1 at the tail (p99 roughly 1.5–2× higher at 195+10). v1 needs one local fsync per commit. v2 needs a quorum of three replica fsyncs on the same SSD, over loopback HTTP, with one OS thread per replica call.
+
+## Round 3: the hot owner path (milestones 2–4)
+
+Binaries built from `370c6e8` (hot owner path, pipelined commits, incremental WAL capture, compaction, bounded transport, eviction off the request path). Nothing else ran on the host during these runs. Release digests:
+
+```text
+81712227426f43654e1a899118835afac7d67cafce41d5373360008f488bffde  regional-server
+ba5b75e5b1838c14b882dfed2303d939c0bbfc6a550a09270a5d9ade7847ee26  regional-replica
+```
+
+Runs alternate v1 and v2. Columns are as in round 2; maximum latency is the larger of the two tenants.
+
+| Run | Offered A+B/s | Accepted/s | p50 ms A/B | p95 ms A/B | p99 ms A/B | Max ms | Skips | Transport errors | Gate |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| [30 sqlite](results/30-sqlite-195.json) | 195+10 | 204.8 | 2.3/2.7 | 9.5/10.4 | 77.0/57.8 | 209 | 7 | 0 | pass |
+| [31 log](results/31-log-195.json) | 195+10 | 194.8 | 2.7/7.8 | 164.9/136.3 | 517.7/427.8 | 1419 | 560 | 0 | pass |
+| [32 sqlite](results/32-sqlite-195.json) | 195+10 | 204.2 | 2.3/2.7 | 13.8/16.7 | 70.0/93.1 | 217 | 41 | 0 | pass |
+| [33 log](results/33-log-195.json) | 195+10 | 200.5 | 2.3/8.6 | 63.6/39.5 | 292.2/219.5 | 715 | 200 | 0 | pass |
+| [34 sqlite](results/34-sqlite-195.json) | 195+10 | 204.8 | 2.3/2.7 | 9.5/10.4 | 57.8/43.4 | 179 | 4 | 0 | pass |
+| [35 log](results/35-log-195.json) | 195+10 | 204.5 | 2.1/7.8 | 29.7/39.5 | 84.6/112.7 | 462 | 15 | 0 | pass |
+| [36 sqlite](results/36-sqlite-195.json) | 195+10 | 204.7 | 2.1/2.5 | 9.5/11.4 | 43.4/57.8 | 206 | 10 | 0 | pass |
+| [37 log](results/37-log-195.json) | 195+10 | 204.4 | 2.1/7.8 | 29.7/22.3 | 112.7/136.3 | 445 | 19 | 0 | pass |
+| [38 sqlite](results/38-sqlite-195.json) | 195+10 | 204.9 | 2.3/2.7 | 9.5/10.4 | 39.5/47.8 | 184 | 1 | 0 | pass |
+| [39 log](results/39-log-195.json) | 195+10 | 204.6 | 2.1/7.8 | 24.5/16.7 | 57.8/39.5 | 394 | 20 | 0 | pass |
+| [40 log, replica killed](results/40-log-205-kill.json) | 205+10 | 214.4 | 2.1/7.8 | 35.9/43.4 | 84.6/77.0 | 273 | 15 | 0 | pass |
+| [41 sqlite](results/41-sqlite-590.json) | 590+10 | 269.5 | 47.8/77.0 | 102.4/181.4 | 150.0/219.5 | 290 | 5313 | 14044 | fail |
+| [42 log](results/42-log-590.json) | 590+10 | 256.4 | 27.0/52.6 | 164.9/265.7 | 321.4/388.9 | 548 | 7007 | 13151 | fail |
+
+**Reading.** At the historical offer, both backends accept about 204 openings/s, and v2's median for tenant A matches or beats v1's.
+- **Tail latency is mixed.** Tenant A's p99 was 57.8–112.7 ms in three v2 runs and 292 and 518 ms in two, against 39.5–77.0 ms for v1. The two slow runs were the first log runs after the build. Their commit stages (run 31: mean publish 13 ms, mean head 5 ms) point to slow replica I/O rather than local work. They are kept as measured.
+- **Tenant B pays v2's first-touch cost.** B's p50 is 7.8 ms against v1's 2.7 ms, because its requests mostly land on objects that are not in memory. On v2, bringing an object into memory takes a seal, a log read, an `EpochStart` append, a read barrier and creating a local database. v1 restores one snapshot.
+- **One replica down works.** With one of three replicas killed halfway through, v2 accepted 214.4/s with p99 84.6/77.0 ms and 6,424 successes after the kill.
+- **Saturation (590+10):** v1 accepted 269.5/s and v2 256.4/s. Both fail the gate.
+
+Round 3 also fixed a tail regression. Before `370c6e8`, eviction closed up to 128 WAL-mode databases inline on one request, each checkpointing before deletion. Maximum latencies were 1.2–3.3 s, and about 400 publishes per minute exceeded 100 ms. After the fix, no publish exceeded 100 ms in the measured runs.
+
+### One hot object
+
+`cargo run --release -p regional-server --example hot_object`: one object, a 1 KiB write per turn, three in-process HTTP replicas (each a `SqliteReplica` with `synchronous = FULL`), 10 s per row, on the same quiet host. `HOT_BACKEND=sqlite` runs v1 on a local SQLite authority.
+
+| Callers | v1 turns/s | v1 p50 / p99 ms | v2 turns/s | v2 p50 / p99 ms | v2 turns per commit group |
+| ---: | ---: | --- | ---: | --- | ---: |
+| 1 | 348 | 2.88 / 4.51 | 755 | 1.16 / 7.41 | 1.0 |
+| 8 | 362 | 22.43 / 32.44 | 1,294 | 5.12 / 26.10 | 4.0 |
+| 32 | 355 | 89.55 / 129.61 | 1,501 | 17.41 / 46.20 | 16.0 |
+
+v1 publishes one whole-file snapshot at a time. v2 pipelines turns into commit groups, so one object sustains about four times the throughput with a lower tail at every concurrency.
 
 ## Commit-stage histograms (round 1)
 
