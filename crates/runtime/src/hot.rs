@@ -99,6 +99,11 @@ struct HotState {
     local: i64,
     /// Wake hint of the committed revision.
     due: Option<i64>,
+    /// The local copy is known committed. A copy loaded for a turn may hold
+    /// state the backend adopted but has not committed yet, which only that
+    /// owner's next publication commits. Until then nothing is exposed from
+    /// it without a linearizable check (`load_changed`).
+    settled: bool,
     /// Staged turns not yet sent.
     queue: Vec<Queued>,
     /// A commit group is being published.
@@ -202,6 +207,7 @@ fn unload(st: &mut HotState, path: &Path) {
     st.committed = 0;
     st.local = 0;
     st.due = None;
+    st.settled = false;
 }
 
 /// Discard the local copy and everything staged on it. Queued turns are told
@@ -235,9 +241,23 @@ impl Runtime {
     /// Load the committed head into a fresh local copy. Returns `false`, and
     /// creates nothing, if the object has never been published and
     /// `create` is false.
-    fn hot_load(&self, slot: &HotSlot, st: &mut HotState, key: &str, create: bool) -> Result<bool> {
+    /// A turn (`for_turn`) loads through `turn_load`, which may skip the
+    /// read barrier and return adopted state; a read loads the linearizable
+    /// head and never creates an object.
+    fn hot_load(
+        &self,
+        slot: &HotSlot,
+        st: &mut HotState,
+        key: &str,
+        for_turn: bool,
+    ) -> Result<bool> {
         unload(st, &slot.path);
-        let head = self.call(|b| b.load(key))?;
+        let create = for_turn;
+        let head = if for_turn {
+            self.call(|b| b.turn_load(key))?
+        } else {
+            self.call(|b| b.load(key))?
+        };
         let conn = match head {
             None if !create => return Ok(false),
             None => open_object_db(&slot.path)?,
@@ -259,6 +279,7 @@ impl Runtime {
         conn.pragma_update(None, "cache_size", -CACHE_KIB)?;
         st.conn = Some(conn);
         st.capture = Some(WalCapture::new(&slot.path).with_checkpoint_frames(CHECKPOINT_FRAMES));
+        st.settled = !for_turn;
         Ok(true)
     }
 
@@ -297,6 +318,9 @@ impl Runtime {
         match result {
             Ok(true) => {
                 st.committed = *revisions.last().expect("non-empty group");
+                // The group committed through this owner, which also commits
+                // anything it had adopted.
+                st.settled = true;
                 st.due = turns.last().and_then(|t| t.due);
                 for r in revisions {
                     st.outcomes.insert((generation, r), Outcome::Committed);
@@ -434,7 +458,10 @@ impl Runtime {
                     }
                     let committed = st.committed;
                     match self.call(|b| b.load_changed(key, committed))? {
-                        HeadCheck::Unchanged => return Ok(TurnOut::Idle),
+                        HeadCheck::Unchanged => {
+                            st.settled = true;
+                            return Ok(TurnOut::Idle);
+                        }
                         HeadCheck::Changed(_) => {
                             unload(&mut st, &slot.path);
                             continue;
@@ -442,6 +469,22 @@ impl Runtime {
                     }
                 }
                 Ok(Staged::Existing(receipt)) => {
+                    if receipt.revision <= st.committed && !st.settled {
+                        // The receipt may come from adopted state. Confirm it
+                        // is committed before returning it.
+                        st = self.hot_drain(&slot, st, key);
+                        if st.conn.is_none() {
+                            continue;
+                        }
+                        let committed = st.committed;
+                        match self.call(|b| b.load_changed(key, committed))? {
+                            HeadCheck::Unchanged => st.settled = true,
+                            HeadCheck::Changed(_) => {
+                                unload(&mut st, &slot.path);
+                                continue;
+                            }
+                        }
+                    }
                     if receipt.revision <= st.committed {
                         return Ok(TurnOut::Existing(receipt));
                     }
@@ -517,8 +560,9 @@ impl Runtime {
         let mut st = self.hot_drain(&slot, st, key);
         if st.conn.is_some() {
             let committed = st.committed;
-            if let HeadCheck::Changed(_) = self.call(|b| b.load_changed(key, committed))? {
-                unload(&mut st, &slot.path);
+            match self.call(|b| b.load_changed(key, committed))? {
+                HeadCheck::Unchanged => st.settled = true,
+                HeadCheck::Changed(_) => unload(&mut st, &slot.path),
             }
         }
         if st.conn.is_none() && !self.hot_load(&slot, &mut st, key, false)? {

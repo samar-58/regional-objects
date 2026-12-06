@@ -95,6 +95,14 @@ pub trait Backend: Send + Sync + 'static {
     fn turn_head_is_linearizable(&self) -> bool {
         true
     }
+    /// Head for a turn about to stage on it. A backend whose publication is
+    /// fenced may return state it has adopted but not yet committed, as
+    /// long as that state is exposed only through a later publication by
+    /// the same owner (see `turn_head_is_linearizable`). The default is
+    /// `load`.
+    fn turn_load(&self, key: &str) -> BackendResult<Option<Head>> {
+        self.load(key)
+    }
     fn publish(
         &self,
         key: &str,

@@ -300,3 +300,33 @@ fn objects_recover_from_a_compacted_base() {
     );
     assert_eq!(cold.wake_state(KEY).unwrap().unwrap()["next_alarm"], 1119);
 }
+
+#[test]
+fn an_adopted_receipt_is_committed_before_it_is_returned() {
+    let c = Cluster::new(Duration::ZERO);
+    let a = c.worker();
+    a.send(KEY, "e1", json!({"add": 1})).unwrap();
+    // e2 reaches replica 0 only: its outcome is unknown.
+    c.wires[1].inner.set_down(true);
+    c.wires[2].inner.set_down(true);
+    let e = a.send(KEY, "e2", json!({"add": 1})).unwrap_err();
+    assert!(matches!(e, Error::Unconfirmed { .. }), "{e}");
+    drop(a);
+    // A new owner seals {0, 1}, adopts e2 lazily, and the client retries it.
+    c.wires[1].inner.set_down(false);
+    let b = c.worker();
+    let (fresh, r) = b.send_fresh(KEY, "e2", json!({"add": 1})).unwrap();
+    assert!(!fresh);
+    assert_eq!(r["reply"]["n"], 2);
+    drop(b);
+    // Having returned e2, the system must keep it, even without replica 0.
+    c.wires[0].inner.set_down(true);
+    c.wires[2].inner.set_down(false);
+    let d = c.worker();
+    assert_eq!(
+        d.inspect(KEY).unwrap().unwrap()["n"],
+        2,
+        "returned receipt survived"
+    );
+    assert!(d.receipt(KEY, "e2").unwrap().is_some());
+}

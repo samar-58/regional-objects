@@ -137,15 +137,23 @@ impl LogBackend {
     }
 
     /// Take a fresh epoch and recover the key's committed log under it.
-    fn take(&self, key: &str, guard: &mut Option<Owned>) -> BackendResult<i64> {
+    /// `lazy` defers the takeover's `EpochStart` to the next append or
+    /// barrier (see `Leader::recover_lazy`). Only turn paths may use it,
+    /// because their state is exposed only after a publication through this
+    /// leader. Every read path settles the leader with `confirm` first.
+    fn take(&self, key: &str, guard: &mut Option<Owned>, lazy: bool) -> BackendResult<i64> {
         *guard = None;
         let epoch = self.epochs.acquire(key)?;
         let e = u64::try_from(epoch)
             .ok()
             .filter(|e| *e > 0)
             .ok_or_else(|| BackendError::Invalid(format!("epoch source returned {epoch}")))?;
-        let mut leader = Leader::recover_with(key, e, self.replicas.clone(), self.timeout)
-            .map_err(leader_err)?;
+        let mut leader = if lazy {
+            Leader::recover_lazy(key, e, self.replicas.clone(), self.timeout)
+        } else {
+            Leader::recover_with(key, e, self.replicas.clone(), self.timeout)
+        }
+        .map_err(leader_err)?;
         // The committed state is the recovered base (if any) plus the tail.
         let corrupt = |m: String| BackendError::Invalid(format!("{key}: {m}"));
         let (mut revision, mut due, mut image) = match leader.base() {
@@ -176,9 +184,14 @@ impl LogBackend {
 
     /// Usable owned state, recovering under a new epoch if there is none or
     /// the leader is poisoned (fenced, or an append left an unknown outcome).
-    fn ensure<'a>(&self, key: &str, guard: &'a mut Option<Owned>) -> BackendResult<&'a mut Owned> {
+    fn ensure<'a>(
+        &self,
+        key: &str,
+        guard: &'a mut Option<Owned>,
+        lazy: bool,
+    ) -> BackendResult<&'a mut Owned> {
         if !guard.as_ref().is_some_and(Owned::usable) {
-            self.take(key, guard)?;
+            self.take(key, guard, lazy)?;
         }
         Ok(guard.as_mut().expect("owned after take"))
     }
@@ -220,7 +233,7 @@ impl LogBackend {
         if committed_empty(key, &self.replicas, self.timeout).map_err(leader_err)? {
             return Ok(f(None));
         }
-        self.take(key, &mut guard)?;
+        self.take(key, &mut guard, false)?;
         Ok(f(guard.as_ref()))
     }
 
@@ -297,7 +310,7 @@ impl Backend for LogBackend {
         let mut guard = lock(&slot);
         match guard.as_ref().filter(|o| o.usable()) {
             Some(owned) => Ok(owned.leader.epoch() as i64),
-            None => self.take(key, &mut guard),
+            None => self.take(key, &mut guard, true),
         }
     }
 
@@ -320,11 +333,21 @@ impl Backend for LogBackend {
     fn turn_head(&self, key: &str, cached: i64) -> BackendResult<HeadCheck> {
         let slot = self.slot(key);
         let mut guard = lock(&slot);
-        let owned = self.ensure(key, &mut guard)?;
+        let owned = self.ensure(key, &mut guard, true)?;
         if owned.revision != cached && !owned.has_head_image() {
-            self.take(key, &mut guard)?;
+            self.take(key, &mut guard, true)?;
         }
         Ok(guard.as_ref().expect("owned").check(cached))
+    }
+
+    fn turn_load(&self, key: &str) -> BackendResult<Option<Head>> {
+        let slot = self.slot(key);
+        let mut guard = lock(&slot);
+        let owned = self.ensure(key, &mut guard, true)?;
+        if !owned.has_head_image() {
+            self.take(key, &mut guard, true)?;
+        }
+        Ok(guard.as_ref().expect("owned").head())
     }
 
     fn turn_head_is_linearizable(&self) -> bool {
@@ -348,10 +371,12 @@ impl Backend for LogBackend {
         let mut recovered = !guard.as_ref().is_some_and(Owned::usable);
         if !recovered && !guard.as_ref().is_some_and(Owned::has_head_image) {
             // Snapshot publication diffs against the head image.
-            self.take(key, &mut guard)?;
+            self.take(key, &mut guard, false)?;
             recovered = true;
         }
-        let owned = self.ensure(key, &mut guard)?;
+        // The landed check below compares against the recovered head, so it
+        // must be committed: recover eagerly here.
+        let owned = self.ensure(key, &mut guard, false)?;
         if epoch > owned.leader.epoch() as i64 {
             return Err(BackendError::Invalid(format!(
                 "epoch {epoch} was not issued by this backend"
