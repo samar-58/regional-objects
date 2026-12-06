@@ -24,7 +24,7 @@ Each block of 20 scheduled HTTP calls contains 12 to the long-history set, one t
 
 Every long or hot call alternates an approval `Request` and `Approve` on its key, with a fresh event ID and a small payload. Requests expire after the run. The first cold access creates an approval. Subsequent cold calls read its original receipt and compare the canonical JSON digest with the acknowledged reply. Reusing a fixed population avoids conflating addition of new application objects with replication history. More than 1,024 distinct cold objects exceed the hot runtime's cache limit. Cycling past the entire cold population within one process forces eviction and reloading independently of process restarts.
 
-On each restart the harness stops workload dispatch, SIGKILLs the server, waits for exit and keeps every replica alive. It reads each long key's persisted base sequence and tail entry count directly from each replica using read-only SQLite connections. It times the new server from just before process creation, polls readiness at 2 ms intervals, then submits one new write per long key concurrently. Each elapsed time ends after receipt of that key's valid committed response. The report also records readiness separately. This is end-to-end recovery latency, including startup, scheduling, recovery from replicas and a fresh quorum commit. Every worker starts in a new cache subdirectory. Cache files left by SIGKILL remain on disk throughout the run.
+On each restart the harness stops workload dispatch, SIGKILLs the server, waits for exit and keeps every replica alive. It reads each long key's persisted base sequence and tail entry count directly from each replica using read-only SQLite connections. It times the new server from just before process creation, polls readiness at 2 ms intervals, then submits one new write per long key concurrently. Each elapsed time ends after receipt of that key's valid committed response. The report also records readiness separately. This is end-to-end recovery latency, including startup, scheduling, recovery from replicas and a fresh quorum commit. Every worker starts in a new cache subdirectory. The harness preserves the cache root across kills so the next server must clean up the old worker directory. Since `08d6815`, the runtime checks worker ownership locks at startup and sweeps abandoned directories.
 
 After timing the writes, each restart verifies the fingerprints of receipts selected **before** the kill. These include the latest receipts on the long and hot keys, up to three older receipts per long key (one saved every 256 commits), and up to three fixed cold receipts. The long-key samples stay within the runtime's 4,096-event receipt retention window. No probe retries or synthetic successes enter the results.
 
@@ -61,3 +61,45 @@ The [validation report](results/validation.json) passed the short-run thresholds
 | CPU time, client / children / average cores over 333.7 s wall time | 25.4 s / 125.4 s / 0.452 |
 
 The local cache accumulated files across server kills. Server RSS rose by 36.1 MiB between steady-state quartiles, each replica DB rose by 3.6 MiB, and recovery latency peaked at the third restart. The short-run allowances accommodate these observations. Sustained growth and owner RSS over hour-long lifetimes remain open for the long run.
+
+## M4.5 results, 60 minutes
+
+**PASS for the 60-minute run.** The [raw report](results/long-60m.json) contains 360 samples and six forced server restarts at nine-minute intervals. The server accepted 275,372 of 288,000 scheduled workload calls (95.62%), with zero failures and 12,628 skipped arrivals. All 12 recovery writes committed and all 90 historical receipts matched. Both long keys reached 82,618 commits. Their compacted base sequences advanced from 12,200 to 74,261 across the six restarts on all three replicas. Free space stayed above the 12 GB floor, with a sampled minimum of 13.03 GB.
+
+The build used a clean `v2/replicated-log` checkout at `c8813b64d7c6adee330a3e3cd139ba73c635fa97`. From that checkout, run the following commands at the repository root.
+
+```sh
+df -h /
+cargo build --offline --locked --release -p regional-server -p regional-replica --no-default-features --features regional-server/log
+caffeinate -i python3 qualification/soak/soak.py --duration 3600 --sample-every 10 --restart-every 540 --rate 80 > qualification/soak/results/long-60m.json
+```
+
+| Release executable | SHA-256, verified before and after the soak |
+| --- | --- |
+| regional-server | `582dc9ddfb375b43b262b90a3bf84852e7d9611d542b6f8f9e6e22b30b4c38af` |
+| regional-replica | `3c22a09cf44c4028ff154716339ddabcfee86ba648aa3d96ffc53dd7f135216d` |
+
+Resource quartiles use 68 samples each from the 271 samples in minutes 15–60. Each recovery quartile averages two of the six launches. Slopes are fitted against elapsed time and expressed in row units per hour.
+
+| Series | First quartile mean | Last quartile mean | Slope/h | Result |
+| --- | ---: | ---: | ---: | --- |
+| Server RSS (MiB) | 246.68 | 274.82 | +50.70 | PASS |
+| Replica 0 RSS (MiB) | 58.15 | 59.50 | +2.11 | PASS |
+| Replica 1 RSS (MiB) | 57.91 | 58.80 | +1.36 | PASS |
+| Replica 2 RSS (MiB) | 58.36 | 59.72 | +2.74 | PASS |
+| Replica 0 DB including sidecars (MiB) | 81.86 | 85.35 | +6.27 | PASS |
+| Replica 1 DB including sidecars (MiB) | 80.72 | 83.59 | +5.15 | PASS |
+| Replica 2 DB including sidecars (MiB) | 80.72 | 83.59 | +5.15 | PASS |
+| Server cache directory (MiB) | 76.40 | 78.03 | +3.66 | PASS for abandoned-directory cleanup¹ |
+| Launch to commit, long-0 (ms) | 630.29 | 264.38 | −690.78 | PASS |
+| Launch to commit, long-1 (ms) | 549.29 | 264.45 | −536.38 | PASS |
+
+¹ The cache has no numeric gate. After every kill, a separate directory listing showed a single replacement worker. The cache fell from 69.7–83.3 MiB immediately before the kills to 19.9–28.1 MiB at the first sample after each restart. The peak was 85.14 MiB over the hour, compared with 325.78 MiB by the end of the 5½-minute validation. The remaining +1.63 MiB quartile change reflects the live working set. Abandoned directories did not accumulate.
+
+**Server memory.** The quartile rise was **28.14 MiB**, versus **36.07 MiB** in validation. The fitted slope fell from +892.77 to +50.70 MiB/h. Over the measured 45 minutes that slope corresponds to +38.03 MiB, within the 67 MiB fitted-rise allowance. Absolute RSS was higher, peaking at 329.67 MiB versus 175.98 MiB in validation. RSS fell to 92.8–117.2 MiB at the first sample after each kill and then rose as the new owner loaded objects and accumulated replicated history. Across the five complete post-restart lifetimes, peaks ranged from 320.4 to 329.7 MiB. RSS measures the whole process and cannot distinguish SQLite pages from log buffers or allocator retention. The different restart intervals (540 s here and 80 s in validation) also limit attribution to the 256 KiB page-cache change.
+
+**Replica growth.** Each replica's RSS rose by 0.89–1.36 MiB between quartiles. DB totals rose by 2.87–3.49 MiB. The highest sampled DB total was 86.11 MiB against the 776 MiB limit. Read-only spot checks of replica 0 found that its ordinary hot-key base images grew from 2.19 MiB combined near minute 37 to 3.47 MiB near minute 59. Each held 2,080 then 3,382 receipt rows. Both long-key bases already held the 4,096-receipt limit and stayed near 1.10 MiB each. SQLite also retained reusable pages (5,064 free pages at 4 KiB in the last spot check), and replica 0's WAL rose from 6.32 to 6.99 MiB between quartiles. Growing hot-key history and SQLite file high-water marks account for part of the remaining disk trend.
+
+**Recovery.** The first launch took 680 ms to become ready and 830–992 ms to commit. Subsequent launches committed both keys in 253–300 ms. The first restart strongly affects the negative fitted slopes. The PASS assesses growth, with no absolute latency ceiling.
+
+**Scope.** One Apple M2 host with 8 GiB RAM ran the client, server and three replicas on loopback, alongside Neon's simulation tests. Those concurrent processes add CPU and scheduling noise. The observation covers 60 minutes of a 24-hour horizon, and the longest single owner lived nine minutes. The harness classifies this as `short validation` and enables its hour-long owner checks on runs of at least four hours. The checkout advanced during the soak to `de0520d`, including the subsequent dispatcher fix `07435df`. The measured binaries and verdict correspond to `c8813b6`.
