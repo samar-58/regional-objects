@@ -1,6 +1,6 @@
 //! Faults affect transport and availability. The same MemReplica survives every restart.
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -50,6 +50,7 @@ struct Link {
     crash_rounds: usize,
     partition_rounds: usize,
     history: VecDeque<Recorded>,
+    pause_seal: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
 }
 
 impl Link {
@@ -88,6 +89,7 @@ impl Node {
                 crash_rounds: 0,
                 partition_rounds: 0,
                 history: VecDeque::new(),
+                pause_seal: None,
             }),
         }
     }
@@ -97,6 +99,15 @@ impl Node {
         link.mode = mode;
         link.crash_rounds = 0;
         link.partition_rounds = 0;
+    }
+
+    /// Pause delivery after the replica has captured its seal reply. Other RPCs
+    /// keep running, so the test can choose the exact interleaving.
+    pub fn pause_next_seal_reply(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (reached, wait) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        self.link.lock().unwrap().pause_seal = Some((reached, paused));
+        (wait, resume)
     }
 
     pub fn partition(&self, rounds: usize) {
@@ -291,7 +302,13 @@ impl Node {
 
 impl Replica for Node {
     fn seal(&self, key: &str, epoch: Epoch) -> Result<SealReply, ReplicaError> {
-        self.call(None, |r| r.seal(key, epoch))
+        let reply = self.call(None, |r| r.seal(key, epoch))?;
+        let pause = self.link.lock().unwrap().pause_seal.take();
+        if let Some((reached, resume)) = pause {
+            reached.send(()).map_err(|_| unavailable())?;
+            resume.recv().map_err(|_| unavailable())?;
+        }
+        Ok(reply)
     }
 
     fn append(&self, key: &str, req: &AppendRequest) -> Result<AppendReply, ReplicaError> {

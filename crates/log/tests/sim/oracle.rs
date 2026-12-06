@@ -27,121 +27,116 @@ pub fn tick(clock: &AtomicU64) -> u64 {
 
 pub struct Attempt {
     pub tags: Vec<i64>,
-    /// Precomputed `(Entry, LogPos)` for each tag in batch order, or `None` if
-    /// the leader was already poisoned before the call.
-    assigned: Option<Vec<(Entry, LogPos)>>,
+    epoch: Epoch,
+    /// The internal marker and caller entries have distinct acknowledgment rules.
+    start: Option<Stored>,
+    assigned: Option<Vec<Stored>>,
     pub started: u64,
     pub result: Result<Vec<LogPos>, LeaderError>,
 }
 
-fn precompute_assigned(owner: &Leader, payloads: &[Payload]) -> Option<Vec<(Entry, LogPos)>> {
-    if owner.poisoned().is_some() {
-        return None;
-    }
-    let mut prev = owner.last().unwrap();
-    let epoch = owner.epoch();
-    let mut out = Vec::with_capacity(payloads.len());
-    for payload in payloads {
-        let entry = Entry {
-            seq: prev.seq + 1,
-            epoch,
-            payload: payload.clone(),
-        };
-        let pos = LogPos {
-            seq: entry.seq,
-            epoch: entry.epoch,
-            hash: chain(&prev.hash, &entry),
-        };
-        prev = pos;
-        out.push((entry, pos));
-    }
-    Some(out)
+fn next_entry(prev: Option<LogPos>, epoch: Epoch, payload: Payload) -> Stored {
+    let entry = Entry {
+        seq: prev.map_or(1, |p| p.seq + 1),
+        epoch,
+        payload,
+    };
+    let hash = chain(&prev.map_or(Hash::GENESIS, |p| p.hash), &entry);
+    Stored { entry, hash }
 }
 
-fn check_owner_after_call(
-    owner: &Leader,
-    was_poisoned: bool,
-    committed_before: &[Stored],
-    base_before: Option<(LogPos, u64, Option<i64>)>,
-    expected_len: usize,
-    result: &Result<Vec<LogPos>, LeaderError>,
-) {
-    match result {
+fn record_call(
+    owner: &mut Leader,
+    tags: &[i64],
+    clock: &AtomicU64,
+    call: impl FnOnce(&mut Leader) -> Result<Vec<LogPos>, LeaderError>,
+) -> Attempt {
+    let epoch = owner.epoch();
+    let settled = owner.is_settled();
+    let log_before = owner.log().to_vec();
+    let base_before = owner.base();
+    let last_before = owner.last();
+    let start = (!settled).then(|| next_entry(last_before, epoch, Payload::EpochStart));
+    let assigned = owner.poisoned().is_none().then(|| {
+        let mut prev = start.as_ref().map(Stored::pos).or(last_before);
+        tags.iter()
+            .map(|&tag| {
+                let stored = next_entry(prev, epoch, turn(tag));
+                prev = Some(stored.pos());
+                stored
+            })
+            .collect::<Vec<_>>()
+    });
+    let started = tick(clock);
+    let result = call(owner);
+    match &result {
         Ok(positions) => {
-            assert!(!was_poisoned, "poisoned leader succeeded");
-            assert!(owner.poisoned().is_none(), "leader poisoned after Ok");
-            assert_eq!(positions.len(), expected_len);
-            if let Some(&last) = positions.last() {
-                assert_eq!(owner.last(), Some(last));
+            assert!(assigned.is_some(), "poisoned leader succeeded");
+            assert!(owner.poisoned().is_none());
+            assert!(owner.is_settled(), "successful call left leader unsettled");
+            assert_eq!(positions.len(), tags.len());
+            let last = positions
+                .last()
+                .copied()
+                .or_else(|| start.as_ref().map(Stored::pos))
+                .or(last_before);
+            assert_eq!(owner.last(), last);
+            assert_eq!(
+                owner.commit(),
+                last.unwrap().seq,
+                "settled commit watermark"
+            );
+            if let Some(marker) = &start {
+                let base_seq = owner.base().map_or(0, |b| b.0.seq);
+                if marker.entry.seq > base_seq {
+                    assert_eq!(
+                        owner.log().get((marker.entry.seq - base_seq - 1) as usize),
+                        Some(marker)
+                    );
+                }
             }
         }
-        Err(_) => {
-            assert!(
-                owner.poisoned().is_some(),
-                "failed append must poison leader"
-            );
+        Err(e) => {
+            // Only an already-settled confirm can miss a quorum without writing.
+            if !tags.is_empty() || !settled || !matches!(e, LeaderError::NoQuorum(_)) {
+                assert!(
+                    owner.poisoned().is_some(),
+                    "failed write or fence must poison leader"
+                );
+            }
             assert_eq!(
-                owner.log(),
-                committed_before,
-                "failed append did not truncate log() back to committed prefix"
+                owner.is_settled(),
+                settled,
+                "failed call changed settlement"
             );
-            assert_eq!(
-                owner.base(),
-                base_before,
-                "failed append mutated leader base()"
-            );
+            assert_eq!(owner.log(), log_before, "failed call changed adopted tail");
+            assert_eq!(owner.base(), base_before, "failed call changed base");
         }
+    }
+    Attempt {
+        tags: tags.to_vec(),
+        epoch,
+        start,
+        assigned,
+        started,
+        result,
     }
 }
 
 pub fn append(owner: &mut Leader, tag: i64, clock: &AtomicU64) -> Attempt {
-    // Compute the position before sending. A poisoned owner's subsequent calls
-    // return its cached error and never assign a position to the new tag.
-    let payload = turn(tag);
-    let was_poisoned = owner.poisoned().is_some();
-    let committed_before = owner.log().to_vec();
-    let base_before = owner.base();
-    let assigned = precompute_assigned(owner, std::slice::from_ref(&payload));
-    let started = tick(clock);
-    let result = owner.append(payload).map(|p| vec![p]);
-    check_owner_after_call(
-        owner,
-        was_poisoned,
-        &committed_before,
-        base_before,
-        1,
-        &result,
-    );
-    Attempt {
-        tags: vec![tag],
-        assigned,
-        started,
-        result,
-    }
+    record_call(owner, &[tag], clock, |o| {
+        o.append(turn(tag)).map(|p| vec![p])
+    })
 }
 
 pub fn append_batch(owner: &mut Leader, tags: &[i64], clock: &AtomicU64) -> Attempt {
-    let payloads: Vec<Payload> = tags.iter().map(|&t| turn(t)).collect();
-    let was_poisoned = owner.poisoned().is_some();
-    let committed_before = owner.log().to_vec();
-    let base_before = owner.base();
-    let assigned = precompute_assigned(owner, &payloads);
-    let started = tick(clock);
-    let result = owner.append_batch(payloads);
-    check_owner_after_call(
-        owner,
-        was_poisoned,
-        &committed_before,
-        base_before,
-        tags.len(),
-        &result,
-    );
-    Attempt {
-        tags: tags.to_vec(),
-        assigned,
-        started,
-        result,
-    }
+    record_call(owner, tags, clock, |o| {
+        o.append_batch(tags.iter().copied().map(turn).collect())
+    })
+}
+
+pub fn confirm(owner: &mut Leader, clock: &AtomicU64) -> Attempt {
+    record_call(owner, &[], clock, |o| o.confirm().map(|()| vec![]))
 }
 
 struct FailedBatch {
@@ -166,6 +161,9 @@ pub struct Oracle {
     /// must form a contiguous prefix at their assigned positions.
     failed_batches: Vec<FailedBatch>,
     observed: HashMap<(Seq, Epoch), Hash>,
+    // Only the newest successful seal can still settle. A higher seal can discard
+    // this entire tail, including minority-only writes from failed batches.
+    adopted: Vec<Stored>,
     pub recovered_epoch: Epoch,
 }
 
@@ -173,9 +171,9 @@ impl Oracle {
     pub fn attempt(&mut self, attempt: Attempt, fence_at_start: Epoch) {
         if let Some(entries) = &attempt.assigned {
             assert_eq!(attempt.tags.len(), entries.len());
-            for (&tag, (_, pos)) in attempt.tags.iter().zip(entries) {
+            for (&tag, stored) in attempt.tags.iter().zip(entries) {
                 assert!(
-                    self.assigned.insert(tag, *pos).is_none(),
+                    self.assigned.insert(tag, stored.pos()).is_none(),
                     "duplicate tag {tag}"
                 );
             }
@@ -190,6 +188,18 @@ impl Oracle {
 
         match attempt.result {
             Ok(positions) => {
+                assert!(
+                    attempt.epoch >= fence_at_start,
+                    "fenced epoch {} succeeded after recovery at {fence_at_start}",
+                    attempt.epoch
+                );
+                if let Some(marker) = attempt.start {
+                    assert_eq!(attempt.epoch, self.recovered_epoch);
+                    for stored in std::mem::take(&mut self.adopted) {
+                        self.commit(stored.pos(), Some(stored.entry));
+                    }
+                    self.commit(marker.pos(), Some(marker.entry));
+                }
                 let assigned_entries = attempt
                     .assigned
                     .expect("unpoisoned attempt must have assigned positions");
@@ -199,18 +209,12 @@ impl Oracle {
                     "acknowledged wrong batch length for tags {:?}",
                     attempt.tags
                 );
-                for (k, (&pos, (entry, assigned_pos))) in
-                    positions.iter().zip(assigned_entries).enumerate()
-                {
+                for (k, (&pos, stored)) in positions.iter().zip(assigned_entries).enumerate() {
                     let tag = attempt.tags[k];
                     assert_eq!(
-                        pos, assigned_pos,
+                        pos,
+                        stored.pos(),
                         "acknowledged wrong position at index {k} for tag {tag}"
-                    );
-                    assert!(
-                        pos.epoch >= fence_at_start,
-                        "fenced epoch {} acknowledged tag {tag} after recovery at {fence_at_start}",
-                        pos.epoch
                     );
                     if k > 0 {
                         assert_eq!(
@@ -224,7 +228,7 @@ impl Oracle {
                             "acknowledged batch changed epoch at index {k}"
                         );
                     }
-                    self.commit(pos, Some(entry));
+                    self.commit(pos, Some(stored.entry));
                 }
                 if !positions.is_empty() {
                     self.acked_batches.push(positions);
@@ -237,7 +241,7 @@ impl Oracle {
                     let entries: Vec<(i64, LogPos)> = attempt
                         .tags
                         .into_iter()
-                        .zip(assigned_entries.into_iter().map(|(_, pos)| pos))
+                        .zip(assigned_entries.iter().map(Stored::pos))
                         .collect();
                     if !entries.is_empty() {
                         self.failed_batches.push(FailedBatch { entries });
@@ -434,11 +438,17 @@ impl Oracle {
                 owner.epoch()
             );
         }
-        let last = owner.log().last().unwrap();
-        assert_eq!(last.entry.epoch, owner.epoch());
-        assert_eq!(last.entry.payload, Payload::EpochStart);
-        for s in owner.log() {
-            self.commit(s.pos(), Some(s.entry.clone()));
+        self.adopted.clear();
+        if owner.is_settled() {
+            let last = owner.log().last().unwrap();
+            assert_eq!(last.entry.epoch, owner.epoch());
+            assert_eq!(last.entry.payload, Payload::EpochStart);
+            for s in owner.log() {
+                self.commit(s.pos(), Some(s.entry.clone()));
+            }
+        } else {
+            assert!(owner.last().is_none_or(|p| p.epoch < owner.epoch()));
+            self.adopted.extend_from_slice(owner.log());
         }
         self.check_committed_ordering();
         self.check_failed_batches_in_committed();
@@ -451,18 +461,29 @@ impl Oracle {
     }
 
     pub fn check_recovered_image(&mut self, owner: &mut Leader) {
-        let mut img = owner.take_base_image().unwrap_or_default();
-        for s in owner.log() {
+        let base_image = owner.take_base_image();
+        if let Some((pos, turns, due)) = owner.base() {
+            // Simulation replicas compact only through an explicit commit watermark.
+            self.check_base_meta(pos, turns, due, Some(base_image.as_deref().unwrap()));
+        } else {
+            assert!(base_image.is_none());
+        }
+        let mut img = base_image.unwrap_or_default();
+        let last_committed = self.committed.last_key_value().map_or(0, |(&seq, _)| seq);
+        for s in owner
+            .log()
+            .iter()
+            .take_while(|s| s.entry.seq <= last_committed)
+        {
             if let Payload::Turn { delta, .. } = &s.entry.payload {
                 apply_delta(&mut img, delta).unwrap();
             }
         }
-        let last_seq = owner.last().unwrap().seq;
-        let (_, _, expected_img) = self.expected_prefix_stats(last_seq);
+        let (_, _, expected_img) = self.expected_prefix_stats(last_committed);
         assert_eq!(
             img,
             *expected_img,
-            "recovered materialized image mismatch at epoch {} seq {last_seq}",
+            "recovered committed image at epoch {}",
             owner.epoch()
         );
     }

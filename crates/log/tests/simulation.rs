@@ -13,25 +13,21 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use network::{Cluster, Mode, Rng};
-use oracle::{append, append_batch, tick, turn, Attempt, Oracle};
+use oracle::{append, append_batch, confirm, tick, turn, Attempt, Oracle};
 use regional_log::{quorum, Leader, LeaderError, Payload, Stored};
 
 const TIMEOUT: Duration = Duration::from_millis(200);
 const ROUNDS: usize = 40;
 const COMPACTION_ROUNDS: usize = 60;
 
-/// Wait until every replica holds exactly the turns `tags` (stragglers from a
-/// majority-acknowledged append can still be in flight).
-fn settle(cluster: &Cluster, tags: &[i64]) {
+/// Wait for stragglers before partitioning an initially synchronized cluster.
+fn settle(cluster: &Cluster, log: &[Stored]) {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while cluster
-        .nodes
-        .iter()
-        .any(|n| turn_tags(&n.entries(&cluster.key)) != tags)
-    {
+    while cluster.nodes.iter().any(|n| n.entries(&cluster.key) != log) {
         assert!(
             std::time::Instant::now() < deadline,
-            "replicas did not settle on {tags:?}"
+            "replicas did not settle at {:?}",
+            log.last().map(Stored::pos)
         );
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -39,6 +35,18 @@ fn settle(cluster: &Cluster, tags: &[i64]) {
 
 fn recover(cluster: &Cluster, epoch: u64) -> Result<Leader, LeaderError> {
     Leader::recover_with(&cluster.key, epoch, cluster.replicas(), TIMEOUT)
+}
+
+fn recover_owner(cluster: &Cluster, epoch: u64, lazy: bool) -> Result<Leader, LeaderError> {
+    let result = if lazy {
+        Leader::recover_lazy(&cluster.key, epoch, cluster.replicas(), TIMEOUT)
+    } else {
+        recover(cluster, epoch)
+    };
+    if let Ok(owner) = &result {
+        assert_eq!(owner.is_settled(), !lazy);
+    }
+    result
 }
 
 fn install(
@@ -124,7 +132,7 @@ fn run_scenario(seed: u64, compaction: bool) {
     let mut oracle = Oracle::default();
     let mut epoch = 1;
     let mut next_tag = 1i64;
-    let mut first_owner = recover(&cluster, epoch).unwrap();
+    let mut first_owner = recover_owner(&cluster, epoch, rng.pick(2) == 0).unwrap();
     oracle.recovered(&first_owner);
     if let Some(w) = retain_window {
         oracle.check_recovered_image(&mut first_owner);
@@ -146,7 +154,7 @@ fn run_scenario(seed: u64, compaction: bool) {
             0..=2 => {
                 epoch += 1;
                 install(
-                    recover(&cluster, epoch),
+                    recover_owner(&cluster, epoch, rng.pick(2) == 0),
                     &mut owners,
                     &mut oracle,
                     retain_window,
@@ -165,7 +173,7 @@ fn run_scenario(seed: u64, compaction: bool) {
                         run_append(owner, &tags, &clock)
                     });
                     barrier.wait();
-                    let recovery = recover(&cluster, epoch);
+                    let recovery = recover_owner(&cluster, epoch, rng.pick(2) == 0);
                     let completed = tick(&clock);
                     (pending.join().unwrap(), recovery, completed)
                 });
@@ -208,6 +216,7 @@ fn run_scenario(seed: u64, compaction: bool) {
                 };
                 cluster.nodes[rng.pick(n)].set_mode(mode);
             }
+            8 => oracle.attempt(confirm(&mut owners[i], &clock), fence),
             _ => {
                 let count = pick_append_count(&mut rng, retain_window);
                 let tags = alloc_tags(&mut next_tag, count);
@@ -228,7 +237,7 @@ fn run_scenario(seed: u64, compaction: bool) {
         }
     };
     majority_only(0);
-    let mut owner = recover(&cluster, epoch + 1).unwrap();
+    let mut owner = recover_owner(&cluster, epoch + 1, rng.pick(2) == 0).unwrap();
     oracle.recovered(&owner);
     if let Some(w) = retain_window {
         oracle.check_recovered_image(&mut owner);
@@ -416,7 +425,7 @@ fn failed_batch_partial_prefix_recovers_consistently() {
         oracle.attempt(base, 1);
         // The append returned at a majority. Let the third replica's copy land
         // before injecting faults, so the expected replica states hold.
-        settle(&cluster, &[1]);
+        settle(&cluster, owner1.log());
 
         cluster.nodes[0].set_mode(Mode::PartialPrefix(2));
         cluster.nodes[1].set_mode(Mode::PartialPrefix(2));
@@ -474,6 +483,7 @@ fn failed_batch_partial_prefix_recovers_consistently() {
         let base = append(&mut owner1, 1, &clock);
         base.result.as_ref().unwrap();
         oracle.attempt(base, 1);
+        settle(&cluster, owner1.log());
 
         cluster.nodes[0].set_mode(Mode::PartialPrefix(2));
         cluster.nodes[1].set_mode(Mode::DropRequest);
@@ -604,6 +614,7 @@ fn batch_to_replica_needing_install_first() {
     oracle.check_recovered_image(&mut owner1);
     owner1.set_retain_window(4);
 
+    settle(&cluster, owner1.log());
     // Partition node 2 at seq 1 while committing 3 batches on {0, 1} so both
     // replicas compact and the leader's base advances well past seq 1.
     cluster.nodes[2].set_mode(Mode::DropRequest);
@@ -653,4 +664,196 @@ fn batch_to_replica_needing_install_first() {
     oracle.check_recovered_image(&mut owner2);
     assert_eq!(owner2.last().unwrap().seq, 19);
     oracle.replicas(&cluster);
+}
+
+#[test]
+fn racing_lazy_owners_fence_the_earlier_owner_before_settlement() {
+    for confirm_first in [true, false] {
+        let cluster = Cluster::new(format!("lazy-race-{confirm_first}"), 3, &mut Rng(5));
+        cluster.nodes[2].set_mode(Mode::DropRequest);
+        let clock = AtomicU64::new(0);
+        let mut oracle = Oracle::default();
+        let mut initial = recover(&cluster, 1).unwrap();
+        oracle.recovered(&initial);
+        let ack = append(&mut initial, 1, &clock);
+        ack.result.as_ref().unwrap();
+        oracle.attempt(ack, 1);
+        cluster.nodes[1].set_mode(Mode::DropRequest);
+        let minority = append(&mut initial, 7, &clock);
+        assert!(matches!(minority.result, Err(LeaderError::NoQuorum(_))));
+        oracle.attempt(minority, 1);
+        cluster.nodes[1].set_mode(Mode::Healthy);
+
+        // Epoch 2 seals {0, 1}, including the minority turn on 0. While its
+        // replies are in flight, epoch 3 seals {1, 2} and misses that turn.
+        let pauses = [0, 1].map(|i| cluster.nodes[i].pause_next_seal_reply());
+        let (mut earlier, mut later) = thread::scope(|s| {
+            let pending = s.spawn(|| {
+                Leader::recover_lazy(&cluster.key, 2, cluster.replicas(), Duration::from_secs(5))
+            });
+            for (sealed, _) in &pauses {
+                sealed.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            cluster.nodes[0].set_mode(Mode::DropRequest);
+            cluster.nodes[2].set_mode(Mode::Healthy);
+            let later = recover_owner(&cluster, 3, true).unwrap();
+            cluster.nodes[0].set_mode(Mode::Healthy);
+            for (_, resume) in pauses {
+                resume.send(()).unwrap();
+            }
+            (pending.join().unwrap().unwrap(), later)
+        });
+        oracle.recovered(&earlier);
+        assert_eq!(turn_tags(earlier.log()), [1, 7]);
+        oracle.recovered(&later);
+        assert_eq!(turn_tags(later.log()), [1]);
+        let stale = if confirm_first {
+            confirm(&mut earlier, &clock)
+        } else {
+            append(&mut earlier, 8, &clock)
+        };
+        assert!(matches!(
+            stale.result,
+            Err(LeaderError::Fenced { promised: 3 })
+        ));
+        oracle.attempt(stale, 3);
+        assert!(!earlier.is_settled());
+        let winner = confirm(&mut later, &clock);
+        winner.result.as_ref().unwrap();
+        oracle.attempt(winner, 3);
+        let next = recover(&cluster, 4).unwrap();
+        oracle.recovered(&next);
+        assert_eq!(turn_tags(next.log()), [1]);
+        oracle.replicas(&cluster);
+    }
+}
+
+#[test]
+fn eager_recovery_adopts_the_partial_first_batch_of_a_lazy_owner() {
+    let cluster = Cluster::new("partial-lazy".into(), 3, &mut Rng(6));
+    let clock = AtomicU64::new(0);
+    let mut oracle = Oracle::default();
+    let mut lazy = recover_owner(&cluster, 1, true).unwrap();
+    oracle.recovered(&lazy);
+    cluster.nodes[0].set_mode(Mode::PartialPrefix(2));
+    cluster.nodes[1].set_mode(Mode::PartialPrefix(2));
+    cluster.nodes[2].set_mode(Mode::DropRequest);
+    let partial = append_batch(&mut lazy, &[10, 11, 12], &clock);
+    assert!(matches!(partial.result, Err(LeaderError::NoQuorum(_))));
+    oracle.attempt(partial, 1);
+    assert!(!lazy.is_settled());
+    assert!(lazy.log().is_empty());
+    let prefix = cluster.nodes[0].entries(&cluster.key);
+    assert_eq!(prefix.len(), 2);
+    assert_eq!(prefix[0].entry.payload, Payload::EpochStart);
+    assert_eq!(prefix[1].entry.payload, turn(10));
+    assert_eq!(cluster.nodes[1].entries(&cluster.key), prefix);
+    assert!(cluster.nodes[2].entries(&cluster.key).is_empty());
+    drop(lazy);
+
+    cluster.set_mode(Mode::Healthy);
+    cluster.nodes[0].set_mode(Mode::DropRequest);
+    let eager = recover(&cluster, 2).unwrap();
+    oracle.recovered(&eager);
+    assert_eq!(eager.log()[..2], prefix);
+    assert_eq!(eager.log().len(), 3);
+    oracle.replicas(&cluster);
+}
+
+#[test]
+fn settling_a_lazy_owner_preserves_its_adopted_minority_turn() {
+    for operation in ["append", "batch", "confirm"] {
+        let cluster = Cluster::new(format!("adopted-{operation}"), 3, &mut Rng(7));
+        let clock = AtomicU64::new(0);
+        let mut oracle = Oracle::default();
+        let mut initial = recover_owner(&cluster, 1, true).unwrap();
+        oracle.recovered(&initial);
+        cluster.nodes[1].set_mode(Mode::DropRequest);
+        cluster.nodes[2].set_mode(Mode::DropRequest);
+        let minority = append(&mut initial, 10, &clock);
+        assert!(matches!(minority.result, Err(LeaderError::NoQuorum(_))));
+        oracle.attempt(minority, 1);
+
+        cluster.nodes[1].set_mode(Mode::Healthy);
+        let mut lazy = recover_owner(&cluster, 2, true).unwrap();
+        oracle.recovered(&lazy);
+        assert_eq!(turn_tags(lazy.log()), [10]);
+        let settled = match operation {
+            "append" => append(&mut lazy, 11, &clock),
+            "batch" => append_batch(&mut lazy, &[11, 12], &clock),
+            "confirm" => confirm(&mut lazy, &clock),
+            _ => unreachable!(),
+        };
+        settled.result.as_ref().unwrap();
+        oracle.attempt(settled, 2);
+        let committed = lazy.log().to_vec();
+        cluster.nodes[0].set_mode(Mode::DropRequest);
+        cluster.nodes[2].set_mode(Mode::Healthy);
+        let next = recover_owner(&cluster, 3, true).unwrap();
+        oracle.recovered(&next);
+        assert_eq!(next.log(), committed);
+        oracle.replicas(&cluster);
+    }
+}
+
+#[test]
+fn lazy_recovery_retries_when_its_source_compacts_after_seal() {
+    // A single source prevents fallback to an unaffected replica.
+    let cluster = Cluster::with_fixed_compaction("seal-read".into(), 1, 3, 0, &mut Rng(8));
+    let clock = AtomicU64::new(0);
+    let mut oracle = Oracle::default();
+    let mut initial = recover(&cluster, 1).unwrap();
+    oracle.recovered(&initial);
+    let first = append(&mut initial, 10, &clock);
+    first.result.as_ref().unwrap();
+    oracle.attempt(first, 1);
+    let (sealed, resume) = cluster.nodes[0].pause_next_seal_reply();
+    thread::scope(|scope| {
+        let pending = scope.spawn(|| {
+            Leader::recover_lazy(&cluster.key, 2, cluster.replicas(), Duration::from_secs(5))
+        });
+        sealed.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(cluster.nodes[0].snapshot(&cluster.key).0.is_none());
+        let mut intervening = recover(&cluster, 3).unwrap();
+        oracle.recovered(&intervening);
+        let next = append(&mut intervening, 11, &clock);
+        next.result.as_ref().unwrap();
+        oracle.attempt(next, 3);
+        assert_eq!(
+            cluster.nodes[0].snapshot(&cluster.key).0.unwrap().pos.seq,
+            3
+        );
+        resume.send(()).unwrap();
+        let result = pending.join().unwrap();
+        assert!(
+            matches!(result, Err(LeaderError::NoQuorum(ref m)) if m == "replica compacted during recovery"),
+            "{:?}",
+            result.err()
+        );
+    });
+
+    let mut retry = recover_owner(&cluster, 4, true).unwrap();
+    oracle.recovered(&retry);
+    assert_eq!(retry.base().unwrap().0.seq, 3);
+    assert_eq!(turn_tags(retry.log()), [11]);
+    oracle.check_recovered_image(&mut retry);
+    let settled = confirm(&mut retry, &clock);
+    settled.result.as_ref().unwrap();
+    oracle.attempt(settled, 4);
+    oracle.replicas(&cluster);
+}
+
+#[test]
+fn lazy_confirm_advances_commit_to_epoch_start() {
+    for empty_batch in [false, true] {
+        let cluster = Cluster::new(format!("lazy-confirm-commit-{empty_batch}"), 3, &mut Rng(9));
+        let mut owner = recover_owner(&cluster, 1, true).unwrap();
+        if empty_batch {
+            assert!(owner.append_batch(Vec::new()).unwrap().is_empty());
+        } else {
+            owner.confirm().unwrap();
+        }
+        assert!(owner.is_settled());
+        assert_eq!(owner.commit(), owner.last().unwrap().seq);
+    }
 }
