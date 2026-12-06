@@ -83,6 +83,9 @@ pub struct Leader {
     /// in FIFO order and cannot overtake earlier in-flight appends.
     lane: u64,
     poisoned: Option<LeaderError>,
+    /// Recovered lazily: `EpochStart` is not yet committed, so inherited
+    /// entries in `log()` may be uncommitted. The next append carries it.
+    pending_start: bool,
 }
 
 impl fmt::Debug for Leader {
@@ -136,6 +139,43 @@ impl Leader {
         timeout: Duration,
         dispatcher: Arc<Dispatcher>,
     ) -> Result<Leader, LeaderError> {
+        Self::recover_inner(key, epoch, replicas, timeout, dispatcher, false)
+    }
+
+    /// Recovery that defers `EpochStart`: seal a majority and adopt the most
+    /// up-to-date log, but commit `EpochStart` with the next append (or the
+    /// next `confirm`) instead of in its own round.
+    ///
+    /// Until then `log()` and `base()` may include inherited entries that are
+    /// not yet committed. Use the state only for work whose outcome is
+    /// published through this leader, such as staging a turn whose reply waits
+    /// for its own append. Anything that exposes state without appending,
+    /// like a read or an existing receipt, must call `confirm()` first.
+    /// `is_settled()` reports whether that is still needed.
+    pub fn recover_lazy(
+        key: &str,
+        epoch: Epoch,
+        replicas: Vec<Arc<dyn Replica>>,
+        timeout: Duration,
+    ) -> Result<Leader, LeaderError> {
+        Self::recover_inner(
+            key,
+            epoch,
+            replicas,
+            timeout,
+            Arc::clone(Dispatcher::global()),
+            true,
+        )
+    }
+
+    fn recover_inner(
+        key: &str,
+        epoch: Epoch,
+        replicas: Vec<Arc<dyn Replica>>,
+        timeout: Duration,
+        dispatcher: Arc<Dispatcher>,
+        lazy: bool,
+    ) -> Result<Leader, LeaderError> {
         if replicas.is_empty() {
             return Err(LeaderError::Corrupt("no replicas configured".into()));
         }
@@ -154,6 +194,7 @@ impl Leader {
         }
         drop(tx);
         let mut sealed: Vec<(usize, Option<LogPos>)> = Vec::new();
+        let mut sealed_bases: Vec<(usize, Option<LogPos>)> = Vec::new();
         let mut answered = 0;
         while sealed.len() < need && answered < n {
             let Some((i, res)) = recv_until(&rx, deadline) else {
@@ -161,7 +202,10 @@ impl Leader {
             };
             answered += 1;
             match res {
-                Ok(SealReply::Sealed { last, .. }) => sealed.push((i, last)),
+                Ok(SealReply::Sealed { last, base, .. }) => {
+                    sealed.push((i, last));
+                    sealed_bases.push((i, base));
+                }
                 Ok(SealReply::Fenced { promised }) => return Err(LeaderError::Fenced { promised }),
                 Err(ReplicaError::Invalid(m)) => return Err(LeaderError::Corrupt(m)),
                 Err(ReplicaError::Unavailable(_)) => {}
@@ -195,7 +239,18 @@ impl Leader {
                     .collect();
                 let mut fetched = Err(LeaderError::NoQuorum("no source".into()));
                 for i in sources {
-                    fetched = fetch_state_until(&dispatcher, &replicas[i], &key, target, deadline);
+                    let has_base = sealed_bases
+                        .iter()
+                        .find(|(j, _)| *j == i)
+                        .is_none_or(|(_, b)| b.is_some());
+                    fetched = fetch_state_until(
+                        &dispatcher,
+                        &replicas[i],
+                        &key,
+                        target,
+                        deadline,
+                        has_base,
+                    );
                     if fetched.is_ok() {
                         break;
                     }
@@ -231,6 +286,7 @@ impl Leader {
             dispatcher,
             lane,
             poisoned: None,
+            pending_start: lazy,
         };
         for (i, last) in &sealed {
             leader.matched[*i] = match last {
@@ -241,16 +297,25 @@ impl Leader {
         }
         // The whole recovery shares the caller's deadline. Do not trim the
         // tail before returning so `take_base_image()` and `log()` match.
-        leader.timeout = deadline
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(1));
-        leader.append_batch_inner(vec![Payload::EpochStart], false)?;
-        leader.timeout = timeout;
+        if !lazy {
+            leader.timeout = deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1));
+            leader.append_batch_inner(vec![Payload::EpochStart], false)?;
+            leader.timeout = timeout;
+        }
         Ok(leader)
     }
 
     pub fn key(&self) -> &str {
         &self.key
+    }
+
+    /// Whether this epoch's `EpochStart` is committed, so `log()` holds only
+    /// committed entries. False only after `recover_lazy` until the first
+    /// successful append or `confirm`.
+    pub fn is_settled(&self) -> bool {
+        !self.pending_start
     }
 
     pub fn epoch(&self) -> Epoch {
@@ -320,6 +385,12 @@ impl Leader {
     pub fn confirm(&mut self) -> Result<(), LeaderError> {
         if let Some(e) = &self.poisoned {
             return Err(e.clone());
+        }
+        if self.pending_start {
+            // Committing `EpochStart` settles the inherited entries, and a
+            // majority accepting an append under this epoch is also proof
+            // that no newer owner has sealed a majority.
+            return self.append_batch_inner(Vec::new(), true).map(|_| ());
         }
         let n = self.replicas.len();
         let need = quorum(n);
@@ -392,13 +463,24 @@ impl Leader {
         if let Some(e) = &self.poisoned {
             return Err(e.clone());
         }
-        if payloads.is_empty() {
+        if payloads.is_empty() && !self.pending_start {
             return Ok(Vec::new());
+        }
+        let start = self.pending_start;
+        let mut payloads = payloads;
+        if start {
+            payloads.insert(0, Payload::EpochStart);
         }
         let committed_tail_len = self.log.len();
         let result = self.replicate(payloads);
         match result {
-            Ok(positions) => {
+            Ok(mut positions) => {
+                if start {
+                    // Committing this epoch's start commits every entry it
+                    // inherited.
+                    self.pending_start = false;
+                    positions.remove(0);
+                }
                 if let Some(last) = positions.last() {
                     self.commit = last.seq;
                 }
@@ -789,10 +871,13 @@ fn fetch_state_until(
     key: &str,
     target: LogPos,
     deadline: Instant,
+    has_base: bool,
 ) -> Result<(Option<Base>, Vec<Stored>), LeaderError> {
     let (tx, rx) = mpsc::channel();
     let key = key.to_string();
-    dispatcher.submit(replica, 0, &tx, move |r| Ok(fetch_state(r, &key, target)));
+    dispatcher.submit(replica, 0, &tx, move |r| {
+        Ok(fetch_state(r, &key, target, has_base))
+    });
     match recv_until(&rx, deadline) {
         Some((_, Ok(result))) => result,
         Some((_, Err(e))) => Err(LeaderError::NoQuorum(format!("read: {e}"))),
@@ -800,15 +885,24 @@ fn fetch_state_until(
     }
 }
 
+/// Read a replica's base (if its seal reply reported one) and its tail
+/// through `target`. Skipping `base()` when the seal reported none saves a
+/// round trip; if the replica compacts in between, the tail read reports
+/// "compacted" and recovery retries.
 fn fetch_state(
     replica: &dyn Replica,
     key: &str,
     target: LogPos,
+    has_base: bool,
 ) -> Result<(Option<Base>, Vec<Stored>), LeaderError> {
-    let base = replica.base(key).map_err(|e| match e {
-        ReplicaError::Unavailable(m) => LeaderError::NoQuorum(format!("base: {m}")),
-        ReplicaError::Invalid(m) => LeaderError::Corrupt(format!("base: {m}")),
-    })?;
+    let base = if has_base {
+        replica.base(key).map_err(|e| match e {
+            ReplicaError::Unavailable(m) => LeaderError::NoQuorum(format!("base: {m}")),
+            ReplicaError::Invalid(m) => LeaderError::Corrupt(format!("base: {m}")),
+        })?
+    } else {
+        None
+    };
     if let Some(b) = &base {
         b.verify()
             .map_err(|e| LeaderError::Corrupt(format!("base verify: {e}")))?;
@@ -1191,7 +1285,7 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            fetch_state(&racing, "k", target),
+            fetch_state(&racing, "k", target, true),
             Err(LeaderError::NoQuorum(_))
         ));
     }
@@ -1276,6 +1370,62 @@ mod tests {
         assert!(a.append_batch(vec![turn(2), turn(3)]).is_err());
         assert_eq!(turn_tags(a.log()), vec![1]);
         assert!(a.append_batch(Vec::new()).is_err(), "poisoned");
+    }
+
+    #[test]
+    fn lazy_recovery_commits_epoch_start_with_the_first_append() {
+        let (mem, reps) = cluster(3);
+        let mut a = Leader::recover("k", 1, reps.clone()).unwrap();
+        a.append(turn(1)).unwrap();
+        drop(a);
+        let mut b = Leader::recover_lazy("k", 2, reps.clone(), Duration::from_secs(5)).unwrap();
+        assert!(!b.is_settled());
+        // Nothing was written for the takeover itself.
+        assert!(mem.iter().all(|m| m.entries("k").len() == 2));
+        let pos = b.append_batch(vec![turn(2), turn(3)]).unwrap();
+        assert!(b.is_settled());
+        assert_eq!(pos.len(), 2, "one position per payload, not for EpochStart");
+        let tail = mem[0].entries("k");
+        assert!(matches!(tail[2].entry.payload, Payload::EpochStart));
+        assert_eq!(tail[2].entry.epoch, 2);
+        assert_eq!(pos[0].seq, 4);
+        let c = Leader::recover("k", 3, reps).unwrap();
+        assert_eq!(turn_tags(c.log()), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn lazy_recovery_does_not_commit_an_adopted_minority_entry() {
+        let (mem, reps) = cluster(3);
+        let mut a = Leader::recover("k", 1, reps.clone()).unwrap();
+        mem[1].set_down(true);
+        mem[2].set_down(true);
+        assert!(a.append(turn(7)).is_err(), "turn 7 only on replica 0");
+        mem[1].set_down(false);
+        // The lazy owner seals {0, 1} and adopts turn 7, but writes nothing.
+        let b = Leader::recover_lazy("k", 2, reps.clone(), Duration::from_secs(5)).unwrap();
+        assert_eq!(turn_tags(b.log()), vec![7]);
+        assert!(!b.is_settled());
+        drop(b);
+        // A later owner that never sees replica 0 legitimately loses it.
+        mem[0].set_down(true);
+        mem[2].set_down(false);
+        let c = Leader::recover("k", 3, reps).unwrap();
+        assert_eq!(turn_tags(c.log()), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn confirm_settles_a_lazy_leader_and_detects_fencing() {
+        let (_mem, reps) = cluster(3);
+        let mut a = Leader::recover_lazy("k", 1, reps.clone(), Duration::from_secs(5)).unwrap();
+        a.confirm().unwrap();
+        assert!(a.is_settled());
+        let mut b = Leader::recover_lazy("k", 2, reps.clone(), Duration::from_secs(5)).unwrap();
+        let _c = Leader::recover("k", 3, reps).unwrap();
+        assert!(matches!(
+            b.confirm(),
+            Err(LeaderError::Fenced { promised: 3 })
+        ));
+        assert!(matches!(b.append(turn(1)), Err(LeaderError::Fenced { .. })));
     }
 
     #[test]
