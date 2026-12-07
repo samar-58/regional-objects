@@ -87,6 +87,7 @@ impl<R: Replica> Replica for ToggleReplica<R> {
 /// blocking `HttpReplica` clients run safely on OS threads.
 struct TestServer {
     addr: SocketAddr,
+    replica: Arc<SqliteReplica>,
     shutdown: Option<oneshot::Sender<()>>,
     done: Option<std::sync::mpsc::Receiver<()>>,
 }
@@ -105,6 +106,7 @@ impl TestServer {
     ) -> Self {
         let replica =
             Arc::new(SqliteReplica::open_with(db_path, cfg).expect("open sqlite replica"));
+        let served = Arc::clone(&replica);
         let token = token.to_owned();
         let (addr_tx, addr_rx) = std::sync::mpsc::channel();
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -114,7 +116,7 @@ impl TestServer {
             let listener = TcpListener::bind(bind_addr).await.expect("bind listener");
             let local_addr = listener.local_addr().expect("local addr");
             let _ = addr_tx.send(local_addr);
-            server::serve(listener, replica, &token, async move {
+            server::serve(listener, served, &token, async move {
                 let _ = shutdown_rx.await;
             })
             .await
@@ -127,6 +129,7 @@ impl TestServer {
             .expect("server started");
         Self {
             addr,
+            replica,
             shutdown: Some(shutdown_tx),
             done: Some(done_rx),
         }
@@ -144,6 +147,60 @@ impl TestServer {
             rx.recv_timeout(Duration::from_secs(5))
                 .expect("server stopped cleanly");
         }
+    }
+}
+
+/// Compaction folds run in the background, so a base lands shortly after the
+/// append that crossed the threshold. This wrapper waits for every triggered
+/// compaction after each append and install, so assertions written for
+/// synchronous compaction (as in `MemReplica`) hold for `SqliteReplica` too.
+struct Synced {
+    inner: Arc<dyn Replica>,
+    store: Arc<SqliteReplica>,
+}
+
+impl Synced {
+    fn direct(store: SqliteReplica) -> Self {
+        let store = Arc::new(store);
+        Self {
+            inner: store.clone(),
+            store,
+        }
+    }
+
+    fn http(client: HttpReplica, srv: &TestServer) -> Self {
+        Self {
+            inner: Arc::new(client),
+            store: Arc::clone(&srv.replica),
+        }
+    }
+}
+
+impl Replica for Synced {
+    fn seal(&self, key: &str, epoch: Epoch) -> Result<SealReply, ReplicaError> {
+        self.inner.seal(key, epoch)
+    }
+    fn append(&self, key: &str, req: &AppendRequest) -> Result<AppendReply, ReplicaError> {
+        let reply = self.inner.append(key, req);
+        self.store.wait_for_compactions();
+        reply
+    }
+    fn install(&self, key: &str, req: &InstallRequest) -> Result<InstallReply, ReplicaError> {
+        let reply = self.inner.install(key, req);
+        self.store.wait_for_compactions();
+        reply
+    }
+    fn read(&self, key: &str, from: Seq, max: usize) -> Result<Vec<Stored>, ReplicaError> {
+        self.inner.read(key, from, max)
+    }
+    fn base(&self, key: &str) -> Result<Option<Base>, ReplicaError> {
+        self.inner.base(key)
+    }
+    fn due(&self, now: i64, limit: usize) -> Result<Vec<(String, i64)>, ReplicaError> {
+        self.inner.due(now, limit)
+    }
+    fn hints(&self, keys: &[String]) -> Result<Vec<Option<KeyHint>>, ReplicaError> {
+        self.inner.hints(keys)
     }
 }
 
@@ -1733,7 +1790,9 @@ fn sqlite_base_and_install_conformance() {
             compact_bytes: cb,
             ..SqliteConfig::default()
         };
-        SqliteReplica::open_with(dir.path().join(format!("{name}.sqlite")), cfg).unwrap()
+        Synced::direct(
+            SqliteReplica::open_with(dir.path().join(format!("{name}.sqlite")), cfg).unwrap(),
+        )
     });
 }
 
@@ -1756,7 +1815,7 @@ fn http_base_and_install_conformance() {
             TEST_TOKEN,
             cfg,
         );
-        let client = HttpReplica::new(&srv.url(), TEST_TOKEN).unwrap();
+        let client = Synced::http(HttpReplica::new(&srv.url(), TEST_TOKEN).unwrap(), &srv);
         servers_ref.borrow_mut().push(srv);
         client
     });
@@ -1801,11 +1860,11 @@ fn sqlite_compaction_and_install_survive_reopen_and_rollback_atomically() {
                 .unwrap(),
             AppendReply::Ok { matched: 6 }
         );
+        r.wait_for_compactions();
         assert_eq!(r.base("k").unwrap().unwrap().pos, stored[4].pos());
         assert_eq!(r.read("k", 6, 10).unwrap(), vec![stored[5].clone()]);
 
-        // Inject trigger on `bases` UPDATE so appending 7..=10 with commit=9
-        // fails during compaction and rolls back BOTH the append and compaction!
+        // Inject a trigger on `bases` UPDATE so the next compaction fails.
         let admin = rusqlite::Connection::open(&db_path).unwrap();
         admin
             .execute_batch(
@@ -1814,51 +1873,58 @@ fn sqlite_compaction_and_install_survive_reopen_and_rollback_atomically() {
                  BEGIN SELECT RAISE(ABORT, 'injected compact failure'); END;",
             )
             .unwrap();
-        let err = r.append(
-            "k",
-            &append_req_commit(2, Some(&stored[5]), entries[6..].to_vec(), 9),
+        // The append (and its new promise) commits; compaction is separate.
+        assert_eq!(
+            r.append(
+                "k",
+                &append_req_commit(2, Some(&stored[5]), entries[6..].to_vec(), 9),
+            )
+            .unwrap(),
+            AppendReply::Ok { matched: 10 }
         );
-        assert!(matches!(err, Err(ReplicaError::Unavailable(_))));
+        r.wait_for_compactions();
+        assert!(r.stats().compactions_discarded >= 1);
         admin
             .execute_batch("DROP TRIGGER fail_base_update;")
             .unwrap();
 
-        // Both promise=2, entries 7..=10, and compaction were rolled back.
+        // The failed compaction rolled back completely: old base, full tail.
         assert_eq!(r.base("k").unwrap().unwrap().pos, stored[4].pos());
-        assert_eq!(r.read("k", 6, 10).unwrap(), vec![stored[5].clone()]);
+        assert_eq!(r.read("k", 6, 10).unwrap(), stored[5..10].to_vec());
         assert_eq!(
-            r.seal("k", 1).unwrap(),
+            r.seal("k", 2).unwrap(),
             SealReply::Sealed {
-                promised: 1,
-                last: Some(stored[5].pos()),
+                promised: 2,
+                last: Some(stored[9].pos()),
                 base: Some(stored[4].pos()),
             }
         );
     }
 
-    // Reopen from disk and verify base + tail + hints + due survive, and further
-    // appends compact cleanly across reopen.
+    // Reopen from disk and verify base + tail + hints + due survive, and the
+    // next threshold crossing retries the compaction cleanly.
     let reopened = SqliteReplica::open_with(&db_path, cfg).unwrap();
     let b1 = reopened.base("k").unwrap().expect("base survived reopen");
     assert_eq!(b1.pos, stored[4].pos());
     assert_eq!(b1.image, materialize(&entries[..5]).unwrap());
-    assert_eq!(reopened.read("k", 6, 10).unwrap(), vec![stored[5].clone()]);
+    assert_eq!(reopened.read("k", 6, 10).unwrap(), stored[5..10].to_vec());
     assert_eq!(
         reopened.read("k", 5, 10),
         Err(ReplicaError::Invalid("compacted".into()))
     );
-    assert_eq!(reopened.due(100, 10).unwrap(), vec![("k".into(), 60)]);
+    assert_eq!(reopened.due(200, 10).unwrap(), vec![("k".into(), 100)]);
 
-    // Now append 7..=10 with commit=9 -> compacts 6..=9 into base!
+    // A duplicate of 7..=10 with commit=9 changes nothing but compacts 6..=9.
     assert_eq!(
         reopened
             .append(
                 "k",
-                &append_req_commit(1, Some(&stored[5]), entries[6..].to_vec(), 9)
+                &append_req_commit(2, Some(&stored[5]), entries[6..].to_vec(), 9)
             )
             .unwrap(),
         AppendReply::Ok { matched: 10 }
     );
+    reopened.wait_for_compactions();
     let b2 = reopened.base("k").unwrap().expect("second compaction");
     assert_eq!(b2.pos, stored[8].pos());
     assert_eq!(b2.turns, 8);

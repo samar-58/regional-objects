@@ -7,4 +7,4 @@ pub mod sqlite;
 pub mod wire;
 
 pub use client::HttpReplica;
-pub use sqlite::{SqliteConfig, SqliteReplica};
+pub use sqlite::{SqliteConfig, SqliteReplica, WriterStats};

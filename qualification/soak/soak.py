@@ -133,8 +133,12 @@ def base_positions(directory, keys):
             for key in keys:
                 full = "approval/a/" + key
                 base = db.execute("SELECT seq FROM bases WHERE key=?", (full,)).fetchone()
-                tail, = db.execute("SELECT count(*) FROM entries WHERE key=?", (full,)).fetchone()
-                row[key] = {"base_seq": base[0] if base else 0, "tail_entries": tail}
+                base_seq = base[0] if base else 0
+                tail, = db.execute(
+                    "SELECT count(*) FROM entries WHERE key=? AND seq > ?",
+                    (full, base_seq),
+                ).fetchone()
+                row[key] = {"base_seq": base_seq, "tail_entries": tail}
             result.append(row)
     return result
 
