@@ -54,6 +54,25 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// Run one of the runtime's fixed statements through the connection's
+/// prepared-statement cache. The hot owner path keeps each object's
+/// connection open across turns, so the runtime's own SQL is parsed once per
+/// connection instead of on every turn. On a per-turn connection (v1) the
+/// cache simply dies with the connection.
+fn exec<P: rusqlite::Params>(conn: &Connection, sql: &str, params: P) -> rusqlite::Result<usize> {
+    conn.prepare_cached(sql)?.execute(params)
+}
+
+/// As [`exec`], for a statement returning one row.
+fn row<T, P: rusqlite::Params>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+    f: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    conn.prepare_cached(sql)?.query_row(params, f)
+}
+
 pub(crate) fn open_local(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
     // Rollback journal so a closed file is a complete snapshot. The local
@@ -96,14 +115,14 @@ pub(crate) fn remove(path: &Path) {
 
 /// Verify a restored snapshot belongs to `key` at `revision`.
 pub(crate) fn check_published(conn: &Connection, key: &str, revision: i64) -> Result<()> {
-    let meta: Option<(i64, String, i64)> = conn
-        .query_row(
-            "SELECT format, key, revision FROM rt_meta WHERE id = 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()
-        .map_err(|e| Error::Corrupt(format!("{key}: unreadable snapshot: {e}")))?;
+    let meta: Option<(i64, String, i64)> = row(
+        conn,
+        "SELECT format, key, revision FROM rt_meta WHERE id = 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .optional()
+    .map_err(|e| Error::Corrupt(format!("{key}: unreadable snapshot: {e}")))?;
     match meta {
         Some((OBJECT_FORMAT, k, rev)) if k == key && rev == revision => Ok(()),
         Some((f, k, rev)) => Err(Error::Corrupt(format!(
@@ -180,13 +199,13 @@ fn row_to_stored(r: &rusqlite::Row<'_>) -> rusqlite::Result<Stored> {
 }
 
 pub(crate) fn find_receipt(conn: &Connection, event_id: &str) -> Result<Option<Stored>> {
-    Ok(conn
-        .query_row(
-            "SELECT event_id, digest, revision, status, body FROM rt_receipts WHERE event_id = ?1",
-            [event_id],
-            row_to_stored,
-        )
-        .optional()?)
+    Ok(row(
+        conn,
+        "SELECT event_id, digest, revision, status, body FROM rt_receipts WHERE event_id = ?1",
+        [event_id],
+        row_to_stored,
+    )
+    .optional()?)
 }
 
 pub(crate) fn receipts_after(conn: &Connection, after: i64, limit: usize) -> Result<Vec<Stored>> {
@@ -250,8 +269,7 @@ fn finalize(
 ) -> std::result::Result<Staged, std::result::Result<String, Error>> {
     let revision = t.prev + 1;
     if let Some(name) = consume {
-        tx.execute("DELETE FROM rt_alarms WHERE name = ?1", [name])
-            .or_else(hard)?;
+        exec(&tx, "DELETE FROM rt_alarms WHERE name = ?1", [name]).or_else(hard)?;
     }
     let alarm_count = alarms::count(&tx).or_else(hard)?;
     if alarm_count as usize > t.limits.max_alarms_per_object {
@@ -260,13 +278,13 @@ fn finalize(
             t.limits.max_alarms_per_object
         )));
     }
-    let out_of_range: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM rt_alarms WHERE due < 0 OR due > ?1)",
-            [hint::MAX_TIME],
-            |r| r.get(0),
-        )
-        .or_else(hard)?;
+    let out_of_range: bool = row(
+        &tx,
+        "SELECT EXISTS(SELECT 1 FROM rt_alarms WHERE due < 0 OR due > ?1)",
+        [hint::MAX_TIME],
+        |r| r.get(0),
+    )
+    .or_else(hard)?;
     if out_of_range {
         return Err(Ok("alarm time out of range".into()));
     }
@@ -278,28 +296,28 @@ fn finalize(
         Err(e) => return Err(Err(e)),
     };
     let pending_text = pending.as_ref().map(Value::to_string);
-    tx.execute(
+    exec(
+        &tx,
         "UPDATE rt_meta SET revision = ?1, pending = ?2 WHERE id = 1",
         params![revision, pending_text],
     )
     .or_else(hard)?;
-    tx.execute(
+    exec(
+        &tx,
         "INSERT INTO rt_receipts (event_id, digest, revision, status, body) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![event_id, digest, revision, status, body],
     )
     .or_else(hard)?;
-    tx.execute(
+    exec(
+        &tx,
         "DELETE FROM rt_receipts WHERE seq <= (SELECT MAX(seq) FROM rt_receipts) - ?1",
         [t.limits.receipt_retention as i64],
     )
     .or_else(hard)?;
-    let next = alarms::next_due(&tx).or_else(hard)?;
-    let pages: i64 = tx
-        .query_row("PRAGMA page_count", [], |r| r.get(0))
-        .or_else(hard)?;
-    let page_size: i64 = tx
-        .query_row("PRAGMA page_size", [], |r| r.get(0))
-        .or_else(hard)?;
+    let next: Option<i64> =
+        row(&tx, "SELECT MIN(due) FROM rt_alarms", [], |r| r.get(0)).or_else(hard)?;
+    let pages: i64 = row(&tx, "PRAGMA page_count", [], |r| r.get(0)).or_else(hard)?;
+    let page_size: i64 = row(&tx, "PRAGMA page_size", [], |r| r.get(0)).or_else(hard)?;
     let size = (pages * page_size) as usize;
     if size > t.limits.max_state_bytes {
         return Err(Ok(format!(

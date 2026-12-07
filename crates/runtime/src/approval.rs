@@ -57,17 +57,18 @@ fn e(err: impl std::fmt::Display) -> String {
 
 fn load(tx: &Transaction<'_>) -> Result<Option<Row>, String> {
     let exists: bool = tx
-        .query_row(
+        .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='approval')",
-            [],
-            |r| r.get(0),
         )
+        .and_then(|mut s| s.query_row([], |r| r.get(0)))
         .map_err(e)?;
     if !exists {
         return Ok(None);
     }
-    tx.query_row(
+    tx.prepare_cached(
         "SELECT generation, request_id, status, payload, expires_at, decided_by FROM approval WHERE id = 1",
+    )
+    .and_then(|mut s| s.query_row(
         [],
         |r| {
             Ok((
@@ -79,7 +80,7 @@ fn load(tx: &Transaction<'_>) -> Result<Option<Row>, String> {
                 r.get::<_, Option<String>>(5)?,
             ))
         },
-    )
+    ))
     .optional()
     .map_err(e)?
     .map(|(generation, request_id, status, payload, expires_at, decided_by)| {
@@ -116,11 +117,9 @@ fn decide(
     status: &str,
     by: Option<String>,
 ) -> Result<(), String> {
-    tx.execute(
-        "UPDATE approval SET status = ?1, decided_by = ?2 WHERE id = 1",
-        params![status, by],
-    )
-    .map_err(e)?;
+    tx.prepare_cached("UPDATE approval SET status = ?1, decided_by = ?2 WHERE id = 1")
+        .and_then(|mut s| s.execute(params![status, by]))
+        .map_err(e)?;
     alarms::cancel(tx, &alarm_name(row.generation))?;
     row.status = status.into();
     row.decided_by = by;
@@ -130,7 +129,7 @@ fn decide(
 impl Handler for Approval {
     fn apply(&self, tx: &Transaction<'_>, command: &Value) -> Result<Value, String> {
         let cmd: Command = serde_json::from_value(command.clone()).map_err(e)?;
-        tx.execute_batch(
+        tx.prepare_cached(
             "CREATE TABLE IF NOT EXISTS approval (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 generation INTEGER NOT NULL,
@@ -139,8 +138,9 @@ impl Handler for Approval {
                 payload TEXT NOT NULL,
                 expires_at INTEGER NOT NULL,
                 decided_by TEXT
-            ) STRICT;",
+            ) STRICT",
         )
+        .and_then(|mut s| s.execute([]))
         .map_err(e)?;
         let current = load(tx)?;
         match cmd {
@@ -158,14 +158,21 @@ impl Handler for Approval {
                     }
                 }
                 let generation = current.as_ref().map_or(1, |r| r.generation + 1);
-                tx.execute(
+                tx.prepare_cached(
                     "INSERT INTO approval VALUES (1, ?1, ?2, 'pending', ?3, ?4, NULL)
                      ON CONFLICT(id) DO UPDATE SET generation = excluded.generation,
                        request_id = excluded.request_id, status = 'pending',
                        payload = excluded.payload, expires_at = excluded.expires_at,
                        decided_by = NULL",
-                    params![generation, request_id, payload.to_string(), expires_at],
                 )
+                .and_then(|mut s| {
+                    s.execute(params![
+                        generation,
+                        request_id,
+                        payload.to_string(),
+                        expires_at
+                    ])
+                })
                 .map_err(e)?;
                 alarms::schedule(
                     tx,

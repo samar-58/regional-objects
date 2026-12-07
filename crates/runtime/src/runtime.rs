@@ -139,6 +139,26 @@ pub(crate) struct Worker {
     _owner: Option<fs::File>,
 }
 
+/// Create `path` readable and writable by this user only (missing parents
+/// too). Open objects are installed from staged files (templates and
+/// restored heads), which do not get SQLite's 0644 creation mode, so the
+/// directories themselves keep other users out of live databases.
+#[cfg(feature = "replicated-log")]
+fn private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)?;
+        // `mode` does not apply to a directory that already existed.
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(not(unix))]
+    fs::create_dir_all(path)
+}
+
 /// Name of the lock file inside each owned worker directory.
 const OWNER_LOCK: &str = ".owner";
 
@@ -218,6 +238,15 @@ impl Worker {
                 sweep_abandoned(parent);
             }
         }
+        // A worker that keeps open objects keeps its whole directory private
+        // from the start, so nobody else can replace `.owner` (which would
+        // let a sweep delete a live worker) or `hot` (which holds the open
+        // databases, installed from staged files rather than created by
+        // SQLite).
+        #[cfg(feature = "replicated-log")]
+        if backend.deltas().is_some() {
+            private_dir(&dir)?;
+        }
         fs::create_dir_all(&dir)?;
         let owner = if owns_dir {
             let file = fs::File::create(dir.join(OWNER_LOCK))?;
@@ -229,7 +258,7 @@ impl Worker {
         };
         #[cfg(feature = "replicated-log")]
         if backend.deltas().is_some() {
-            fs::create_dir_all(dir.join("hot"))?;
+            private_dir(&dir.join("hot"))?;
         }
         Ok(Self {
             _owner: owner,
@@ -472,7 +501,12 @@ impl Runtime {
     }
 
     /// An independent worker on any [`Backend`] (e.g. the regional object
-    /// store). Local copies go in a fresh subdirectory of `local_dir`.
+    /// store). Local copies go in a fresh subdirectory of `local_dir`. For a
+    /// backend that publishes page deltas that subdirectory is private
+    /// (0700 on Unix). `local_dir` must be dedicated to this runtime and
+    /// writable only by trusted principals: workers delete abandoned sibling
+    /// directories in it and open their lock files, so a shared directory,
+    /// even a sticky one, lets others plant entries that a worker acts on.
     pub fn open_with_backend(
         backend: Arc<dyn Backend>,
         local_dir: &Path,

@@ -22,7 +22,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use regional_log::{open_object_db, restore_object_db, WalCapture};
 use rusqlite::{Connection, Transaction};
@@ -39,14 +39,27 @@ use crate::store::{self, Staged, Turn};
 /// them into the database file (about 1 MiB at 4 KiB pages).
 const CHECKPOINT_FRAMES: u32 = 256;
 
-/// SQLite page cache per open object, in KiB.
-const CACHE_KIB: i64 = 256;
+/// SQLite page cache per open object, in KiB. SQLite allocates its first 20
+/// pages (about 86 KiB at 4 KiB pages) in one block when the connection
+/// first reads, and frees that block only on close. A cap at that size keeps
+/// each cache inside the block, so an object that stays open for a long time
+/// does not grow toward the old 256 KiB cap (up to 170 MiB more across 1,024
+/// open objects). A turn touches far fewer pages than this.
+const CACHE_KIB: i64 = 80;
+
+/// Lookaside allocator per open object: slot size and count. SQLite's
+/// default reserves 1,200 x 40 bytes (about 47 KiB) per connection and
+/// touches all of it at open. Twelve slots serve a turn's small allocations
+/// as fast, at 14 KiB.
+const LOOKASIDE_SLOT: i32 = 1200;
+const LOOKASIDE_SLOTS: i32 = 12;
 
 /// Open objects owned by one worker.
 pub(crate) struct Hot {
     dir: PathBuf,
     slots: Mutex<HashMap<String, Arc<HotSlot>>>,
     clock: AtomicU64,
+    template: OnceLock<Option<Vec<u8>>>,
 }
 
 struct HotSlot {
@@ -134,7 +147,14 @@ impl Hot {
             dir,
             slots: Mutex::new(HashMap::new()),
             clock: AtomicU64::new(0),
+            template: OnceLock::new(),
         }
+    }
+
+    fn template(&self) -> Option<&[u8]> {
+        self.template
+            .get_or_init(|| build_template(&self.dir.join("template.sqlite")))
+            .as_deref()
     }
 
     /// Slot for `key`. At capacity, evicts the least recently used objects
@@ -199,6 +219,60 @@ impl Hot {
     }
 }
 
+/// The file [`open_object_db`] leaves behind for a new object: page 1 only,
+/// with the WAL, page-size and auto-vacuum settings already in its header.
+/// Creating that from scratch costs two journaled header writes per object;
+/// installing a copy costs one small file write. The first turn's schema
+/// creation rewrites page 1, so its delta still replays onto an empty image.
+/// `None` (create each object from scratch) if the result is not exactly
+/// that one page.
+fn build_template(path: &Path) -> Option<Vec<u8>> {
+    store::remove(path);
+    let bytes = open_object_db(path)
+        .ok()
+        .and_then(|conn| conn.close().ok())
+        .and_then(|()| std::fs::read(path).ok());
+    store::remove(path);
+    bytes.filter(|b| header_only(b))
+}
+
+/// A one-page, 4096-byte WAL-mode database with full auto-vacuum.
+fn header_only(b: &[u8]) -> bool {
+    let word = |at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap());
+    b.len() == 4096
+        && b.starts_with(b"SQLite format 3\0")
+        && b[16..18] == [0x10, 0x00]
+        && b[18] == 2
+        && b[19] == 2
+        && word(28) == 1
+        && word(52) != 0
+        && word(64) == 0
+}
+
+/// Per-connection memory settings for an open object. Neither affects what a
+/// turn writes or what is captured.
+fn tune_memory(conn: &Connection) -> Result<()> {
+    conn.pragma_update(None, "cache_size", -CACHE_KIB)?;
+    // SAFETY: the connection is open and owned here. SQLITE_DBCONFIG_LOOKASIDE
+    // takes (void *buffer, int slot_size, int slot_count); a null buffer has
+    // SQLite allocate it. SQLite refuses (SQLITE_BUSY) while lookaside memory
+    // is in use, in which case the default stays, which is only larger.
+    let rc = unsafe {
+        rusqlite::ffi::sqlite3_db_config(
+            conn.handle(),
+            rusqlite::ffi::SQLITE_DBCONFIG_LOOKASIDE,
+            std::ptr::null_mut::<std::ffi::c_void>(),
+            LOOKASIDE_SLOT as std::ffi::c_int,
+            LOOKASIDE_SLOTS as std::ffi::c_int,
+        )
+    };
+    debug_assert!(
+        rc == rusqlite::ffi::SQLITE_OK || rc == rusqlite::ffi::SQLITE_BUSY,
+        "lookaside config: {rc}"
+    );
+    Ok(())
+}
+
 /// Close and delete the local copy without touching ownership or the queue.
 fn unload(st: &mut HotState, path: &Path) {
     st.capture = None;
@@ -246,6 +320,7 @@ impl Runtime {
     /// head and never creates an object.
     fn hot_load(
         &self,
+        hot: &Hot,
         slot: &HotSlot,
         st: &mut HotState,
         key: &str,
@@ -260,7 +335,12 @@ impl Runtime {
         };
         let conn = match head {
             None if !create => return Ok(false),
-            None => open_object_db(&slot.path)?,
+            None => {
+                if let Some(template) = hot.template() {
+                    restore_object_db(&slot.path, template)?;
+                }
+                open_object_db(&slot.path)?
+            }
             Some((revision, image, due)) => {
                 restore_object_db(&slot.path, &image)?;
                 self.worker
@@ -274,9 +354,9 @@ impl Runtime {
                 conn
             }
         };
-        // Many objects stay open at once; keep each one's page cache small
-        // so memory is bounded by max_cached_objects times this cache.
-        conn.pragma_update(None, "cache_size", -CACHE_KIB)?;
+        // Many objects stay open at once; keep each one's memory small so
+        // the total is bounded by max_cached_objects times this footprint.
+        tune_memory(&conn)?;
         st.conn = Some(conn);
         st.capture = Some(WalCapture::new(&slot.path).with_checkpoint_frames(CHECKPOINT_FRAMES));
         st.settled = !for_turn;
@@ -433,7 +513,9 @@ impl Runtime {
                 }
             }
             if st.conn.is_none() {
-                metrics.time(Stage::Head, || self.hot_load(&slot, &mut st, key, true))?;
+                metrics.time(Stage::Head, || {
+                    self.hot_load(hot, &slot, &mut st, key, true)
+                })?;
             }
 
             let turn = Turn {
@@ -565,7 +647,7 @@ impl Runtime {
                 HeadCheck::Changed(_) => unload(&mut st, &slot.path),
             }
         }
-        if st.conn.is_none() && !self.hot_load(&slot, &mut st, key, false)? {
+        if st.conn.is_none() && !self.hot_load(hot, &slot, &mut st, key, false)? {
             return Ok(None);
         }
         let (revision, due) = (st.committed, st.due);
@@ -576,5 +658,106 @@ impl Runtime {
         let tx = conn.transaction()?;
         store::check_published(&tx, key, revision)?;
         f(&tx, revision, due).map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn template_is_the_file_a_fresh_open_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let template = build_template(&dir.path().join("template.sqlite")).expect("template");
+        assert!(header_only(&template));
+        assert!(!dir.path().join("template.sqlite").exists());
+        // What hot_load created before templates: a connection still open
+        // on a brand-new file.
+        let fresh = dir.path().join("fresh.sqlite");
+        let conn = open_object_db(&fresh).unwrap();
+        assert_eq!(std::fs::read(&fresh).unwrap(), template);
+        drop(conn);
+        // An object created from the template opens with the same settings.
+        let copy = dir.path().join("copy.sqlite");
+        restore_object_db(&copy, &template).unwrap();
+        let conn = open_object_db(&copy).unwrap();
+        let mode: String = conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+    }
+
+    #[test]
+    fn header_only_rejects_anything_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = build_template(&dir.path().join("t.sqlite")).unwrap();
+        assert!(!header_only(&good[..4095]));
+        let mut two_pages = good.clone();
+        two_pages.extend_from_slice(&[0; 4096]);
+        assert!(!header_only(&two_pages));
+        for (at, value) in [(0, b'X'), (16, 0x20), (18, 1), (31, 2), (55, 0), (67, 1)] {
+            let mut bad = good.clone();
+            bad[at] = value;
+            if at == 55 {
+                bad[52..56].copy_from_slice(&[0; 4]);
+            }
+            assert!(!header_only(&bad), "byte {at}");
+        }
+    }
+
+    /// Lookaside slots a burst of schema work occupies at once.
+    fn lookaside_high_water(conn: &Connection) -> i32 {
+        let status = |reset| {
+            let (mut used, mut high) = (0, 0);
+            // SAFETY: reads counters of an open connection.
+            unsafe {
+                rusqlite::ffi::sqlite3_db_status(
+                    conn.handle(),
+                    rusqlite::ffi::SQLITE_DBSTATUS_LOOKASIDE_USED,
+                    &mut used,
+                    &mut high,
+                    reset,
+                )
+            };
+            high
+        };
+        status(1);
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE a (x INTEGER PRIMARY KEY, y TEXT UNIQUE, z BLOB);
+             CREATE INDEX a_z ON a(z, y);
+             INSERT INTO a VALUES (1, 'one', zeroblob(10));
+             SELECT * FROM a JOIN a AS b USING (x) WHERE a.y LIKE 'o%' ORDER BY a.z;
+             ROLLBACK;",
+        )
+        .unwrap();
+        status(0)
+    }
+
+    #[test]
+    fn tuned_connections_keep_a_small_footprint() {
+        let dir = tempfile::tempdir().unwrap();
+        let tuned = open_object_db(dir.path().join("tuned.sqlite")).unwrap();
+        tune_memory(&tuned).unwrap();
+        let kib: i64 = tuned
+            .pragma_query_value(None, "cache_size", |r| r.get(0))
+            .unwrap();
+        assert_eq!(kib, -CACHE_KIB);
+        let default = open_object_db(dir.path().join("default.sqlite")).unwrap();
+        // Two-size lookaside splits the buffer into big slots of
+        // LOOKASIDE_SLOT bytes and 128-byte small ones. SQLite uses the whole
+        // allocation, which malloc may round up (14,400 to 16,384 bytes on
+        // macOS); allow for twice the requested size.
+        let slots = {
+            let bytes = 2 * LOOKASIDE_SLOT * LOOKASIDE_SLOTS;
+            let big = bytes / (3 * 128 + LOOKASIDE_SLOT);
+            big + (bytes - big * LOOKASIDE_SLOT) / 128
+        };
+        let (tuned, default) = (lookaside_high_water(&tuned), lookaside_high_water(&default));
+        assert!(
+            tuned > 0 && tuned <= slots,
+            "tuned high water {tuned} of {slots}"
+        );
+        assert!(default > slots, "default high water {default}");
     }
 }
