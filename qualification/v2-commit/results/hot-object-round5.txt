@@ -1,0 +1,17 @@
+=== host ===
+16:49  up 16 days, 19 mins, 1 user, load averages: 6.18 10.17 20.00
+/dev/disk3s5   228Gi   190Gi    14Gi    94%    3.1M  149M    2%   /System/Volumes/Data
+=== hot_object v2 (log) ===
+   Compiling regional-log v0.1.0 (/Users/samarsayed/Desktop/projects/regional-objects/crates/log)
+   Compiling reqwest v0.12.28
+   Compiling regional-agent v0.1.0 (/Users/samarsayed/Desktop/projects/regional-objects/crates/agent)
+   Compiling regional-runtime v0.1.0 (/Users/samarsayed/Desktop/projects/regional-objects/crates/runtime)
+   Compiling regional-replica v0.1.0 (/Users/samarsayed/Desktop/projects/regional-objects/crates/replica)
+   Compiling regional-server v0.1.0 (/Users/samarsayed/Desktop/projects/regional-objects/crates/server)
+    Finished `release` profile [optimized] target(s) in 13.26s
+     Running `target/release/examples/hot_object`
+backend=log keys=1 callers=32 seconds=10.0 turns=19064 failed=0 throughput=1904/s per_key=1904/s p50=12.11ms p95=24.29ms p99=64.19ms max=820.53ms groups=1187 turns_per_group=16.1
+=== hot_object v1 (sqlite) ===
+    Finished `release` profile [optimized] target(s) in 0.37s
+     Running `target/release/examples/hot_object`
+backend=sqlite keys=1 callers=32 seconds=10.1 turns=4576 failed=0 throughput=453/s per_key=453/s p50=65.19ms p95=109.41ms p99=155.17ms max=202.86ms groups=4577 turns_per_group=1.0

@@ -103,3 +103,21 @@ Resource quartiles use 68 samples each from the 271 samples in minutes 15–60. 
 **Recovery.** The first launch took 680 ms to become ready and 830–992 ms to commit. Subsequent launches committed both keys in 253–300 ms. The first restart strongly affects the negative fitted slopes. The PASS assesses growth, with no absolute latency ceiling.
 
 **Scope.** One Apple M2 host with 8 GiB RAM ran the client, server and three replicas on loopback, alongside Neon's simulation tests. Those concurrent processes add CPU and scheduling noise. The observation covers 60 minutes of a 24-hour horizon, and the longest single owner lived nine minutes. The harness classifies this as `short validation` and enables its hour-long owner checks on runs of at least four hours. The checkout advanced during the soak to `de0520d`, including the subsequent dispatcher fix `07435df`. The measured binaries and verdict correspond to `c8813b6`.
+
+## Round 5 short validation
+
+**PASS for the 5½-minute validation ([validation-round5.json](results/validation-round5.json)).** Built with `--offline --locked --release -p regional-server -p regional-replica --no-default-features --features regional-server/log` (`regional-server` `ca17ee1b8d1a803975f31a8988362c1f0ebb58e8dad96b38b15fb1c1c03c1d33`, `regional-replica` `241e5b08d89b45530e44147bf892f55049664f9805cc34d5cb56b068bd0df787`) and run with `caffeinate -i python3 qualification/soak/soak.py --duration 330 --sample-every 10 --restart-every 80 --rate 80`. `soak.py` was updated to filter `entries` by `seq > base_seq` so format-4 lazy deletion does not inflate live tail counts.
+
+| Measurement | Baseline validation | Round 5 validation |
+| --- | ---: | ---: |
+| Scheduled / accepted / failed / skipped calls | 26,400 / 22,539 / 0 / 3,861 | 26,400 / 26,004 / 0 / 396 |
+| Samples / server kills / historical receipts matched | 33 / 4 / 60 of 60 | 33 / 4 / 60 of 60 |
+| Final committed writes per long key | 6,766 | 7,574 / 7,573 |
+| Compacted base sequence, first → last restart | 1,864 → 6,525 | 1,864 → 7,573 (tail 4–5 entries) |
+| Server RSS, q1 → q4 steady-state mean (peak) | 61.4 → 97.5 MiB (176.0 MiB) | 95.60 → 97.19 MiB (136.58 MiB) |
+| Replica RSS, q1 → q4 range across all three | 52.2–52.5 → 51.6–52.9 MiB | 59.53–60.96 → 62.38–64.05 MiB |
+| Each replica DB, q1 → q4 mean (WAL) | 76.1 → 79.7 MiB | 76.37–76.46 → 79.37–79.43 MiB (WAL 4.63 → 5.07 MiB) |
+| Cache directory, q1 → q4 mean (peak) | 24.7 → 325.8 MiB raw | 65.25 → 71.53 MiB (84.56 MiB) |
+| Launch to commit, q1 → q4 (`long-0` / `long-1`) | 35.5–107.8 ms | 177.2 → 149.4 / 166.9 → 137.7 ms |
+| Peak run directory / min free space | 569.0 MiB / 13.54 GB | 326.8 MiB / 15.56 GB |
+| CPU time, client / children / avg cores | 25.4 s / 125.4 s / 0.452 | 18.3 s / 133.6 s / 0.460 |

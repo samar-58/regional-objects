@@ -67,11 +67,27 @@ Every step in milestones 2–4 is built, tested and committed on `v2/replicated-
 | Long soak | Running separately; see `qualification/soak/`. |
 | M2 p99 gate | **Not re-measured on a quiet host.** Round 4 ran on a busy host where even v1's p99 tripled. Re-run the round 3 series on an idle host to decide it. |
 
+### Round 5: M2–M4 follow-up (December 7, 2026)
+
+Three parallel tracks landed on `v2/replicated-log` and were verified across the full workspace (`cargo fmt --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, v1 + `RO_TEST_BACKEND=log` runtime/server/worker suites, replica SIGKILL crash tests, and 40,000 log simulation seeds):
+
+| Track | Key changes | Measured impact |
+| --- | --- | --- |
+| Hot owner (`crates/runtime`) | Prepared statement caching (`store.rs`, `approval.rs`), one-page template for new hot DBs (`hot.rs`), `CACHE_KIB` 256→80 & tuned lookaside, `0700` worker/`hot` dirs. | Hot-key `local_stage` mean `154.5 → 82.5 µs` (p50 `67 µs`); first-touch `local_stage` `592 → 396 µs`; long-lived SQLite heap `409 → 167 KiB`. |
+| Replica I/O (`crates/replica`) | Compaction folds off the writer thread, format-4 lazy entry deletion, WAL checkpoints out of `COMMIT` (version-gated background checkpointer for SQLite ≥ 3.51.3; writer idle/post-reply checkpoints on bundled 3.46.0), `journal_size_limit = 16 MiB`. | 16-key paced bench p99 `107–330 → 26–42 ms` (max `197–1056 → 128–149 ms`); 1-key p99 `4.2 → 1.9–2.7 ms` with no throughput loss; writer fold apply `15–23 → ~0.5 ms`. |
+| Log, WAL & `LogBackend` (`crates/log`, `crates/runtime/src/log_backend.rs`) | Dropped retained `Owned.image`, hash-pinned `Leader::fetch_image`, late-ack `trim_tail` (256 KiB floor), shared append requests, parallel base+tail recovery, `settle()` before non-empty head, plain CAS `publish`, in-place WAL reuse in `WalCapture`. | `head` `5.19 → 0.76–2.60 ms`, `acquire` `3.90 → 1.15–3.31 ms`, Tenant B p50 `7.8–8.6 → 3.6–4.0 ms`; `hot_object` (32 callers) `1,501 → 1,904 turns/s` (4.2× v1). |
+
+| Gate | Round 5 status | Evidence |
+| --- | --- | --- |
+| **M2:** mean local turn work below 0.5 ms | **Met on lower-load runs; sensitive to shared-SSD flush noise.** Hot-key microbenchmark mean is `82.5 µs` (p50 `67 µs`). Under HTTP `195+10` / `205+10`, `local_stage` reached `0.476 ms` (`75-log-195`) and `0.307 ms` (`76-log-205-kill`), vs `1.03–2.45 ms` on v1; on busier runs APFS flush contention on the single SSD raised `sqlite_commit` to `0.61–1.29 ms` while `apply` (`0.03 ms`) + `snapshot_read` (`0.06–0.10 ms`) stayed ~0.1 ms. | Round 5 runs 70–78, `crates/runtime/tests/local_stage.rs` |
+| **M2:** v2 p99 at 195+10 no worse than v1 local SQLite | **Improved; parity on the quietest pair (`77`/`78`).** No 292–518 ms stall runs occurred across four `195+10` log runs (`112.7 / 219.5 / 136.3 / 164.9 ms`). In the quietest pair (`77`/`78`), v2 beat v1 on Tenant A p99 (`164.9` vs `199.6 ms`) and matched Tenant B (`136.3` vs `136.3 ms`). Earlier runs (`70`–`75`) ran while host load was cooling from 20 → 4.5, where v1's p99 ranged `22.3–164.9 ms`. | Round 5 runs 70–78 ([Benchmarks](../qualification/v2-commit/README.md)) |
+| **M3:** one object sustains ≥ 1,000 turns/s | **Met (improved).** `1,904 turns/s` at 32 callers (p50 `12.11 ms`) vs v1's `453 turns/s`. | `qualification/v2-commit/results/hot-object-round5.txt` |
+| **M4:** memory, replica disk and recovery time flat | **Validation PASS (`validation-round5.json`); multi-hour soak pending.** Over 5½ minutes (4 SIGKILL restarts), server RSS quartile rise dropped from `+36.1 MiB` (peak `176.0 MiB`) to `+1.59 MiB` (`95.60 → 97.19 MiB`, peak `136.58 MiB`), delivery rose to `26,004 / 26,400` (`0` failed), WAL stayed `4.63–5.07 MiB`, and recovery settled at `137.7–149.4 ms`. Long 8–24h run on an uninterrupted host remains to confirm the multi-hour receipt plateau. | `qualification/soak/results/validation-round5.json` ([Soak](../qualification/soak/README.md)) |
+
 Next work, in order of measured impact:
-1. **Make first-touch loads cheaper.** Combine the takeover's seal with the read barrier, skip the redundant probe after a fresh takeover, and pre-create local databases. This targets tenant B's 7.8 ms p50 and the slow first runs.
-2. **Investigate the replica I/O stalls behind the two slow runs:** checkpoint timing, and compaction folds inside the writer batch.
-3. **Run longer soaks** on a host that doesn't sleep, to see the receipt-retention plateau.
-4. **Measure across separate hosts and zones (M5)** before making any comparison with Durable Objects.
+1. **Run the 8-hour M4 soak** on an uninterrupted host (`qualification/soak/soak.py --duration 28800 ...`) to verify multi-hour RSS flatness and the receipt-retention plateau.
+2. **Upgrade bundled SQLite** (`rusqlite`/`libsqlite3-sys` ≥ 3.51.3) workspace-wide to activate the version-gated background checkpointer in `SqliteReplica`.
+3. **Measure across separate hosts and zones (M5)** so local hot-owner WAL writes stop sharing one SSD with three `synchronous=FULL` replicas.
 
 ## Working rules
 

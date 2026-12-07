@@ -1,6 +1,6 @@
 # HTTP commit-path qualification
 
-**Latest quiet-host results: round 3** (hot owner path). Round 4 adds same-condition A/B evidence on a busy host.
+**Latest results: round 5** (hot owner statement cache + template DB, non-blocking replica compaction/checkpoints/format-4 lazy deletes, dropped retained images, in-place WAL reuse). Round 3 remains the cleanest idle-host baseline. Round 4 adds same-condition A/B evidence on a busy host.
 
 The same release server ran with a local SQLite authority (v1) and with three durable HTTP log replicas plus a local SQLite epoch authority (v2). Each row covers the paced phase of a separate 60-second run, starting with empty databases. A synchronized burst preceded each soak. After the soak, the harness checked sampled receipts, killed and relaunched the server, then checked the receipts again. The replicas kept their processes and databases through the server restart.
 
@@ -73,6 +73,36 @@ Release binaries built from the commit that adds this section, on the same host:
 Run 15 used the round 2 build before the replica storage fix; the v1 path does not use replicas. Mean v2 commit stages in run 14 were 1.54 ms for acquisition (n = 2,687) and 1.95 ms for publication (n = 24,383). In run 12 they were 20.03 ms and 98.66 ms. In run 19 the harness killed the third replica at 30.03 s, after which tenant A received 6,100 and B 288 successful openings. Every round 2 run that passed its gate recovered the sampled receipts after the server restart.
 
 Neither backend reached the 250 ms p99 target together with 200 accepted openings/s at 590+10. Measured on a single host, v2 is still slower than v1 at the tail (p99 roughly 1.5–2× higher at 195+10). v1 needs one local fsync per commit. v2 needs a quorum of three replica fsyncs on the same SSD, over loopback HTTP, with one OS thread per replica call.
+
+## Round 5: hot-owner, replica stall, and log/WAL optimizations
+
+Measured on the same Apple M2 (8 GiB RAM, macOS 26.0.1) from the integrated Round 5 release build (`--no-default-features --features regional-server/log`):
+
+```text
+ca17ee1b8d1a803975f31a8988362c1f0ebb58e8dad96b38b15fb1c1c03c1d33  regional-server
+241e5b08d89b45530e44147bf892f55049664f9805cc34d5cb56b068bd0df787  regional-replica
+```
+
+Runs `70`–`76` ran as host load cooled from `6.5` (15-min avg `20.8` after workspace tests) to `4.5`; `77`–`78` ran after a 5½-minute soak at load `2.7 → 4.1`. Every run captured `--commit-metrics`, passed its gate with zero transport errors, and matched 32/32 receipts after server restart.
+
+| Run | Offered A+B/s | Accepted/s | p50 ms A/B | p95 ms A/B | p99 ms A/B | Max ms | Client skips | `local_stage` / `head` / `publish` ms | Gate |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| [70 sqlite](results/70-sqlite-195.json) | 195+10 | 204.6 | 1.4/1.9 | 12.6/18.4 | 70.0/84.6 | 227.2 | 13 | 1.655 / 0.152 / 0.951 | pass |
+| [71 log](results/71-log-195.json) | 195+10 | 202.9 | 1.5/4.0 | 29.7/22.3 | 112.7/102.4 | 729.7 | 108 | 1.399 / 1.157 / 1.936 | pass |
+| [72 sqlite](results/72-sqlite-195.json) | 195+10 | 201.1 | 1.5/1.9 | 18.4/10.4 | 164.9/136.3 | 744.4 | 222 | 2.446 / 0.313 / 2.394 | pass |
+| [73 log](results/73-log-195.json) | 195+10 | 203.2 | 1.7/4.0 | 70.0/35.9 | 219.5/136.3 | 693.3 | 75 | 0.711 / 2.602 / 4.209 | pass |
+| [74 sqlite](results/74-sqlite-195.json) | 195+10 | 204.8 | 1.4/1.7 | 4.9/6.5 | 22.3/20.3 | 121.2 | 7 | 1.025 / 0.054 / 0.369 | pass |
+| [75 log](results/75-log-195.json) | 195+10 | 204.8 | 1.5/4.0 | 32.6/15.2 | 136.3/47.8 | 381.0 | 2 | 0.476 / 1.842 / 1.916 | pass |
+| [76 log, replica killed](results/76-log-205-kill.json) | 205+10 | 209.7 | 1.5/4.0 | 47.8/16.7 | 265.7/292.2 | 606.1 | 287 | 0.307 / 0.917 / 6.110 | pass |
+| [77 sqlite](results/77-sqlite-195.json) | 195+10 | 202.6 | 1.5/1.9 | 20.3/16.7 | 199.6/136.3 | 494.8 | 136 | 1.299 / 0.100 / 4.116 | pass |
+| [78 log](results/78-log-195.json) | 195+10 | 203.0 | 1.5/3.6 | 39.5/24.5 | 164.9/136.3 | 506.3 | 105 | 1.110 / 0.759 / 3.603 | pass |
+
+**Hot object (32 callers, 10 s, [raw](results/hot-object-round5.txt)):** v2 sustained **1,904 turns/s** (p50 `12.11 ms`, p95 `24.29 ms`, p99 `64.19 ms`, 16.1 turns/group) versus v1's **453 turns/s** (p50 `65.19 ms`, p95 `109.41 ms`, p99 `155.17 ms`).
+
+**Reading.**
+- **First-touch cost halved:** Tenant B p50 fell from `7.8–8.6 ms` (round 3) to `3.6–4.0 ms`, and mean `head` dropped from `5.19 ms` to `0.76–2.60 ms`.
+- **Local turn work below 0.5 ms on calmer runs:** `local_stage` dropped to `0.476 ms` (`75-log-195`) and `0.307 ms` (`76-log-205-kill`), with `apply` at `0.028–0.032 ms` and `snapshot_read` at `0.059–0.096 ms`.
+- **No 292–518 ms `195+10` stall runs:** `publish` averaged `1.92–4.21 ms` (down from `13.08 ms` in run 31). On the quietest pair (`77`/`78`), v2 beat v1 on Tenant A p99 (`164.9` vs `199.6 ms`) and matched Tenant B p99 (`136.3` vs `136.3 ms`).
 
 ## Round 4: lazy takeover, and a reverted checkpointer
 
