@@ -49,19 +49,44 @@ fn recover_owner(cluster: &Cluster, epoch: u64, lazy: bool) -> Result<Leader, Le
     result
 }
 
+/// Byte floor for a scenario's owners, chosen from the seed without drawing
+/// from the scenario's random stream (which would change existing seeds).
+/// `Some(0)` trims every entry all replicas acknowledged.
+fn pick_floor(seed: u64) -> Option<usize> {
+    match seed % 4 {
+        0 => None,
+        1 => Some(0),
+        2 => Some(600),
+        _ => Some(4096),
+    }
+}
+
+fn configure(
+    owner: &mut Leader,
+    oracle: &mut Oracle,
+    retain_window: Option<usize>,
+    floor: Option<usize>,
+) {
+    if let Some(w) = retain_window {
+        oracle.check_recovered_image(owner);
+        owner.set_retain_window(w);
+    }
+    if let Some(f) = floor {
+        owner.set_retain_floor_bytes(f);
+    }
+}
+
 fn install(
     result: Result<Leader, LeaderError>,
     owners: &mut Vec<Leader>,
     oracle: &mut Oracle,
     retain_window: Option<usize>,
+    floor: Option<usize>,
 ) {
     match result {
         Ok(mut owner) => {
             oracle.recovered(&owner);
-            if let Some(w) = retain_window {
-                oracle.check_recovered_image(&mut owner);
-                owner.set_retain_window(w);
-            }
+            configure(&mut owner, oracle, retain_window, floor);
             owners.push(owner);
         }
         Err(LeaderError::NoQuorum(_) | LeaderError::Fenced { .. }) => {}
@@ -123,6 +148,9 @@ fn run_scenario(seed: u64, compaction: bool) {
         Cluster::new(format!("sim-{seed}"), n, &mut rng)
     };
     let retain_window = compaction.then(|| 4 + rng.pick(9));
+    let floor = pick_floor(seed);
+    // Separate stream for image probes, so existing seeds keep their schedules.
+    let mut probe = Rng(seed ^ 0x9e37_79b9_7f4a_7c15);
     let rounds = if compaction {
         COMPACTION_ROUNDS
     } else {
@@ -134,10 +162,7 @@ fn run_scenario(seed: u64, compaction: bool) {
     let mut next_tag = 1i64;
     let mut first_owner = recover_owner(&cluster, epoch, rng.pick(2) == 0).unwrap();
     oracle.recovered(&first_owner);
-    if let Some(w) = retain_window {
-        oracle.check_recovered_image(&mut first_owner);
-        first_owner.set_retain_window(w);
-    }
+    configure(&mut first_owner, &mut oracle, retain_window, floor);
     let mut owners = vec![first_owner];
     let first = append(&mut owners[0], 0, &clock);
     first.result.as_ref().unwrap();
@@ -158,6 +183,7 @@ fn run_scenario(seed: u64, compaction: bool) {
                     &mut owners,
                     &mut oracle,
                     retain_window,
+                    floor,
                 );
             }
             3..=4 => {
@@ -185,7 +211,7 @@ fn run_scenario(seed: u64, compaction: bool) {
                 // Even an overlapping lower-epoch append or batch that returns Ok must be
                 // present in the higher-epoch log, irrespective of reply order.
                 oracle.attempt(attempt, fence_at_start);
-                install(recovery, &mut owners, &mut oracle, retain_window);
+                install(recovery, &mut owners, &mut oracle, retain_window, floor);
             }
             5 if owners.len() > 1 => {
                 let stale_index = rng.pick(owners.len() - 1);
@@ -216,11 +242,19 @@ fn run_scenario(seed: u64, compaction: bool) {
                 };
                 cluster.nodes[rng.pick(n)].set_mode(mode);
             }
-            8 => oracle.attempt(confirm(&mut owners[i], &clock), fence),
+            8 => {
+                oracle.attempt(confirm(&mut owners[i], &clock), fence);
+                if probe.pick(2) == 0 {
+                    oracle.check_fetched_image(&mut owners[i]);
+                }
+            }
             _ => {
                 let count = pick_append_count(&mut rng, retain_window);
                 let tags = alloc_tags(&mut next_tag, count);
                 oracle.attempt(run_append(&mut owners[i], &tags, &clock), fence);
+                if probe.pick(3) == 0 {
+                    oracle.check_fetched_image(&mut owners[i]);
+                }
             }
         }
         oracle.replicas(&cluster);
@@ -239,21 +273,22 @@ fn run_scenario(seed: u64, compaction: bool) {
     majority_only(0);
     let mut owner = recover_owner(&cluster, epoch + 1, rng.pick(2) == 0).unwrap();
     oracle.recovered(&owner);
-    if let Some(w) = retain_window {
-        oracle.check_recovered_image(&mut owner);
-        owner.set_retain_window(w);
-    }
+    configure(&mut owner, &mut oracle, retain_window, floor);
     let final_count = if rng.pick(2) == 0 { 1 } else { 2 + rng.pick(5) };
     let final_tags = alloc_tags(&mut next_tag, final_count);
     let attempt = run_append(&mut owner, &final_tags, &clock);
     attempt.result.as_ref().unwrap();
     oracle.attempt(attempt, epoch + 1);
+    oracle.check_fetched_image(&mut owner);
     majority_only(minority);
     let mut final_owner = recover(&cluster, epoch + 2).unwrap();
     oracle.recovered(&final_owner);
     if compaction {
         oracle.check_recovered_image(&mut final_owner);
     }
+    // The base image is consumed by now (if any), so this exercises the
+    // replica path whenever the owner recovered from a base.
+    oracle.check_fetched_image(&mut final_owner);
 
     // The delivery lock in set_mode makes the final per-node snapshot stable
     // even for detached threads that have yet to enter the Replica wrapper.

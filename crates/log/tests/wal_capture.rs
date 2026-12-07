@@ -104,6 +104,14 @@ impl Object {
     }
 }
 
+/// SQLite's default page cache shares one LRU group across the process's
+/// connections, so a test that depends on how a transaction spills (or that
+/// spills heavily) runs alone.
+fn spill_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn pragma(conn: &Connection, name: &str) -> i64 {
     conn.pragma_query_value(None, name, |r| r.get(0)).unwrap()
 }
@@ -146,6 +154,7 @@ fn missing_wal_after_clean_close() {
 
 #[test]
 fn rolled_back_cache_spill_has_no_committed_pages() {
+    let _spill = spill_lock();
     let mut ob = Object::new();
     ob.schema();
     ob.conn
@@ -170,6 +179,7 @@ fn rolled_back_cache_spill_has_no_committed_pages() {
 
 #[test]
 fn repeated_spills_and_full_vacuum_shrink() {
+    let _spill = spill_lock();
     let mut ob = Object::new();
     ob.schema();
     ob.conn
@@ -554,6 +564,7 @@ fn incremental_checkpoint_refuses_a_reader_without_advancing() {
 
 #[test]
 fn incremental_leaves_rollback_spill_for_future_commits() {
+    let _spill = spill_lock();
     let mut ob = Object::incremental(1024);
     ob.schema();
     ob.conn
@@ -670,12 +681,295 @@ fn incremental_checkpoints_only_above_threshold() {
     ob.conn
         .execute_batch("INSERT INTO items VALUES(1,1,x'00')")
         .unwrap();
+    let before = fs::metadata(ob.wal()).unwrap().len();
+    let salt = salt1(&ob);
     assert_eq!(cap.capture(&ob.conn).unwrap().unwrap().pages.len(), 1);
-    assert_eq!(fs::metadata(ob.wal()).unwrap().len(), 0);
+    // Checkpointed in place: the file is kept for reuse.
+    assert_eq!(fs::metadata(ob.wal()).unwrap().len(), before);
     assert!(cap.capture(&ob.conn).unwrap().is_none());
     ob.conn.execute_batch("UPDATE items SET tag=2").unwrap();
     assert_eq!(cap.capture(&ob.conn).unwrap().unwrap().pages.len(), 1);
-    assert!(fs::metadata(ob.wal()).unwrap().len() > 0);
+    // The next write restarted the log over the old frames.
+    assert_eq!(salt1(&ob), salt.wrapping_add(1));
+    assert_eq!(fs::metadata(ob.wal()).unwrap().len(), before);
+}
+
+/// Salt-1 of the WAL file header, which SQLite increments on each restart.
+/// Panics on an empty (truncated) WAL.
+fn salt1(ob: &Object) -> u32 {
+    try_salt1(ob).expect("WAL has a header")
+}
+
+fn try_salt1(ob: &Object) -> Option<u32> {
+    let wal = fs::read(ob.wal()).unwrap();
+    (wal.len() >= 32).then(|| u32::from_be_bytes(wal[16..20].try_into().unwrap()))
+}
+
+const STRIDE: u64 = 4096 + 24;
+
+#[test]
+fn reuse_cycles_restart_in_place_and_keep_the_file_bounded() {
+    for threshold in [2u32, 5, 16] {
+        let mut ob = Object::incremental(threshold);
+        ob.schema();
+        let mut restarts = 0;
+        let mut last_salt = try_salt1(&ob);
+        let mut max_len = 0;
+        for turn in 1..=200usize {
+            ob.conn
+                .execute(
+                    "INSERT OR REPLACE INTO items VALUES(?1, ?2, randomblob(?3))",
+                    params![
+                        (turn % 13) as i64,
+                        turn as i64,
+                        100 + (turn % 5) as i64 * 700
+                    ],
+                )
+                .unwrap();
+            ob.verify_capture(u64::from(threshold), turn).unwrap();
+            let salt = try_salt1(&ob);
+            if let (Some(new), Some(old)) = (salt, last_salt) {
+                if new != old {
+                    assert_eq!(new, old.wrapping_add(1), "one restart at a time");
+                    restarts += 1;
+                }
+            }
+            last_salt = salt;
+            max_len = max_len.max(fs::metadata(ob.wal()).unwrap().len());
+        }
+        assert!(
+            restarts >= 200 / (threshold as usize + 2) / 2,
+            "{restarts} restarts"
+        );
+        // Twice the threshold plus one transaction, rounded generously.
+        let bound = 32 + (2 * u64::from(threshold) + 8) * STRIDE;
+        assert!(
+            max_len <= bound,
+            "WAL reached {max_len} bytes, bound {bound}"
+        );
+    }
+}
+
+#[test]
+fn a_rolled_back_spill_right_after_a_reuse_checkpoint() {
+    let _spill = spill_lock();
+    // With a size limit SQLite also trims the restarted WAL at the first
+    // commit of the new generation, after the capture that saw only the
+    // rolled-back spill.
+    for limit in [-1i64, 0] {
+        let mut ob = Object::incremental(1);
+        ob.schema();
+        ob.conn
+            .pragma_update(None, "journal_size_limit", limit)
+            .unwrap();
+        // Truncated (the schema generation is oversized); start a small one.
+        ob.conn
+            .execute_batch("INSERT INTO items VALUES(9,9,x'09')")
+            .unwrap();
+        ob.verify_capture(0, 0).unwrap();
+        ob.conn
+            .execute_batch("INSERT INTO items VALUES(1,1,x'01')")
+            .unwrap();
+        ob.verify_capture(0, 1).unwrap();
+        let salt = salt1(&ob);
+        // The first write after the checkpoint restarts the log while
+        // spilling, then rolls back. Nothing is committed; the restart stays.
+        ob.conn
+            .execute_batch(
+                "PRAGMA cache_size=3; BEGIN;
+            INSERT INTO items VALUES(2,2,zeroblob(400000)); ROLLBACK",
+            )
+            .unwrap();
+        assert!(ob.verify_capture(0, 2).is_none());
+        assert!(ob.verify_capture(0, 3).is_none());
+        let spilled = fs::metadata(ob.wal()).unwrap().len();
+        assert!(spilled > 32 + 4 * STRIDE);
+        assert_eq!(try_salt1(&ob), Some(salt.wrapping_add(1)), "restarted once");
+        ob.conn
+            .execute_batch("INSERT INTO items VALUES(3,3,x'03')")
+            .unwrap();
+        let committed = fs::metadata(ob.wal()).unwrap().len();
+        if limit == 0 {
+            assert!(committed < spilled, "SQLite trimmed the restarted WAL");
+        }
+        assert_eq!(ob.verify_capture(0, 4).unwrap().pages.len(), 1);
+        ob.conn
+            .execute_batch("INSERT INTO items VALUES(4,4,x'04')")
+            .unwrap();
+        assert_eq!(ob.verify_capture(0, 5).unwrap().pages.len(), 1);
+    }
+}
+
+#[test]
+fn a_second_restart_after_a_reuse_checkpoint_is_rejected() {
+    for second in [false, true] {
+        let mut ob = Object::incremental(1);
+        ob.schema();
+        for (turn, id) in [(1, 1), (2, 2)] {
+            ob.conn
+                .execute("INSERT INTO items VALUES(?1,1,x'01')", [id])
+                .unwrap();
+            ob.verify_capture(0, turn).unwrap();
+        }
+        let len = fs::metadata(ob.wal()).unwrap().len();
+        assert!(len > 0, "checkpointed in place");
+        let salt = salt1(&ob);
+        // The expected restart.
+        ob.conn
+            .execute_batch("INSERT INTO items VALUES(3,3,x'03')")
+            .unwrap();
+        if second {
+            // An external checkpoint and a second restart without a capture
+            // in between: the previous commit would be lost.
+            ob.conn
+                .execute_batch(
+                    "PRAGMA wal_checkpoint(PASSIVE);
+                INSERT INTO items VALUES(4,4,x'04')",
+                )
+                .unwrap();
+            assert_eq!(salt1(&ob), salt.wrapping_add(2));
+            assert!(matches!(ob.capture(), Err(CaptureError::InvalidWal(_))));
+        } else {
+            assert_eq!(salt1(&ob), salt.wrapping_add(1));
+            assert_eq!(ob.verify_capture(0, 3).unwrap().pages.len(), 1);
+        }
+    }
+}
+
+#[test]
+fn a_reader_that_blocks_the_restart_extends_the_old_generation() {
+    for hold_reader in [true, false] {
+        let mut ob = Object::incremental(1);
+        ob.schema();
+        // The schema generation was oversized and truncated. Two one-frame
+        // commits make a generation above the threshold of one.
+        ob.conn
+            .execute_batch("INSERT INTO items VALUES(1,1,x'01')")
+            .unwrap();
+        ob.verify_capture(0, 1).unwrap();
+        ob.conn
+            .execute_batch("INSERT INTO items VALUES(2,2,x'02')")
+            .unwrap();
+        // A reader whose snapshot is the latest commit holds a nonzero read
+        // lock: it does not stop the full checkpoint below, but it stops the
+        // next writer from restarting the log.
+        let reader = Connection::open(&ob.path).unwrap();
+        reader.execute_batch("BEGIN; SELECT * FROM items").unwrap();
+        if !hold_reader {
+            reader.execute_batch("ROLLBACK").unwrap();
+        }
+        let len = fs::metadata(ob.wal()).unwrap().len();
+        let salt = salt1(&ob);
+        assert_eq!(ob.verify_capture(0, 2).unwrap().pages.len(), 1);
+        assert_eq!(
+            fs::metadata(ob.wal()).unwrap().len(),
+            len,
+            "reuse checkpoint"
+        );
+        ob.conn
+            .execute_batch("INSERT INTO items VALUES(3,3,x'03')")
+            .unwrap();
+        if hold_reader {
+            assert_eq!(salt1(&ob), salt, "appended to the old generation");
+            reader.execute_batch("ROLLBACK").unwrap();
+        } else {
+            assert_eq!(salt1(&ob), salt.wrapping_add(1), "restarted");
+        }
+        drop(reader);
+        assert_eq!(ob.verify_capture(0, 3).unwrap().pages.len(), 1);
+        ob.conn
+            .execute_batch("INSERT INTO items VALUES(4,4,x'04')")
+            .unwrap();
+        assert_eq!(ob.verify_capture(0, 4).unwrap().pages.len(), 1);
+    }
+}
+
+/// Review finding: with `journal_size_limit`, SQLite trims a restarted WAL.
+/// The shrink belongs to the expected restart and must not fail capture.
+#[test]
+fn a_restart_that_trims_the_wal_is_accepted() {
+    let mut ob = Object::incremental(1);
+    ob.schema();
+    ob.conn
+        .execute_batch("PRAGMA journal_size_limit=0")
+        .unwrap();
+    for (turn, id) in [(1, 1), (2, 2)] {
+        ob.conn
+            .execute("INSERT INTO items VALUES(?1,1,x'01')", [id])
+            .unwrap();
+        ob.verify_capture(0, turn).unwrap();
+    }
+    let len = fs::metadata(ob.wal()).unwrap().len();
+    let salt = salt1(&ob);
+    ob.conn
+        .execute_batch("INSERT INTO items VALUES(3,3,x'03')")
+        .unwrap();
+    assert!(
+        fs::metadata(ob.wal()).unwrap().len() < len,
+        "SQLite trimmed it"
+    );
+    assert_eq!(salt1(&ob), salt.wrapping_add(1));
+    assert_eq!(ob.verify_capture(0, 3).unwrap().pages.len(), 1);
+    // A shrink without a restart is still rejected.
+    ob.conn
+        .execute_batch("INSERT INTO items VALUES(4,4,x'04')")
+        .unwrap();
+    let wal = fs::OpenOptions::new().write(true).open(ob.wal()).unwrap();
+    wal.set_len(fs::metadata(ob.wal()).unwrap().len() - 1)
+        .unwrap();
+    assert!(matches!(ob.capture(), Err(CaptureError::InvalidWal(_))));
+}
+
+/// Review finding: a large rolled-back spill leaves a big file; the next
+/// capture of a small commit truncates it even below the frame threshold.
+#[test]
+fn a_rolled_back_spill_is_reclaimed_by_the_next_commit() {
+    let _spill = spill_lock();
+    let mut ob = Object::incremental(4);
+    ob.schema();
+    ob.conn
+        .execute_batch(
+            "PRAGMA cache_size=3; BEGIN;
+        INSERT INTO items VALUES(1,1,zeroblob(400000)); ROLLBACK",
+        )
+        .unwrap();
+    assert!(fs::metadata(ob.wal()).unwrap().len() > 32 + 16 * STRIDE);
+    // The generation still has committed frames (the schema), so this
+    // capture checkpoints and truncates although nothing new committed.
+    assert!(ob.verify_capture(0, 1).is_none());
+    assert_eq!(fs::metadata(ob.wal()).unwrap().len(), 0, "reclaimed");
+    ob.conn
+        .execute_batch("INSERT INTO items VALUES(2,2,x'02')")
+        .unwrap();
+    assert_eq!(ob.verify_capture(0, 2).unwrap().pages.len(), 1);
+    assert!(fs::metadata(ob.wal()).unwrap().len() <= 32 + 16 * STRIDE);
+    ob.conn
+        .execute_batch("INSERT INTO items VALUES(3,3,x'03')")
+        .unwrap();
+    assert_eq!(ob.verify_capture(0, 3).unwrap().pages.len(), 1);
+}
+
+#[test]
+fn a_large_transaction_truncates_instead_of_reusing() {
+    let _spill = spill_lock();
+    let mut ob = Object::incremental(4);
+    ob.schema();
+    ob.conn
+        .execute_batch("INSERT INTO items VALUES(1,1,zeroblob(400000))")
+        .unwrap();
+    ob.verify_capture(0, 1).unwrap();
+    assert_eq!(
+        fs::metadata(ob.wal()).unwrap().len(),
+        0,
+        "oversized WAL truncated"
+    );
+    for turn in 2..=30 {
+        ob.conn
+            .execute("UPDATE items SET tag=?1", [turn as i64])
+            .unwrap();
+        ob.verify_capture(0, turn).unwrap();
+        assert!(fs::metadata(ob.wal()).unwrap().len() <= 32 + 16 * STRIDE);
+    }
 }
 
 #[test]
@@ -706,5 +1000,40 @@ fn small_turn_capture_timing() {
             "incremental={incremental}, {TURNS} captures, {:?}/capture",
             sample(incremental)
         );
+    }
+}
+
+#[test]
+#[ignore = "commit latency comparison: in-place reuse against truncation"]
+fn small_turn_commit_latency_reuse_vs_truncate() {
+    const TURNS: usize = 4096;
+    fn run(reuse: bool) -> (Duration, Duration) {
+        let mut ob = Object::new();
+        ob.capturer = Some(regional_log::WalCapture::new(&ob.path).with_checkpoint_frames(256));
+        ob.conn
+            .execute_batch("CREATE TABLE counter(n INTEGER); INSERT INTO counter VALUES(0)")
+            .unwrap();
+        ob.capture().unwrap().unwrap();
+        let mut commits = Vec::with_capacity(TURNS);
+        for turn in 0..TURNS {
+            let start = Instant::now();
+            ob.conn.execute_batch("UPDATE counter SET n=n+1").unwrap();
+            commits.push(start.elapsed());
+            ob.capture().unwrap().unwrap();
+            if !reuse && turn % 256 == 255 {
+                // The previous behavior: empty the file every 256 frames.
+                ob.conn
+                    .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+                    .unwrap();
+                ob.capturer =
+                    Some(regional_log::WalCapture::new(&ob.path).with_checkpoint_frames(256));
+            }
+        }
+        commits.sort();
+        (commits[TURNS / 2], commits[TURNS * 9 / 10])
+    }
+    for reuse in [false, true, false, true] {
+        let (p50, p90) = run(reuse);
+        eprintln!("reuse={reuse}: commit p50 {p50:?}, p90 {p90:?}");
     }
 }

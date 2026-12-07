@@ -1,12 +1,14 @@
 //! Owner-side protocol: recovery under a fresh epoch and quorum appends.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::dispatch::Dispatcher;
-use crate::entry::{chain, Base, Entry, Epoch, Hash, LogPos, Payload, Seq, Stored};
+use crate::entry::{chain, Base, CodecError, Entry, Epoch, Hash, LogPos, Payload, Seq, Stored};
+use crate::pages::apply_delta;
 use crate::replica::{
     AppendReply, AppendRequest, InstallReply, InstallRequest, Replica, ReplicaError, SealReply,
 };
@@ -18,6 +20,15 @@ pub fn quorum(n: usize) -> usize {
 
 /// Default number of committed tail entries retained in leader memory.
 pub const DEFAULT_RETAIN_WINDOW: usize = 1024;
+
+/// Default byte budget for committed tail entries that every replica has
+/// already acknowledged. Past it such entries are dropped even below the
+/// retain window: no replica can need them resent. Small histories stay
+/// whole, so the head image can be rebuilt without a replica read.
+pub const DEFAULT_RETAIN_FLOOR_BYTES: usize = 256 * 1024;
+
+/// Bookkeeping cost charged per retained entry on top of its page bytes.
+const ENTRY_OVERHEAD: usize = std::mem::size_of::<Stored>();
 
 const READ_CHUNK: usize = 256;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -71,12 +82,21 @@ pub struct Leader {
     base_image: Option<Vec<u8>>,
     /// Contiguous tail entries starting at `base_seq() + 1`.
     log: Vec<Stored>,
+    /// Sum of `stored_bytes` over `log`.
+    tail_bytes: usize,
     /// Highest seq known to be committed (`0` before recovery commits `EpochStart`).
     commit: Seq,
     /// Maximum number of committed tail entries retained in memory.
     retain_window: usize,
+    /// Byte budget for retained entries that every replica already matched.
+    retain_floor_bytes: usize,
     /// Highest seq known to match our log on each replica. `None`: unknown.
     matched: Vec<Option<Seq>>,
+    /// Per replica, the highest `matched` any append of this leader got back,
+    /// recorded by the RPC job itself, so replies that arrive after their
+    /// round's quorum still count. Folded into `matched` before each round
+    /// and each trim. `0`: none.
+    acked: Arc<Vec<AtomicU64>>,
     timeout: Duration,
     dispatcher: Arc<Dispatcher>,
     /// Per-leader ordering lane so successive appends to one replica execute
@@ -239,17 +259,17 @@ impl Leader {
                     .collect();
                 let mut fetched = Err(LeaderError::NoQuorum("no source".into()));
                 for i in sources {
-                    let has_base = sealed_bases
+                    let sealed_base = sealed_bases
                         .iter()
                         .find(|(j, _)| *j == i)
-                        .is_none_or(|(_, b)| b.is_some());
-                    fetched = fetch_state_until(
+                        .and_then(|(_, b)| *b);
+                    fetched = fetch_state_parallel(
                         &dispatcher,
                         &replicas[i],
                         &key,
                         target,
                         deadline,
-                        has_base,
+                        sealed_base,
                     );
                     if fetched.is_ok() {
                         break;
@@ -272,6 +292,7 @@ impl Leader {
         };
 
         let lane = dispatcher.next_lane();
+        let tail_bytes = log.iter().map(stored_bytes).sum();
         let mut leader = Leader {
             key,
             epoch,
@@ -279,9 +300,12 @@ impl Leader {
             base,
             base_image,
             log,
+            tail_bytes,
             commit: 0,
             retain_window: DEFAULT_RETAIN_WINDOW,
+            retain_floor_bytes: DEFAULT_RETAIN_FLOOR_BYTES,
             matched: vec![None; n],
+            acked: Arc::new((0..n).map(|_| AtomicU64::new(0)).collect()),
             timeout,
             dispatcher,
             lane,
@@ -361,6 +385,131 @@ impl Leader {
         if self.poisoned.is_none() {
             self.trim_tail();
         }
+    }
+
+    /// Configure the byte budget for retained entries that every replica has
+    /// acknowledged (default: [`DEFAULT_RETAIN_FLOOR_BYTES`]). Entries beyond
+    /// it are dropped at the next trim even inside the retain window.
+    pub fn with_retain_floor_bytes(mut self, bytes: usize) -> Self {
+        self.set_retain_floor_bytes(bytes);
+        self
+    }
+
+    /// Update the floor (see [`Leader::with_retain_floor_bytes`]) and trim
+    /// immediately if uncommitted appends are not in flight.
+    pub fn set_retain_floor_bytes(&mut self, bytes: usize) {
+        self.retain_floor_bytes = bytes;
+        if self.poisoned.is_none() {
+            self.trim_tail();
+        }
+    }
+
+    /// Approximate bytes held by the retained tail (page images plus a fixed
+    /// per-entry cost).
+    pub fn tail_bytes(&self) -> usize {
+        self.tail_bytes
+    }
+
+    /// Number of turns in `base()` plus `log()`: the revision at `last()`.
+    pub fn turns(&self) -> u64 {
+        self.base.map_or(0, |b| b.turns) + self.log.iter().filter(|s| is_turn(s)).count() as u64
+    }
+
+    /// Database image at `last()`, without taking a new epoch.
+    ///
+    /// Uses memory when it can: the base image fetched during recovery (if
+    /// not yet taken or dropped by trimming) or a tail that starts at seq 1.
+    /// The base image is consumed. Otherwise reads one replica's base and
+    /// tail through `last()`; the hash chain ending at `last()` proves the
+    /// replica holds exactly this leader's history.
+    ///
+    /// The image has the same status as `log()`: for an unsettled leader it
+    /// may include adopted entries. Call `confirm()` first to expose it.
+    pub fn fetch_image(&mut self) -> Result<Vec<u8>, LeaderError> {
+        if let Some(e) = &self.poisoned {
+            return Err(e.clone());
+        }
+        let corrupt = |e: CodecError| LeaderError::Corrupt(format!("rebuild image: {e}"));
+        if self.base.is_none() || self.base_image.is_some() {
+            let mut image = self.base_image.take().unwrap_or_default();
+            for s in &self.log {
+                if let Payload::Turn { delta, .. } = &s.entry.payload {
+                    apply_delta(&mut image, delta).map_err(corrupt)?;
+                }
+            }
+            return Ok(image);
+        }
+        let target = self
+            .last()
+            .expect("a leader with a base has a last position");
+        let turns = self.turns();
+        let deadline = Instant::now() + self.timeout;
+        // Replicas known to hold `target` first; any other may still have it.
+        let mut order: Vec<usize> = (0..self.replicas.len()).collect();
+        order.sort_by_key(|&i| self.matched[i].is_none_or(|m| m < target.seq));
+        // Ask one source at a time, starting another after an equal share of
+        // the deadline (or at once on a failure), but keep every request
+        // eligible: the first verified answer before the deadline wins. A
+        // hung source thus delays the read by one share, and uniformly slow
+        // sources still answer.
+        let hedge = self.timeout / order.len().max(1) as u32;
+        let (tx, rx) = mpsc::channel();
+        let mut pending = order.into_iter();
+        let mut outstanding = 0usize;
+        let mut failure = LeaderError::NoQuorum("no replica holds the head".into());
+        let mut launch = |outstanding: &mut usize| -> bool {
+            let Some(i) = pending.next() else {
+                return false;
+            };
+            let key = Arc::clone(&self.key);
+            self.dispatcher.submit(&self.replicas[i], i, &tx, move |r| {
+                Ok(fetch_state(r, &key, target, true))
+            });
+            *outstanding += 1;
+            true
+        };
+        launch(&mut outstanding);
+        let mut next_hedge = Instant::now() + hedge;
+        while outstanding > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let wait = deadline.min(next_hedge).saturating_duration_since(now);
+            let (i, result) = match rx.recv_timeout(wait) {
+                Ok(reply) => reply,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if Instant::now() >= next_hedge {
+                        launch(&mut outstanding);
+                        next_hedge = Instant::now() + hedge;
+                    }
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            outstanding -= 1;
+            let verified = match result {
+                Ok(Ok(state)) => rebuild(state, turns, target).map_err(|e| {
+                    LeaderError::Corrupt(format!("rebuild image from replica {i}: {e}"))
+                }),
+                Ok(Err(e)) => Err(e),
+                Err(e) => Err(LeaderError::NoQuorum(format!("read: {e}"))),
+            };
+            match verified {
+                Ok(image) => return Ok(image),
+                Err(e) => {
+                    failure = e;
+                    // Try the next source now rather than at the next share.
+                    if launch(&mut outstanding) {
+                        next_hedge = Instant::now() + hedge;
+                    }
+                }
+            }
+        }
+        if outstanding > 0 {
+            failure = LeaderError::NoQuorum("image read timed out".into());
+        }
+        Err(failure)
     }
 
     pub fn last(&self) -> Option<LogPos> {
@@ -472,6 +621,7 @@ impl Leader {
             payloads.insert(0, Payload::EpochStart);
         }
         let committed_tail_len = self.log.len();
+        let committed_tail_bytes = self.tail_bytes;
         let result = self.replicate(payloads);
         match result {
             Ok(mut positions) => {
@@ -495,6 +645,7 @@ impl Leader {
                 // `log()` promises committed entries only. The uncertain entries
                 // may still survive on replicas, where a later recovery decides.
                 self.log.truncate(committed_tail_len);
+                self.tail_bytes = committed_tail_bytes;
                 self.poisoned = Some(e.clone());
                 Err(e)
             }
@@ -527,15 +678,68 @@ impl Leader {
         self.pos_at(p.seq).is_some_and(|known| known == *p)
     }
 
+    /// Fold acknowledgements recorded by the RPC jobs into `matched`,
+    /// including replies that arrived after their round's quorum. An
+    /// `Ok { matched }` describes this leader's own log, which only grows
+    /// while the leader is unpoisoned, so it stays true.
+    fn drain_late(&mut self) {
+        let last = self.base_seq() + self.log.len() as u64;
+        for (i, acked) in self.acked.iter().enumerate() {
+            let m = acked.load(Ordering::Acquire);
+            if m > 0 && m <= last {
+                self.matched[i] = Some(self.matched[i].map_or(m, |prev| prev.max(m)));
+            }
+        }
+    }
+
+    /// Apply acknowledgements that arrived since the last append and trim the
+    /// tail accordingly. Cheap; owners call it when they revisit a key so an
+    /// idle leader does not keep entries every replica has since stored.
+    pub fn trim(&mut self) {
+        if self.poisoned.is_none() {
+            self.trim_tail();
+        }
+    }
+
+    /// Whether `p` is a position on this leader's history that it still
+    /// knows (its base or a retained tail entry).
+    pub fn contains(&self, p: &LogPos) -> bool {
+        self.position_matches(p)
+    }
+
+    /// Drop committed entries from the front of the tail: beyond the retain
+    /// window, and beyond the byte floor once every replica holds them.
+    /// Either way a lagging replica still catches up: from `matched` with
+    /// the retained suffix, or through an installed base.
     fn trim_tail(&mut self) {
+        self.drain_late();
         let base_seq = self.base_seq();
         let committed_in_tail =
             usize::try_from(self.commit.saturating_sub(base_seq)).unwrap_or(usize::MAX);
         let committed_in_tail = committed_in_tail.min(self.log.len());
-        if committed_in_tail <= self.retain_window {
+        let mut drop_count = committed_in_tail.saturating_sub(self.retain_window);
+        let mut bytes = self.tail_bytes
+            - self.log[..drop_count]
+                .iter()
+                .map(stored_bytes)
+                .sum::<usize>();
+        // Seq through which every replica is known to match this log.
+        let everywhere = self
+            .matched
+            .iter()
+            .map(|m| m.unwrap_or(0))
+            .min()
+            .unwrap_or(0);
+        let everywhere_in_tail = usize::try_from(everywhere.saturating_sub(base_seq))
+            .unwrap_or(usize::MAX)
+            .min(committed_in_tail);
+        while drop_count < everywhere_in_tail && bytes > self.retain_floor_bytes {
+            bytes -= stored_bytes(&self.log[drop_count]);
+            drop_count += 1;
+        }
+        if drop_count == 0 {
             return;
         }
-        let drop_count = committed_in_tail - self.retain_window;
         let mut turns = self.base.map_or(0, |b| b.turns);
         let mut due = self.base.and_then(|b| b.due);
         for stored in &self.log[..drop_count] {
@@ -548,9 +752,16 @@ impl Leader {
         self.base = Some(BaseMeta { pos, turns, due });
         self.base_image = None;
         self.log.drain(..drop_count);
+        self.tail_bytes = bytes;
+        // Return the slack of a tail that was once long (for example while a
+        // replica was down) instead of keeping its peak capacity.
+        if self.log.capacity() > 64 && self.log.capacity() > 4 * self.log.len() {
+            self.log.shrink_to(2 * self.log.len());
+        }
     }
 
     fn replicate(&mut self, payloads: Vec<Payload>) -> Result<Vec<LogPos>, LeaderError> {
+        self.drain_late();
         let base_seq = self.base_seq();
         let first_tail_idx = self.log.len();
         let first = base_seq + first_tail_idx as u64 + 1;
@@ -562,7 +773,9 @@ impl Leader {
                 payload,
             };
             let hash = chain(&prev, &entry);
-            self.log.push(Stored { entry, hash });
+            let stored = Stored { entry, hash };
+            self.tail_bytes += stored_bytes(&stored);
+            self.log.push(stored);
         }
         let target = base_seq + self.log.len() as u64;
         let n = self.replicas.len();
@@ -574,11 +787,13 @@ impl Leader {
         // Send only the new entries. A replica that lacks their predecessor
         // answers Mismatch with its last position, and the rewind below sends
         // the missing suffix (or installs a base if the replica fell behind
-        // the leader's base).
+        // the leader's base). Every replica gets the same request, built once.
+        let shared = Arc::new(self.request_from(first - 1));
         for i in 0..n {
-            self.send(i, first - 1, &tx);
+            self.send_request(i, Arc::clone(&shared), &tx);
             outstanding += 1;
         }
+        drop(shared);
         let mut rewinds = vec![0u8; n];
         let mut acked = 0;
         while acked < need && outstanding > 0 {
@@ -653,6 +868,25 @@ impl Leader {
 
     /// Send replica `i` every entry after seq `from` (`from >= base_seq()`).
     fn send(&self, i: usize, from: Seq, tx: &mpsc::Sender<Reply<AppendReply>>) {
+        self.send_request(i, Arc::new(self.request_from(from)), tx);
+    }
+
+    fn send_request(
+        &self,
+        i: usize,
+        req: Arc<AppendRequest>,
+        tx: &mpsc::Sender<Reply<AppendReply>>,
+    ) {
+        let key = Arc::clone(&self.key);
+        let acked = Arc::clone(&self.acked);
+        self.dispatcher
+            .submit_ordered(&self.replicas[i], self.lane, i, tx, move |r| {
+                record_ack(&acked, i, r.append(&key, &req))
+            });
+    }
+
+    /// The append request carrying every entry after seq `from`.
+    fn request_from(&self, from: Seq) -> AppendRequest {
         let base_seq = self.base_seq();
         debug_assert!(from >= base_seq && from <= base_seq + self.log.len() as u64);
         let prev_hash = if from == 0 {
@@ -666,7 +900,7 @@ impl Leader {
             self.log[(from - base_seq - 1) as usize].hash
         };
         let start_idx = (from - base_seq) as usize;
-        let req = AppendRequest {
+        AppendRequest {
             leader_epoch: self.epoch,
             prev_seq: from,
             prev_hash,
@@ -675,12 +909,7 @@ impl Leader {
                 .map(|s| s.entry.clone())
                 .collect(),
             commit: self.commit,
-        };
-        let key = Arc::clone(&self.key);
-        self.dispatcher
-            .submit_ordered(&self.replicas[i], self.lane, i, tx, move |r| {
-                r.append(&key, &req)
-            });
+        }
     }
 
     /// Fetch a base from another replica whose position is on our committed
@@ -705,6 +934,7 @@ impl Leader {
         let key = Arc::clone(&self.key);
         let epoch = self.epoch;
         let commit = self.commit;
+        let acked = Arc::clone(&self.acked);
         let dispatcher = Arc::clone(&self.dispatcher);
         let others: Vec<Arc<dyn Replica>> = self
             .replicas
@@ -792,7 +1022,7 @@ impl Leader {
                     entries: tail[start_idx..].iter().map(|s| s.entry.clone()).collect(),
                     commit,
                 };
-                target_replica.append(&key, &req)
+                record_ack(&acked, i, target_replica.append(&key, &req))
             },
         );
     }
@@ -860,6 +1090,55 @@ pub fn committed_empty_with_dispatcher(
 
 type Reply<T> = (usize, Result<T, ReplicaError>);
 
+/// The image at `target` from a fetched base and tail, checking that it has
+/// the expected number of turns.
+fn rebuild(
+    (base, log): (Option<Base>, Vec<Stored>),
+    turns: u64,
+    target: LogPos,
+) -> Result<Vec<u8>, String> {
+    let mut fetched_turns = base.as_ref().map_or(0, |b| b.turns);
+    let mut image = base.map(|b| b.image).unwrap_or_default();
+    for s in &log {
+        if let Payload::Turn { delta, .. } = &s.entry.payload {
+            apply_delta(&mut image, delta).map_err(|e| e.to_string())?;
+            fetched_turns += 1;
+        }
+    }
+    if fetched_turns != turns {
+        return Err(format!(
+            "{fetched_turns} turns at seq {}, expected {turns}",
+            target.seq
+        ));
+    }
+    Ok(image)
+}
+
+/// Record replica `i`'s acknowledgement in `acked` and pass the reply on.
+fn record_ack(
+    acked: &[AtomicU64],
+    i: usize,
+    reply: Result<AppendReply, ReplicaError>,
+) -> Result<AppendReply, ReplicaError> {
+    if let Ok(AppendReply::Ok { matched }) = &reply {
+        acked[i].fetch_max(*matched, Ordering::AcqRel);
+    }
+    reply
+}
+
+fn is_turn(s: &Stored) -> bool {
+    matches!(s.entry.payload, Payload::Turn { .. })
+}
+
+/// Memory charged for one retained entry.
+fn stored_bytes(s: &Stored) -> usize {
+    ENTRY_OVERHEAD
+        + match &s.entry.payload {
+            Payload::EpochStart => 0,
+            Payload::Turn { delta, .. } => delta.content_bytes(),
+        }
+}
+
 fn recv_until<T>(rx: &mpsc::Receiver<T>, deadline: Instant) -> Option<T> {
     let wait = deadline.saturating_duration_since(Instant::now());
     rx.recv_timeout(wait).ok()
@@ -887,6 +1166,62 @@ fn fetch_state_until(
     }
 }
 
+/// Recovery's fetch from a replica whose seal reported `sealed_base`. When
+/// it reported a base below `target`, the base and the first tail chunk
+/// after it are requested in parallel, saving a round trip. If the replica
+/// compacted in between, the sequential fetch runs instead.
+fn fetch_state_parallel(
+    dispatcher: &Dispatcher,
+    replica: &Arc<dyn Replica>,
+    key: &str,
+    target: LogPos,
+    deadline: Instant,
+    sealed_base: Option<LogPos>,
+) -> Result<(Option<Base>, Vec<Stored>), LeaderError> {
+    let Some(bp) = sealed_base.filter(|bp| bp.seq < target.seq) else {
+        return fetch_state_until(
+            dispatcher,
+            replica,
+            key,
+            target,
+            deadline,
+            sealed_base.is_some(),
+        );
+    };
+    let key_arc: Arc<str> = key.into();
+    let (btx, brx) = mpsc::channel();
+    let k = Arc::clone(&key_arc);
+    dispatcher.submit(replica, 0, &btx, move |r| r.base(&k));
+    let (rtx, rrx) = mpsc::channel();
+    let want = usize::try_from(target.seq - bp.seq)
+        .unwrap_or(usize::MAX)
+        .min(READ_CHUNK);
+    let k = Arc::clone(&key_arc);
+    dispatcher.submit(replica, 0, &rtx, move |r| r.read(&k, bp.seq + 1, want));
+    let base = recv_until(&brx, deadline);
+    let chunk = recv_until(&rrx, deadline);
+    let (Some((_, base)), Some((_, chunk))) = (base, chunk) else {
+        return Err(LeaderError::NoQuorum("read timed out".into()));
+    };
+    match (base, chunk) {
+        (Ok(Some(base)), Ok(chunk)) if base.pos == bp => {
+            let (tx, rx) = mpsc::channel();
+            dispatcher.submit(replica, 0, &tx, move |r| {
+                Ok(read_tail(r, &key_arc, target, Some(base), Some(chunk)))
+            });
+            match recv_until(&rx, deadline) {
+                Some((_, Ok(result))) => result,
+                Some((_, Err(e))) => Err(LeaderError::NoQuorum(format!("read: {e}"))),
+                None => Err(LeaderError::NoQuorum("read timed out".into())),
+            }
+        }
+        (Err(ReplicaError::Invalid(m)), _) => Err(LeaderError::Corrupt(format!("base: {m}"))),
+        (Err(ReplicaError::Unavailable(m)), _) => Err(LeaderError::NoQuorum(format!("base: {m}"))),
+        // The replica compacted (or its log changed) after the seal reply.
+        _ => fetch_state_until(dispatcher, replica, key, target, deadline, true),
+    }
+}
+
 /// Read a replica's base (if its seal reply reported one) and its tail
 /// through `target`. Skipping `base()` when the seal reported none saves a
 /// round trip; if the replica compacts in between, the tail read reports
@@ -905,6 +1240,18 @@ fn fetch_state(
     } else {
         None
     };
+    read_tail(replica, key, target, base, None)
+}
+
+/// Verify `base` and read the tail after it through `target`. `prefetched`
+/// is the replica's answer to the first chunk's read, if already made.
+fn read_tail(
+    replica: &dyn Replica,
+    key: &str,
+    target: LogPos,
+    base: Option<Base>,
+    mut prefetched: Option<Vec<Stored>>,
+) -> Result<(Option<Base>, Vec<Stored>), LeaderError> {
     if let Some(b) = &base {
         b.verify()
             .map_err(|e| LeaderError::Corrupt(format!("base verify: {e}")))?;
@@ -931,13 +1278,16 @@ fn fetch_state(
     while start_seq + log.len() as u64 <= target.seq {
         let from = start_seq + log.len() as u64;
         let want = ((target.seq - from + 1) as usize).min(READ_CHUNK);
-        let chunk = replica.read(key, from, want).map_err(|e| match e {
-            ReplicaError::Unavailable(m) => LeaderError::NoQuorum(format!("read: {m}")),
-            ReplicaError::Invalid(m) if m == "compacted" => {
-                LeaderError::NoQuorum("replica compacted during recovery".into())
-            }
-            ReplicaError::Invalid(m) => LeaderError::Corrupt(format!("read: {m}")),
-        })?;
+        let chunk = match prefetched.take() {
+            Some(chunk) => chunk,
+            None => replica.read(key, from, want).map_err(|e| match e {
+                ReplicaError::Unavailable(m) => LeaderError::NoQuorum(format!("read: {m}")),
+                ReplicaError::Invalid(m) if m == "compacted" => {
+                    LeaderError::NoQuorum("replica compacted during recovery".into())
+                }
+                ReplicaError::Invalid(m) => LeaderError::Corrupt(format!("read: {m}")),
+            })?,
+        };
         if chunk.is_empty() || chunk.len() > want {
             return Err(LeaderError::NoQuorum(format!(
                 "read from seq {from} returned {} entries",
@@ -947,10 +1297,11 @@ fn fetch_state(
         for (k, s) in chunk.into_iter().enumerate() {
             let seq = from + k as u64;
             // Each read is a consistent snapshot of the replica's log, but a
-            // newer owner may truncate it between reads. A break at the start
-            // of a later chunk is that race, not corruption.
+            // newer owner may truncate it (or install a new base) between
+            // calls. A break at the start of a later chunk, or between the
+            // base and the first chunk, is that race, not corruption.
             if k == 0
-                && from > start_seq
+                && (from > start_seq || base.is_some())
                 && (s.entry.epoch < prev_epoch || chain(&prev, &s.entry) != s.hash)
             {
                 return Err(LeaderError::NoQuorum(
@@ -1972,5 +2323,501 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(dispatcher.in_flight(&hung), 0);
+    }
+
+    /// Counts every call by kind before delegating to a `MemReplica`.
+    struct Counting {
+        inner: Arc<MemReplica>,
+        seals: std::sync::atomic::AtomicUsize,
+        appends: std::sync::atomic::AtomicUsize,
+        reads: std::sync::atomic::AtomicUsize,
+        bases: std::sync::atomic::AtomicUsize,
+        /// Delay applied to appends, to make this replica the straggler.
+        append_delay: Duration,
+    }
+
+    impl Counting {
+        fn new(inner: Arc<MemReplica>, append_delay: Duration) -> Arc<Self> {
+            Arc::new(Counting {
+                inner,
+                seals: Default::default(),
+                appends: Default::default(),
+                reads: Default::default(),
+                bases: Default::default(),
+                append_delay,
+            })
+        }
+        fn calls(&self) -> [usize; 4] {
+            use std::sync::atomic::Ordering::SeqCst;
+            [
+                self.seals.load(SeqCst),
+                self.appends.load(SeqCst),
+                self.reads.load(SeqCst),
+                self.bases.load(SeqCst),
+            ]
+        }
+    }
+
+    impl Replica for Counting {
+        fn seal(&self, k: &str, e: Epoch) -> Result<SealReply, ReplicaError> {
+            self.seals.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.seal(k, e)
+        }
+        fn append(&self, k: &str, r: &AppendRequest) -> Result<AppendReply, ReplicaError> {
+            self.appends
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if !self.append_delay.is_zero() {
+                thread::sleep(self.append_delay);
+            }
+            self.inner.append(k, r)
+        }
+        fn read(&self, k: &str, from: Seq, max: usize) -> Result<Vec<Stored>, ReplicaError> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.read(k, from, max)
+        }
+        fn due(&self, now: i64, limit: usize) -> Result<Vec<(String, i64)>, ReplicaError> {
+            self.inner.due(now, limit)
+        }
+        fn install(&self, k: &str, r: &InstallRequest) -> Result<InstallReply, ReplicaError> {
+            self.inner.install(k, r)
+        }
+        fn base(&self, k: &str) -> Result<Option<Base>, ReplicaError> {
+            self.bases.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.base(k)
+        }
+    }
+
+    fn counting_cluster(
+        mem: &[Arc<MemReplica>],
+        delays: &[u64],
+    ) -> (Vec<Arc<Counting>>, Vec<Arc<dyn Replica>>) {
+        let counting: Vec<Arc<Counting>> = mem
+            .iter()
+            .zip(delays)
+            .map(|(m, d)| Counting::new(Arc::clone(m), Duration::from_millis(*d)))
+            .collect();
+        let reps = counting
+            .iter()
+            .map(|c| Arc::clone(c) as Arc<dyn Replica>)
+            .collect();
+        (counting, reps)
+    }
+
+    fn total_calls(counting: &[Arc<Counting>]) -> [usize; 4] {
+        counting.iter().fold([0; 4], |mut acc, c| {
+            for (a, n) in acc.iter_mut().zip(c.calls()) {
+                *a += n;
+            }
+            acc
+        })
+    }
+
+    /// Wait until every replica holds the same base and tail, so a replica
+    /// can stand for the committed state.
+    fn settle_mem(mem: &[Arc<MemReplica>]) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let state = |m: &MemReplica| (m.stored_base("k").map(|b| b.pos), m.entries("k"));
+        while mem.windows(2).any(|w| state(&w[0]) != state(&w[1])) {
+            assert!(Instant::now() < deadline, "replicas did not settle");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// The committed image at `last`, rebuilt independently from a replica.
+    fn replica_image(mem: &MemReplica) -> Vec<u8> {
+        let mut img = mem.stored_base("k").map(|b| b.image).unwrap_or_default();
+        for s in mem.entries("k") {
+            if let Payload::Turn { delta, .. } = &s.entry.payload {
+                apply_delta(&mut img, delta).unwrap();
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn fetch_image_uses_memory_for_a_whole_history() {
+        let (mem, _) = cluster(3);
+        let (counting, reps) = counting_cluster(&mem, &[0, 0, 0]);
+        let mut a = Leader::recover("k", 1, reps).unwrap();
+        let mut expected = Vec::new();
+        for t in 1..=5 {
+            let payload = turn_page(t as u32, 5, t, None);
+            if let Payload::Turn { delta, .. } = &payload {
+                apply_delta(&mut expected, delta).unwrap();
+            }
+            a.append(payload).unwrap();
+        }
+        // Appends to the straggler may still be running; count the rest.
+        let reads = |c: &[Arc<Counting>]| {
+            let t = total_calls(c);
+            [t[0], t[2], t[3]]
+        };
+        let before = reads(&counting);
+        let image = a.fetch_image().unwrap();
+        assert_eq!(reads(&counting), before, "no replica call");
+        assert_eq!(image, expected);
+        assert_eq!(a.turns(), 5);
+        // It can be rebuilt again, still from memory.
+        assert_eq!(a.fetch_image().unwrap(), image);
+        assert_eq!(reads(&counting), before);
+    }
+
+    #[test]
+    fn fetch_image_after_recovery_consumes_the_base_image_then_reads_a_replica() {
+        let (mem, plain) = cluster_with_compaction(3, 4, 0);
+        let mut a = Leader::recover("k", 1, plain.clone()).unwrap();
+        for t in 1..=12u8 {
+            a.append(turn_page(u32::from(t % 3) + 1, 3, t, Some(i64::from(t))))
+                .unwrap();
+        }
+        // Propagate the last commit index so every replica compacts.
+        a.confirm().unwrap();
+        a.append(turn_page(1, 3, 99, None)).unwrap();
+        drop(a);
+        settle_mem(&mem);
+        let (counting, reps) = counting_cluster(&mem, &[0, 0, 0]);
+        let mut b = Leader::recover("k", 2, reps).unwrap();
+        assert!(b.base().is_some(), "recovered from a base");
+        // Let the EpochStart reach the third replica before counting.
+        settle_mem(&mem);
+        let expected = replica_image(&mem[0]);
+        let before = total_calls(&counting);
+        assert_eq!(b.fetch_image().unwrap(), expected);
+        assert_eq!(
+            total_calls(&counting),
+            before,
+            "the recovered base image is used"
+        );
+        assert!(b.take_base_image().is_none(), "and consumed");
+        // Now the base image is gone: one replica serves base and tail.
+        let image = b.fetch_image().unwrap();
+        assert_eq!(image, expected);
+        let after = total_calls(&counting);
+        assert_eq!(after[0], before[0], "no seal");
+        assert_eq!(after[1], before[1], "no append");
+        assert_eq!(after[3] - before[3], 1, "one base read");
+        assert_eq!(b.epoch(), 2);
+        assert!(mem.iter().all(|m| m.promised("k") == 2));
+    }
+
+    #[test]
+    fn fetch_image_detects_a_rewritten_log() {
+        let (mem, reps) = cluster(3);
+        let mut a = Leader::recover("k", 1, reps.clone())
+            .unwrap()
+            .with_retain_floor_bytes(0);
+        for t in 1..=4 {
+            a.append(turn(t)).unwrap();
+        }
+        a.set_retain_window(0);
+        assert!(
+            a.base().is_some(),
+            "tail trimmed: the image needs a replica"
+        );
+        // A newer owner adopts everything, then replaces it on every replica
+        // after an uncommitted-looking rewrite: simulate by a newer owner that
+        // never saw turn 4 and overwrote it.
+        mem[0].set_down(true);
+        let mut b = Leader::recover("k", 2, reps.clone()).unwrap();
+        b.append(turn(50)).unwrap();
+        mem[0].set_down(false);
+        mem[1].set_down(true);
+        b.append(turn(51)).unwrap();
+        mem[1].set_down(false);
+        // Every replica now holds b's history, which extends a's (b adopted
+        // all of a's committed entries), so a still rebuilds its own state:
+        // the chain through a's last position is intact.
+        let image = a.fetch_image().unwrap();
+        let mut expected = Vec::new();
+        for t in 1..=4u8 {
+            apply_delta(
+                &mut expected,
+                &PageDelta {
+                    page_size: 512,
+                    db_pages: 1,
+                    pages: vec![(1, vec![t; 512])],
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(image, expected);
+        // A replica that holds a different entry at a's last position
+        // cannot serve a's image.
+        let (mem2, reps2) = cluster(3);
+        let mut c = Leader::recover("k", 1, reps2.clone())
+            .unwrap()
+            .with_retain_floor_bytes(0);
+        c.append(turn(1)).unwrap();
+        mem2[1].set_down(true);
+        mem2[2].set_down(true);
+        assert!(c.append(turn(2)).is_err(), "turn 2 only on replica 0");
+        mem2[1].set_down(false);
+        mem2[2].set_down(false);
+        mem2[0].set_down(true);
+        let mut d = Leader::recover("k", 2, reps2.clone())
+            .unwrap()
+            .with_retain_floor_bytes(0);
+        d.append(turn(3)).unwrap();
+        d.set_retain_window(0);
+        assert!(d.base().is_some());
+        // Replica 0 still holds the stale turn 2 at seq 3's predecessor
+        // position; d must read from replicas 1 or 2 instead.
+        mem2[0].set_down(false);
+        mem2[1].set_down(true);
+        let image = d.fetch_image().unwrap();
+        assert_eq!(image, vec![3; 512]);
+        // With only the stale replica reachable there is no source.
+        mem2[2].set_down(true);
+        assert!(d.fetch_image().is_err());
+        assert!(d.poisoned().is_none(), "a failed rebuild writes nothing");
+    }
+
+    #[test]
+    fn late_acks_let_the_tail_shrink_to_its_floor() {
+        let (mem, _) = cluster(3);
+        // Replica 2 always answers after the quorum has formed.
+        let (_counting, reps) = counting_cluster(&mem, &[0, 0, 3]);
+        let mut a = Leader::recover("k", 1, reps)
+            .unwrap()
+            .with_retain_floor_bytes(0);
+        for t in 0..40u8 {
+            a.append(turn(t)).unwrap();
+            // Steady state: the straggler finishes before the next append.
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            a.log().len() <= 3,
+            "tail kept {} entries although every replica acked them",
+            a.log().len()
+        );
+        assert!(a.tail_bytes() <= 3 * (512 + ENTRY_OVERHEAD));
+        assert_eq!(a.turns(), 40);
+        // Nothing was lost: every replica converges and the image rebuilds.
+        settle_mem(&mem);
+        assert_eq!(mem[2].entries("k").len(), 41);
+        assert_eq!(a.fetch_image().unwrap(), vec![39; 512]);
+    }
+
+    #[test]
+    fn the_floor_keeps_small_histories_whole() {
+        let (_mem, reps) = cluster(3);
+        let mut a = Leader::recover("k", 1, reps).unwrap();
+        for t in 0..40u8 {
+            a.append(turn(t)).unwrap();
+        }
+        thread::sleep(Duration::from_millis(20));
+        a.set_retain_window(DEFAULT_RETAIN_WINDOW);
+        assert_eq!(a.log().len(), 41, "40 small turns fit in the default floor");
+        assert!(a.base().is_none());
+    }
+
+    #[test]
+    fn a_down_replica_keeps_its_suffix_and_catches_up_without_install() {
+        let (mem, reps) = cluster(3);
+        let mut a = Leader::recover("k", 1, reps)
+            .unwrap()
+            .with_retain_floor_bytes(0);
+        a.append(turn(0)).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        mem[2].set_down(true);
+        for t in 1..=20u8 {
+            a.append(turn(t)).unwrap();
+        }
+        // Replica 2 matched only through seq 2, so seq 3.. stay in memory.
+        assert!(a.base().is_none_or(|(p, _, _)| p.seq <= 2));
+        assert!(a.log().len() >= 20);
+        mem[2].set_down(false);
+        mem[0].set_down(true);
+        a.append(turn(21)).unwrap();
+        assert_eq!(mem[2].entries("k").len(), 23);
+        assert!(
+            mem[2].stored_base("k").is_none(),
+            "caught up by entries, not install"
+        );
+        mem[0].set_down(false);
+        for t in 22..72u8 {
+            a.append(turn(t)).unwrap();
+            thread::sleep(Duration::from_millis(5));
+            if a.log().len() <= 1 {
+                break;
+            }
+        }
+        a.set_retain_floor_bytes(0);
+        assert!(
+            a.log().len() <= 1,
+            "tail {} after every replica caught up",
+            a.log().len()
+        );
+    }
+
+    #[test]
+    fn trimming_returns_the_capacity_of_a_long_tail() {
+        let (mem, reps) = cluster(3);
+        let mut a = Leader::recover("k", 1, reps)
+            .unwrap()
+            .with_retain_floor_bytes(0);
+        mem[2].set_down(true);
+        for t in 0..300u16 {
+            a.append(turn(t as u8)).unwrap();
+        }
+        assert!(a.log.capacity() >= 300);
+        mem[2].set_down(false);
+        // The straggler is rewound when its mismatch beats the quorum, and
+        // its catch-up ack is drained by a later round.
+        for _ in 0..50 {
+            a.append(turn(1)).unwrap();
+            thread::sleep(Duration::from_millis(5));
+            if a.log.len() <= 1 {
+                break;
+            }
+        }
+        a.set_retain_floor_bytes(0);
+        assert!(a.log.len() <= 1, "tail {}", a.log.len());
+        assert!(a.log.capacity() <= 64, "capacity {}", a.log.capacity());
+    }
+
+    #[test]
+    fn recovery_fetches_base_and_tail_in_parallel_and_survives_compaction_after_seal() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        /// Compacts its whole log the first time its base is read, after its
+        /// seal reply already reported the older base.
+        struct CompactOnBase {
+            inner: Arc<MemReplica>,
+            armed: AtomicBool,
+            reads: std::sync::atomic::AtomicUsize,
+        }
+        impl Replica for CompactOnBase {
+            fn seal(&self, k: &str, e: Epoch) -> Result<SealReply, ReplicaError> {
+                self.inner.seal(k, e)
+            }
+            fn append(&self, k: &str, r: &AppendRequest) -> Result<AppendReply, ReplicaError> {
+                self.inner.append(k, r)
+            }
+            fn read(&self, k: &str, from: Seq, max: usize) -> Result<Vec<Stored>, ReplicaError> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                self.inner.read(k, from, max)
+            }
+            fn due(&self, now: i64, limit: usize) -> Result<Vec<(String, i64)>, ReplicaError> {
+                self.inner.due(now, limit)
+            }
+            fn install(&self, k: &str, r: &InstallRequest) -> Result<InstallReply, ReplicaError> {
+                self.inner.install(k, r)
+            }
+            fn base(&self, k: &str) -> Result<Option<Base>, ReplicaError> {
+                if self.armed.swap(false, Ordering::SeqCst) {
+                    let entries = self.inner.entries(k);
+                    let base =
+                        crate::pages::fold_base(self.inner.stored_base(k).as_ref(), &entries)
+                            .unwrap();
+                    let promised = self.inner.promised(k);
+                    self.inner
+                        .install(
+                            k,
+                            &InstallRequest {
+                                leader_epoch: promised,
+                                base,
+                            },
+                        )
+                        .unwrap();
+                }
+                self.inner.base(k)
+            }
+        }
+
+        let (mem, plain) = cluster_with_compaction(3, 4, 0);
+        let mut a = Leader::recover("k", 1, plain).unwrap();
+        for t in 1..=9u8 {
+            a.append(turn(t)).unwrap();
+        }
+        a.confirm().unwrap();
+        a.append(turn(10)).unwrap();
+        drop(a);
+        settle_mem(&mem);
+        assert!(mem.iter().all(|m| m.stored_base("k").is_some()));
+        assert!(mem.iter().all(|m| !m.entries("k").is_empty()));
+        let expected = replica_image(&mem[0]);
+        let wrapped: Vec<Arc<CompactOnBase>> = mem
+            .iter()
+            .map(|m| {
+                Arc::new(CompactOnBase {
+                    inner: Arc::clone(m),
+                    armed: AtomicBool::new(true),
+                    reads: Default::default(),
+                })
+            })
+            .collect();
+        let reps: Vec<Arc<dyn Replica>> = wrapped
+            .iter()
+            .map(|w| Arc::clone(w) as Arc<dyn Replica>)
+            .collect();
+        let mut b = Leader::recover("k", 2, reps).unwrap();
+        assert_eq!(materialize_leader(&mut b), expected);
+        assert_eq!(
+            turn_tags(b.log()),
+            Vec::<u8>::new(),
+            "only the new base remains"
+        );
+        // Without the race, the parallel fetch reads the tail in one call.
+        let (mem, plain) = cluster_with_compaction(3, 4, 0);
+        let mut a = Leader::recover("k", 1, plain).unwrap();
+        for t in 1..=9u8 {
+            a.append(turn(t)).unwrap();
+        }
+        a.confirm().unwrap();
+        a.append(turn(10)).unwrap();
+        drop(a);
+        settle_mem(&mem);
+        let (counting, reps) = counting_cluster(&mem, &[0, 0, 0]);
+        let mut c = Leader::recover("k", 2, reps).unwrap();
+        assert_eq!(materialize_leader(&mut c), replica_image(&mem[0]));
+        let calls = total_calls(&counting);
+        assert_eq!(calls[3], 1, "one base read");
+        assert_eq!(calls[2], 1, "one tail read");
+    }
+
+    #[test]
+    fn acks_of_a_straggler_many_rounds_behind_still_trim_the_tail() {
+        let (mem, _) = cluster(3);
+        // Replica 2 falls far behind: back-to-back appends queue on its lane.
+        let (_counting, reps) = counting_cluster(&mem, &[0, 0, 3]);
+        let mut a = Leader::recover("k", 1, reps)
+            .unwrap()
+            .with_retain_floor_bytes(0);
+        for t in 0..60u8 {
+            a.append(turn(t)).unwrap();
+        }
+        assert!(a.log().len() > 20, "the straggler holds the tail back");
+        // An idle owner: no further append, only a revisit.
+        settle_mem(&mem);
+        thread::sleep(Duration::from_millis(10));
+        a.trim();
+        assert!(
+            a.log().len() <= 1,
+            "tail {} after every replica acked",
+            a.log().len()
+        );
+        assert_eq!(a.fetch_image().unwrap(), vec![59; 512]);
+    }
+
+    #[test]
+    fn contains_knows_only_its_own_history() {
+        let (mem, reps) = cluster(3);
+        let mut a = Leader::recover("k", 1, reps.clone()).unwrap();
+        let p1 = a.append(turn(1)).unwrap();
+        mem[1].set_down(true);
+        mem[2].set_down(true);
+        let x = a.last().map(|p| p.seq + 1);
+        assert!(a.append(turn(2)).is_err());
+        mem[1].set_down(false);
+        mem[2].set_down(false);
+        mem[0].set_down(true);
+        let mut b = Leader::recover("k", 2, reps).unwrap();
+        let y = b.append(turn(3)).unwrap();
+        assert!(b.contains(&p1));
+        assert!(b.contains(&y));
+        assert_eq!(Some(y.seq), x.map(|s| s + 1), "EpochStart then Y");
+        let foreign = LogPos { epoch: 1, ..y };
+        assert!(!b.contains(&foreign));
     }
 }

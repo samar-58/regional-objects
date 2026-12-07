@@ -27,7 +27,7 @@ pub use entry::{
 };
 pub use leader::{
     committed_empty, committed_empty_with_dispatcher, quorum, Leader, LeaderError,
-    DEFAULT_RETAIN_WINDOW,
+    DEFAULT_RETAIN_FLOOR_BYTES, DEFAULT_RETAIN_WINDOW,
 };
 pub use pages::{apply_delta, apply_to_file, fold_base, materialize};
 pub use replica::{

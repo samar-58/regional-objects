@@ -488,6 +488,34 @@ impl Oracle {
         );
     }
 
+    /// Rebuild the owner's head image under its epoch and compare it with
+    /// the committed prefix it ends at. Only a settled, unpoisoned owner is
+    /// checked: its whole history is committed. A missing quorum is allowed;
+    /// corruption or a wrong image is not.
+    pub fn check_fetched_image(&mut self, owner: &mut Leader) {
+        if !owner.is_settled() || owner.poisoned().is_some() {
+            return;
+        }
+        let Some(last) = owner.last() else {
+            return;
+        };
+        let turns = owner.turns();
+        let image = match owner.fetch_image() {
+            Ok(image) => image,
+            Err(LeaderError::NoQuorum(_)) => return,
+            Err(e) => panic!("fetch_image at {last:?}: {e}"),
+        };
+        assert_eq!(
+            self.committed.get(&last.seq),
+            Some(&last),
+            "settled owner at epoch {} ends at an uncommitted position",
+            owner.epoch()
+        );
+        let (exp_turns, _, exp_img) = self.expected_prefix_stats(last.seq);
+        assert_eq!(turns, *exp_turns, "turns at seq {}", last.seq);
+        assert_eq!(&image, exp_img, "fetched image at seq {}", last.seq);
+    }
+
     pub fn replicas(&mut self, cluster: &Cluster) {
         let max_committed = self
             .committed

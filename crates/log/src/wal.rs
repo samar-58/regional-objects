@@ -53,7 +53,13 @@ pub struct WalCapture {
     wal_path: Option<PathBuf>,
     wal: Option<TrackedWal>,
     cursor: Option<CommitCursor>,
+    /// Salts the next capture must find after a checkpoint that started a
+    /// new generation (TRUNCATE, or an observed in-place restart).
     checkpoint_salts: Option<[u8; 8]>,
+    /// Salts of a generation this capturer read completely and then fully
+    /// checkpointed in place. SQLite may restart that generation once, on
+    /// the next write, overwriting the file from frame 1 (salt-1 plus one).
+    reuse_from: Option<[u8; 8]>,
     checkpoint_frames: u32,
 }
 
@@ -81,7 +87,10 @@ impl TrackedWal {
         })
     }
 
-    fn refresh(&mut self, path: &Path) -> Result<(), CaptureError> {
+    /// Re-read the length. Returns whether the file shrank, which the caller
+    /// accepts only for an expected in-place restart (SQLite trims a
+    /// restarted WAL to `journal_size_limit`).
+    fn refresh(&mut self, path: &Path) -> Result<bool, CaptureError> {
         let meta = fs::metadata(path)?;
         #[cfg(unix)]
         {
@@ -90,11 +99,9 @@ impl TrackedWal {
                 return Err(CaptureError::InvalidWal("file was replaced"));
             }
         }
-        if meta.len() < self.len {
-            return Err(CaptureError::InvalidWal("file was truncated"));
-        }
+        let shrank = meta.len() < self.len;
         self.len = meta.len();
-        Ok(())
+        Ok(shrank)
     }
 }
 
@@ -114,11 +121,28 @@ impl WalCapture {
             wal: None,
             cursor: None,
             checkpoint_salts: None,
+            reuse_from: None,
             checkpoint_frames: 1024,
         }
     }
 
-    /// Checkpoint once the current generation contains more than `frames` committed frames.
+    /// Checkpoint once the current generation contains more than `frames`
+    /// committed frames.
+    ///
+    /// The checkpoint keeps the WAL file: SQLite then restarts the log in
+    /// place on the next write, overwriting old frames instead of growing a
+    /// truncated file again, which on some file systems means allocating
+    /// fresh blocks on every commit. A WAL that grew past twice the
+    /// threshold (a large transaction or rolled-back spill) is truncated
+    /// instead, at the next capture that reads a commit, so after such a
+    /// capture the file is at most twice the threshold plus one generation's
+    /// last transaction. Rolled-back spills with no later commit keep their
+    /// space until then.
+    ///
+    /// A restart is recognized by SQLite incrementing salt-1. When its 32-bit
+    /// checkpoint counter wraps (after 2^32 restarts of one file) SQLite
+    /// draws fresh salts instead; that capture fails safely as a changed
+    /// generation, and the caller discards the local copy.
     pub fn with_checkpoint_frames(mut self, frames: u32) -> Self {
         self.checkpoint_frames = frames;
         self
@@ -135,9 +159,10 @@ impl WalCapture {
             self.wal_path = Some(sidecar(&fs::canonicalize(&self.db_path)?, "-wal"));
         }
         let path = self.wal_path.as_ref().unwrap();
+        let mut shrank = false;
         let wal = match &mut self.wal {
             Some(wal) => {
-                wal.refresh(path)?;
+                shrank = wal.refresh(path)?;
                 wal
             }
             None => match TrackedWal::open(path) {
@@ -152,6 +177,31 @@ impl WalCapture {
             },
         };
         let index = WalIndex::read(conn)?;
+        if let Some(old) = self.reuse_from {
+            if index.salts != old {
+                // SQLite restarted the checkpointed generation in place. One
+                // restart, and only after our checkpoint, is expected: every
+                // frame it overwrote was captured and backfilled. Anything
+                // else could hide a commit.
+                if !restarted_once(old, index.salts) {
+                    return Err(CaptureError::InvalidWal(
+                        "generation changed after checkpoint",
+                    ));
+                }
+                self.reuse_from = None;
+                self.cursor = None;
+                self.checkpoint_salts = Some(index.salts);
+            }
+        }
+        // SQLite trims a restarted WAL (to `journal_size_limit`) at the
+        // first commit of the new generation, which may come after a capture
+        // that saw only a rolled-back spill. Nothing of an accepted new
+        // generation has been consumed yet: it is read from its header and
+        // validated through `index.frame`, so a shorter file hides nothing.
+        let fresh_generation = self.cursor.is_none() && self.checkpoint_salts == Some(index.salts);
+        if shrank && !fresh_generation {
+            return Err(CaptureError::InvalidWal("file was truncated"));
+        }
         if self
             .checkpoint_salts
             .is_some_and(|salts| salts != index.salts)
@@ -185,7 +235,25 @@ impl WalCapture {
             return Ok(None);
         }
         let delta = previous.read_to(&mut wal.file, wal.len, &index)?;
-        if index.frame > self.checkpoint_frames {
+        let stride = (FRAME_HEADER as u64) + u64::from(header.page_size);
+        let reuse_limit = WAL_HEADER as u64 + 2 * u64::from(self.checkpoint_frames.max(1)) * stride;
+        // A file past the limit (a large transaction, or a rolled-back spill
+        // before this commit) is truncated whatever the frame count.
+        let oversize = wal.len > reuse_limit;
+        if index.frame > self.checkpoint_frames && !oversize {
+            // Backfill everything and keep the file. With every frame
+            // backfilled, SQLite's next writer restarts the log at frame 1.
+            let backfilled = checkpoint(conn, "PRAGMA main.wal_checkpoint(PASSIVE)")?;
+            if backfilled != i64::from(index.frame) {
+                return Err(CaptureError::CommitBoundary {
+                    parsed: u64::from(index.frame),
+                    sqlite: backfilled,
+                });
+            }
+            self.checkpoint_salts = None;
+            self.reuse_from = Some(index.salts);
+            self.cursor = Some(previous);
+        } else if index.frame > self.checkpoint_frames || oversize {
             let remaining = checkpoint(conn, "PRAGMA main.wal_checkpoint(TRUNCATE)")?;
             if remaining != 0 {
                 return Err(CaptureError::InvalidWal("checkpoint did not truncate"));
@@ -193,6 +261,7 @@ impl WalCapture {
             // SQLite publishes the salts of the upcoming generation at TRUNCATE.
             // Remember them so a second, external reset cannot hide a lost turn.
             self.checkpoint_salts = Some(WalIndex::read(conn)?.salts);
+            self.reuse_from = None;
             self.cursor = None;
             wal.len = 0;
         } else {
@@ -201,6 +270,13 @@ impl WalCapture {
         }
         Ok(delta)
     }
+}
+
+/// Whether `next` is the generation SQLite starts when it restarts the log
+/// after `old`: salt-1 incremented by one (big-endian), salt-2 fresh.
+fn restarted_once(old: [u8; 8], next: [u8; 8]) -> bool {
+    let salt1 = |s: [u8; 8]| u32::from_be_bytes(s[..4].try_into().unwrap());
+    salt1(next) == salt1(old).wrapping_add(1)
 }
 
 impl CommitCursor {
