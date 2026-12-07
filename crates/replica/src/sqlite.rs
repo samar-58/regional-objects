@@ -12,7 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use regional_log::{
-    fold_base, plan_append, plan_install, plan_seal, stored_delta_bytes, AppendReply,
+    apply_delta, plan_append, plan_install, plan_seal, stored_delta_bytes, AppendReply,
     AppendRequest, Base, Entry, Epoch, Hash, InstallAction, InstallPlan, InstallReply,
     InstallRequest, KeyHint, KeyMeta, LogPos, Payload, Replica, ReplicaError, SealReply, Seq,
     Stored, DEFAULT_COMPACT_BYTES, DEFAULT_COMPACT_ENTRIES,
@@ -544,8 +544,22 @@ impl SqliteReplica {
         self.stats.snapshot()
     }
 
-    /// Block until every compaction triggered by an already acknowledged
-    /// append has been applied (and committed) or discarded.
+    /// Block until the compaction work pending when this is called has
+    /// finished (applied and committed, or discarded).
+    ///
+    /// That is every fold already dispatched, plus, for each key with a fold
+    /// in flight, at most one more fold dispatched after the call: the
+    /// follow-up the in-flight fold's result made due, or its replacement if
+    /// the key changed under it. Each key is settled as soon as that is
+    /// decided, so concurrent appends never extend the wait (the one extra
+    /// fold may cover entries committed after the call).
+    ///
+    /// Folds only cover committed prefixes that cross a compaction threshold,
+    /// so committed entries below the thresholds stay in the tail: the base
+    /// can trail the commit index after this returns. A fold that fails or is
+    /// rejected is not retried within the wait, and a follow-up dropped by a
+    /// rolled-back batch before it was dispatched is not waited for; once
+    /// dispatched, it is waited for even if its key is evicted.
     ///
     /// Compaction folds run on a background thread and land in a later group
     /// commit, so `base` can briefly trail the threshold crossing. Tests and
@@ -1062,32 +1076,61 @@ struct KeyCache {
     /// threshold crossing suppressed by an in-flight fold is retried when it
     /// lands. Lowered on truncation.
     committed: Seq,
+    /// Id of the fold dispatched for the current `compacting` flag, once
+    /// dispatched. Only that fold's result clears the flag: a result for a
+    /// fold dispatched before the key was evicted and reloaded must not.
+    in_flight_job: Option<u64>,
+}
+
+/// If the committed entries after `from` (or after the base, if later)
+/// cross either compaction threshold, the tail length through the last
+/// committed entry; the fold would end at `base seq + that length`.
+fn due_through(cache: &KeyCache, from: Seq, cfg: &SqliteConfig) -> Option<usize> {
+    let base_seq = cache.meta.base_seq();
+    let from = from.max(base_seq);
+    if cache.committed <= from {
+        return None;
+    }
+    let start = usize::try_from(from - base_seq).ok()?;
+    let end = usize::try_from(cache.committed - base_seq)
+        .unwrap_or(usize::MAX)
+        .min(cache.meta.tail.len());
+    if end <= start {
+        return None;
+    }
+    let count = end - start;
+    let delta_bytes: usize = cache.entry_bytes[start..end].iter().sum();
+    let hit_entries = cfg.compact_entries > 0 && (count as u64) >= cfg.compact_entries;
+    let hit_bytes = cfg.compact_bytes > 0 && delta_bytes >= cfg.compact_bytes;
+    (hit_entries || hit_bytes).then_some(end)
 }
 
 /// Dispatch a fold once the committed, uncompacted prefix crosses either
 /// threshold and no fold is in flight. Returns whether a job was queued.
+///
+/// `skip` names a job that just failed; an identical job is not retried (a
+/// persistent failure would otherwise loop), but any state change that makes
+/// the job differ is.
 fn schedule_compaction(
     cache: &mut KeyCache,
     key: &str,
     cfg: &SqliteConfig,
     new_jobs: &mut Vec<CompactJob>,
+    skip: Option<(Option<LogPos>, LogPos)>,
 ) -> bool {
+    if cache.compacting {
+        return false;
+    }
     let base_seq = cache.meta.base_seq();
-    if cache.compacting || cache.committed <= base_seq {
+    let Some(count) = due_through(cache, base_seq, cfg) else {
         return false;
-    }
-    let count = usize::try_from(cache.committed - base_seq)
-        .unwrap_or(usize::MAX)
-        .min(cache.meta.tail.len());
-    let delta_bytes: usize = cache.entry_bytes[..count].iter().sum();
-    let hit_entries = cfg.compact_entries > 0 && (count as u64) >= cfg.compact_entries;
-    let hit_bytes = cfg.compact_bytes > 0 && delta_bytes >= cfg.compact_bytes;
-    if count == 0 || !(hit_entries || hit_bytes) {
-        return false;
-    }
+    };
     let Some(target) = cache.meta.at(base_seq + count as u64).copied() else {
         return false;
     };
+    if skip == Some((cache.meta.base, target)) {
+        return false;
+    }
     cache.compacting = true;
     new_jobs.push(CompactJob {
         id: 0,
@@ -1137,8 +1180,8 @@ struct WriterState {
     last_job: u64,
     /// Highest job id whose result arrived (or that can no longer arrive).
     resolved_job: u64,
-    /// Waiters, each released once every job up to its watermark resolved.
-    quiesce_waiters: Vec<(u64, mpsc::SyncSender<()>)>,
+    /// `wait_for_compactions` callers still waiting.
+    quiesce_waiters: Vec<QuiesceWaiter>,
     checkpointer: Option<Checkpointer>,
     /// Incremented whenever the WAL frame count drops (the WAL restarted), so
     /// a background report from an earlier WAL generation is not trusted.
@@ -1159,11 +1202,86 @@ struct GcRange {
     hi: Seq,
 }
 
+/// A `wait_for_compactions` caller; see that method for the contract.
+/// `owed` holds the keys that had a fold in flight at registration. Each
+/// leaves `owed` for good once settled (see [`Owed::settled`]), so a key
+/// costs at most its in-flight fold plus one more.
+struct QuiesceWaiter {
+    mark: u64,
+    owed: Vec<Owed>,
+    reply: mpsc::SyncSender<()>,
+}
+
+struct Owed {
+    key: String,
+    /// Committed seq at registration.
+    seq: Seq,
+    /// The one fold dispatched for this key after registration (id > mark):
+    /// the follow-up or replacement owed by the in-flight fold.
+    follow_up: Option<u64>,
+}
+
+impl Owed {
+    /// Once its follow-up is dispatched, a key is settled exactly when that
+    /// job resolves (applied or discarded), whatever happens to the cache:
+    /// ids resolve in order, so `resolved_job >= id` means it did. Before
+    /// that, it is settled once the key has no fold pending (the in-flight
+    /// fold landed and owed nothing more), its base reached the owed seq, or
+    /// it was evicted (a rolled-back batch dropped its pending work; the
+    /// in-flight fold itself is still covered by the waiter's `mark`).
+    fn settled(&self, metas: &HashMap<String, KeyCache>, resolved_job: u64) -> bool {
+        match self.follow_up {
+            Some(id) => resolved_job >= id,
+            None => metas
+                .get(&self.key)
+                .is_none_or(|c| !c.compacting || c.meta.base_seq() >= self.seq),
+        }
+    }
+}
+
+impl QuiesceWaiter {
+    fn new(mark: u64, metas: &HashMap<String, KeyCache>, reply: mpsc::SyncSender<()>) -> Self {
+        let owed = metas
+            .iter()
+            .filter(|(_, c)| c.compacting)
+            .map(|(k, c)| Owed {
+                key: k.clone(),
+                seq: c.committed,
+                follow_up: None,
+            })
+            .collect();
+        Self { mark, owed, reply }
+    }
+}
+
+/// Settle `key` for every waiter right after one of its fold results has
+/// been handled, before any later command in the batch can schedule a new
+/// fold for it.
+fn settle_key(
+    waiters: &mut [QuiesceWaiter],
+    metas: &HashMap<String, KeyCache>,
+    resolved_job: u64,
+    key: &str,
+) {
+    for w in waiters {
+        w.owed
+            .retain(|o| o.key != key || !o.settled(metas, resolved_job));
+    }
+}
+
 /// A `Compacted` result arrived (or was dropped): the key may compact again.
+///
+/// Only the result of the key's current fold changes its state. A result for
+/// an older fold (dispatched before the key was evicted and reloaded) is
+/// still validated and may be applied, but leaves the newer fold's flag and
+/// waiter accounting alone.
 fn resolve_job(resolved_job: &mut u64, metas: &mut HashMap<String, KeyCache>, id: u64, key: &str) {
     *resolved_job = (*resolved_job).max(id);
     if let Some(cache) = metas.get_mut(key) {
-        cache.compacting = false;
+        if cache.in_flight_job == Some(id) {
+            cache.compacting = false;
+            cache.in_flight_job = None;
+        }
     }
 }
 
@@ -1174,6 +1292,20 @@ impl WriterState {
             self.last_job += 1;
             job.id = self.last_job;
             let key = job.key.clone();
+            if let Some(cache) = self.metas.get_mut(&key) {
+                cache.in_flight_job = Some(job.id);
+            }
+            // The first fold for an owed key dispatched after a waiter
+            // registered is the one more fold that waiter covers.
+            for w in &mut self.quiesce_waiters {
+                if job.id > w.mark {
+                    for o in &mut w.owed {
+                        if o.key == key && o.follow_up.is_none() {
+                            o.follow_up = Some(job.id);
+                        }
+                    }
+                }
+            }
             let sent = self.jobs.as_ref().is_some_and(|tx| tx.send(job).is_ok());
             if !sent {
                 // No result will ever arrive for this job.
@@ -1187,8 +1319,8 @@ impl WriterState {
     /// registered must not wait for later jobs that reuse those ids.
     fn clamp_waiters(&mut self, from: usize) {
         let last = self.last_job;
-        for (mark, _) in &mut self.quiesce_waiters[from..] {
-            *mark = (*mark).min(last);
+        for waiter in &mut self.quiesce_waiters[from..] {
+            waiter.mark = waiter.mark.min(last);
         }
     }
 
@@ -1197,9 +1329,12 @@ impl WriterState {
     /// never sent.
     fn release_waiters(&mut self) {
         let (resolved, last) = (self.resolved_job, self.last_job);
-        self.quiesce_waiters.retain(|(mark, waiter)| {
-            if resolved >= (*mark).min(last) {
-                let _ = waiter.send(());
+        let metas = &self.metas;
+        self.quiesce_waiters.retain_mut(|w| {
+            // Drop every owed key that has settled; settlement is sticky.
+            w.owed.retain(|o| !o.settled(metas, resolved));
+            if resolved >= w.mark.min(last) && w.owed.is_empty() {
+                let _ = w.reply.send(());
                 false
             } else {
                 true
@@ -1284,17 +1419,24 @@ fn compactor_loop(
     }
 }
 
-/// Read `job.from` and the committed entries `(from.seq, target.seq]` in one
-/// read transaction and fold them. `Ok(None)` means the stored state no
-/// longer matches the job (the writer would reject the result anyway).
+/// Fold `job.from` and the committed entries `(from.seq, target.seq]` into a
+/// new base, reading them in one read transaction. Rows are decoded and
+/// applied one at a time, so memory stays at one image plus one entry however
+/// long the prefix is (a follow-up job on a hot key can cover many entries).
+/// The result is identical to [`regional_log::fold_base`] over the same
+/// entries.
+/// `Ok(None)` means the stored state no longer matches the job (the writer
+/// would reject the result anyway).
 fn fold_job(conn: &mut Connection, job: &CompactJob) -> Result<Option<Base>, String> {
     let tx = conn
         .transaction()
         .map_err(|e| format!("compact read begin: {e}"))?;
-    // `fold_base` verifies the base digest, so skip the duplicate check here.
     let current = read_base_unverified(&tx, &job.key)?;
     if current.as_ref().map(|b| b.pos) != job.from {
         return Ok(None);
+    }
+    if let Some(b) = &current {
+        b.verify().map_err(|e| format!("fold base: {e}"))?;
     }
     let from_seq = job.from.map_or(0, |p| p.seq);
     let up_to = job.target.seq;
@@ -1303,11 +1445,16 @@ fn fold_job(conn: &mut Connection, job: &CompactJob) -> Result<Option<Base>, Str
     }
     let from_i64 = i64::try_from(from_seq).map_err(|_| "seq exceeds i64".to_owned())?;
     let up_to_i64 = i64::try_from(up_to).map_err(|_| "seq exceeds i64".to_owned())?;
-    let mut entries = Vec::with_capacity((up_to - from_seq) as usize);
+    let (mut image, mut turns, mut due) = match current {
+        Some(b) => (b.image, b.turns, b.due),
+        None => (Vec::new(), 0, None),
+    };
+    let mut last: Option<LogPos> = None;
+    let mut expected = from_seq + 1;
     {
         let mut stmt = tx
             .prepare_cached(
-                "SELECT hash, body FROM entries \
+                "SELECT seq, hash, body FROM entries \
                  WHERE key = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq ASC",
             )
             .map_err(|e| format!("prepare compact entries: {e}"))?;
@@ -1318,30 +1465,49 @@ fn fold_job(conn: &mut Connection, job: &CompactJob) -> Result<Option<Base>, Str
             .next()
             .map_err(|e| format!("step compact entries: {e}"))?
         {
-            let hash_blob: Vec<u8> = row.get(0).map_err(|e| format!("hash: {e}"))?;
-            let hash_arr: [u8; 32] = hash_blob
+            let seq: i64 = row.get(0).map_err(|e| format!("seq: {e}"))?;
+            if u64::try_from(seq).ok() != Some(expected) {
+                // A gap: the stored prefix is not the one the job covers.
+                return Ok(None);
+            }
+            let hash_ref = row.get_ref(1).map_err(|e| format!("hash: {e}"))?;
+            let hash_arr: [u8; 32] = hash_ref
+                .as_blob()
+                .map_err(|e| format!("hash: {e}"))?
                 .try_into()
                 .map_err(|_| "corrupt hash length on disk".to_owned())?;
-            let body: Vec<u8> = row.get(1).map_err(|e| format!("body: {e}"))?;
-            let entry = Entry::decode(&body).map_err(|e| format!("decode entry: {e}"))?;
-            entries.push(Stored {
-                entry,
+            let body = row
+                .get_ref(2)
+                .and_then(|v| v.as_blob().map_err(Into::into))
+                .map_err(|e| format!("body: {e}"))?;
+            let entry = Entry::decode(body).map_err(|e| format!("decode entry: {e}"))?;
+            if entry.seq != expected {
+                return Err(format!(
+                    "corrupt entry on disk: row seq {expected} holds seq {}",
+                    entry.seq
+                ));
+            }
+            if let Payload::Turn { due: d, delta } = &entry.payload {
+                apply_delta(&mut image, delta).map_err(|e| format!("fold base: {e}"))?;
+                turns += 1;
+                due = *d;
+            }
+            last = Some(LogPos {
+                seq: entry.seq,
+                epoch: entry.epoch,
                 hash: Hash(hash_arr),
             });
+            expected += 1;
         }
     }
     tx.finish()
         .map_err(|e| format!("compact read finish: {e}"))?;
     // The stored prefix must still end at the authorized position. Its chain
     // hash commits to every entry before it.
-    if entries.len() as u64 != up_to - from_seq
-        || entries.last().map(Stored::pos) != Some(job.target)
-    {
+    if expected != up_to + 1 || last != Some(job.target) {
         return Ok(None);
     }
-    fold_base(current.as_ref(), &entries)
-        .map(Some)
-        .map_err(|e| format!("fold base: {e}"))
+    Ok(Some(Base::new(job.target, turns, due, image)))
 }
 
 /// Without the background checkpointer: a checkpoint is due and the writer
@@ -1667,7 +1833,17 @@ fn process_batch(state: &mut WriterState, cfg: &SqliteConfig, batch: &mut Vec<Wr
 
     let mut abort_err: Option<String> = None;
 
+    // Key whose fold result the previous command handled.
+    let mut settle_next: Option<String> = None;
     for cmd in iter.by_ref() {
+        if let Some(key) = settle_next.take() {
+            settle_key(
+                &mut state.quiesce_waiters,
+                &state.metas,
+                state.resolved_job,
+                &key,
+            );
+        }
         match cmd {
             WriteCmd::Seal { key, epoch, reply } => {
                 if !state.metas.contains_key(&key) {
@@ -1773,7 +1949,7 @@ fn process_batch(state: &mut WriterState, cfg: &SqliteConfig, batch: &mut Vec<Wr
                 cache.committed = cache.committed.max(plan.compactable);
                 // On rollback the cache entry is evicted, which also clears
                 // the flag for the undispatched job.
-                if schedule_compaction(cache, &key, cfg, &mut new_jobs) {
+                if schedule_compaction(cache, &key, cfg, &mut new_jobs, None) {
                     touched_keys.insert(key.clone());
                 }
 
@@ -1819,12 +1995,21 @@ fn process_batch(state: &mut WriterState, cfg: &SqliteConfig, batch: &mut Vec<Wr
                         cache.meta.promised = new_promised;
                     }
                     if plan.action != InstallAction::Noop && cfg.gc_chunk > 0 {
-                        // Entries at or below the new base are left for GC.
-                        new_gc.push(GcRange {
-                            key: key.clone(),
-                            lo: cache.meta.base_seq() + 1,
-                            hi: req.base.pos.seq,
-                        });
+                        // Stored tail entries at or below the new base are
+                        // left for GC. Only the old tail is on disk there
+                        // (anything at or below the old base is already
+                        // queued), so a base far ahead of a short or empty
+                        // tail queues only the rows that exist.
+                        let old_base = cache.meta.base_seq();
+                        let old_last = old_base + cache.meta.tail.len() as u64;
+                        let hi = old_last.min(req.base.pos.seq);
+                        if hi > old_base {
+                            new_gc.push(GcRange {
+                                key: key.clone(),
+                                lo: old_base + 1,
+                                hi,
+                            });
+                        }
                     }
                     match plan.action {
                         InstallAction::Noop => {}
@@ -1856,7 +2041,25 @@ fn process_batch(state: &mut WriterState, cfg: &SqliteConfig, batch: &mut Vec<Wr
                 base,
             } => {
                 resolve_job(&mut state.resolved_job, &mut state.metas, id, &key);
+                settle_next = Some(key.clone());
+                // A fold that does not land leaves the key's remembered
+                // committed prefix unfolded: re-evaluate it against the
+                // current state (which may have moved on since the job).
+                let mut retry = |metas: &mut HashMap<String, KeyCache>| {
+                    if let Some(cache) = metas.get_mut(&key) {
+                        if schedule_compaction(
+                            cache,
+                            &key,
+                            cfg,
+                            &mut new_jobs,
+                            Some((from, target)),
+                        ) {
+                            touched_keys.insert(key.clone());
+                        }
+                    }
+                };
                 let Some(base) = base else {
+                    retry(&mut state.metas);
                     continue;
                 };
                 if !state.metas.contains_key(&key) {
@@ -1887,6 +2090,7 @@ fn process_batch(state: &mut WriterState, cfg: &SqliteConfig, batch: &mut Vec<Wr
                         .stats
                         .compactions_discarded
                         .fetch_add(1, Ordering::Relaxed);
+                    retry(&mut state.metas);
                     continue;
                 }
                 let started = Instant::now();
@@ -1896,10 +2100,11 @@ fn process_batch(state: &mut WriterState, cfg: &SqliteConfig, batch: &mut Vec<Wr
                 match applied {
                     Ok(()) => {}
                     Err(SavepointError::RolledBack) => {
-                        // Rolled back to its savepoint: the key is unchanged
-                        // and the next threshold crossing retries. Other
-                        // commands in the batch are unaffected.
+                        // Rolled back to its savepoint: the key is unchanged,
+                        // so the identical job is not retried until the next
+                        // append. Other commands in the batch are unaffected.
                         st.compactions_discarded.fetch_add(1, Ordering::Relaxed);
+                        retry(&mut state.metas);
                         continue;
                     }
                     Err(SavepointError::Fatal(msg)) => {
@@ -1915,7 +2120,7 @@ fn process_batch(state: &mut WriterState, cfg: &SqliteConfig, batch: &mut Vec<Wr
                 cache.meta.tail.drain(..count);
                 cache.entry_bytes.drain(..count);
                 // A threshold crossing suppressed while this fold ran.
-                if schedule_compaction(cache, &key, cfg, &mut new_jobs) {
+                if schedule_compaction(cache, &key, cfg, &mut new_jobs, None) {
                     touched_keys.insert(key.clone());
                 }
                 if cfg.gc_chunk > 0 {
@@ -1929,7 +2134,8 @@ fn process_batch(state: &mut WriterState, cfg: &SqliteConfig, batch: &mut Vec<Wr
             WriteCmd::Quiesce { reply } => {
                 // Jobs from earlier commands in this batch get the next ids.
                 let mark = state.last_job + new_jobs.len() as u64;
-                state.quiesce_waiters.push((mark, reply));
+                let waiter = QuiesceWaiter::new(mark, &state.metas, reply);
+                state.quiesce_waiters.push(waiter);
             }
             WriteCmd::Shutdown => {
                 // The compactor finishes queued jobs, sends their results and
@@ -1937,6 +2143,14 @@ fn process_batch(state: &mut WriterState, cfg: &SqliteConfig, batch: &mut Vec<Wr
                 state.jobs = None;
             }
         }
+    }
+    if let Some(key) = settle_next.take() {
+        settle_key(
+            &mut state.quiesce_waiters,
+            &state.metas,
+            state.resolved_job,
+            &key,
+        );
     }
 
     // Compacted entries are normally collected while the writer is idle.
@@ -1965,7 +2179,10 @@ fn process_batch(state: &mut WriterState, cfg: &SqliteConfig, batch: &mut Vec<Wr
                 WriteCmd::Compacted { id, key, .. } => {
                     resolve_job(&mut state.resolved_job, &mut state.metas, id, &key)
                 }
-                WriteCmd::Quiesce { reply } => state.quiesce_waiters.push((state.last_job, reply)),
+                WriteCmd::Quiesce { reply } => {
+                    let waiter = QuiesceWaiter::new(state.last_job, &state.metas, reply);
+                    state.quiesce_waiters.push(waiter);
+                }
                 WriteCmd::Shutdown => state.jobs = None,
                 other => other.fail_unavailable(msg.clone()),
             }
@@ -2170,26 +2387,27 @@ fn advance_gc(gc: &mut VecDeque<GcRange>, mut covered: u64) {
 }
 
 /// Compacted entries left on disk by an earlier process (format 4 deletes
-/// them lazily), as one range per key.
+/// them lazily), as one range per run of consecutive stored seqs, so gaps
+/// (for example below a base installed far ahead) are never queued.
 fn find_compacted_entries(conn: &Connection) -> rusqlite::Result<VecDeque<GcRange>> {
     let mut stmt = conn.prepare(
-        "SELECT e.key, MIN(e.seq), b.seq FROM entries e JOIN bases b ON b.key = e.key \
-         WHERE e.seq <= b.seq GROUP BY e.key",
+        "SELECT e.key, e.seq FROM entries e JOIN bases b ON b.key = e.key \
+         WHERE e.seq <= b.seq ORDER BY e.key, e.seq",
     )?;
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, i64>(2)?,
-        ))
-    })?;
-    let mut out = VecDeque::new();
-    for row in rows {
-        let (key, lo, hi) = row?;
-        if let (Ok(lo), Ok(hi)) = (u64::try_from(lo), u64::try_from(hi)) {
-            if lo <= hi {
-                out.push_back(GcRange { key, lo, hi });
-            }
+    let mut rows = stmt.query([])?;
+    let mut out: VecDeque<GcRange> = VecDeque::new();
+    while let Some(row) = rows.next()? {
+        let key: String = row.get(0)?;
+        let Ok(seq) = u64::try_from(row.get::<_, i64>(1)?) else {
+            continue;
+        };
+        match out.back_mut() {
+            Some(last) if last.key == key && last.hi + 1 == seq => last.hi = seq,
+            _ => out.push_back(GcRange {
+                key,
+                lo: seq,
+                hi: seq,
+            }),
         }
     }
     Ok(out)
@@ -2365,6 +2583,7 @@ fn load_key_meta(conn: &Connection, key: &str) -> Result<KeyCache, String> {
         entry_bytes,
         compacting: false,
         committed: base_seq,
+        in_flight_job: None,
     })
 }
 
@@ -2570,6 +2789,7 @@ pub(crate) mod test_gates {
         state: Mutex<GateState>,
         cv: Condvar,
         waiting: AtomicUsize,
+        passed: AtomicUsize,
     }
 
     impl Gate {
@@ -2584,6 +2804,22 @@ pub(crate) mod test_gates {
             }
             if !st.open {
                 st.permits -= 1;
+            }
+            self.passed.fetch_add(1, Ordering::SeqCst);
+        }
+
+        /// Open the gate when dropped, so a failing test cannot leave a
+        /// background thread held and hang the replica's shutdown.
+        pub(crate) fn open_on_drop(self: &Arc<Self>) -> OpenOnDrop {
+            OpenOnDrop(Arc::clone(self))
+        }
+
+        /// Wait until `n` threads went through and another is held.
+        pub(crate) fn wait_for_held_after(&self, n: usize) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while self.passed.load(Ordering::SeqCst) < n || !self.is_waiting() {
+                assert!(Instant::now() < deadline, "gate never reached");
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
 
@@ -2612,6 +2848,14 @@ pub(crate) mod test_gates {
         }
     }
 
+    pub(crate) struct OpenOnDrop(Arc<Gate>);
+
+    impl Drop for OpenOnDrop {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+
     #[derive(Clone, Debug, Default)]
     pub(crate) struct Gates {
         pub(crate) fold: Option<Arc<Gate>>,
@@ -2626,6 +2870,7 @@ pub(crate) mod test_gates {
 mod tests {
     use super::test_gates::{Gate, Gates};
     use super::*;
+    use regional_log::fold_base;
     use regional_log::{chain, PageDelta};
 
     fn entries(n: u64, tag: u8) -> Vec<Entry> {
@@ -2687,6 +2932,7 @@ mod tests {
             ..SqliteConfig::default()
         };
         let r = SqliteReplica::open_with(dir.path().join("r.sqlite"), cfg).unwrap();
+        let _release = gate.open_on_drop();
         let a = entries(5, 1);
         let sa = stored(&a);
         assert_eq!(
@@ -2733,6 +2979,7 @@ mod tests {
             ..SqliteConfig::default()
         };
         let r = Arc::new(SqliteReplica::open_with(dir.path().join("r.sqlite"), cfg).unwrap());
+        let _release = gate.open_on_drop();
         let es = Arc::new(entries(2000, 3));
         let ss = Arc::new(stored(&es));
         let append_one = |r: &SqliteReplica, i: usize| {
@@ -2883,20 +3130,608 @@ mod tests {
             },
             ..SqliteConfig::default()
         };
-        let r = SqliteReplica::open_with(dir.path().join("r.sqlite"), cfg).unwrap();
+        let r = Arc::new(SqliteReplica::open_with(dir.path().join("r.sqlite"), cfg).unwrap());
+        let _release = gate.open_on_drop();
         let es = entries(10, 5);
         let ss = stored(&es);
         r.append("k", &req(None, &es[..5], 5)).unwrap();
         gate.wait_for_waiter();
         // Commits 6..=10 while the fold through 5 is held: no second job yet.
         r.append("k", &req(Some(&ss[4]), &es[5..], 10)).unwrap();
+        // One wait covers the held job and the follow-up its result owes.
+        // The wait is queued before the held fold can report (FIFO), so it
+        // registers while the follow-up is still owed.
+        let (reply, done) = mpsc::sync_channel(1);
+        r.enqueue_blocking(WriteCmd::Quiesce { reply }).unwrap();
         gate.open();
-        // The first wait covers the held job; its result schedules the next
-        // fold, which the second wait covers.
-        r.wait_for_compactions();
-        r.wait_for_compactions();
+        done.recv_timeout(Duration::from_secs(30))
+            .expect("waiter released after the held fold and its follow-up");
         assert_eq!(r.base("k").unwrap().unwrap().pos, ss[9].pos());
         assert_eq!(r.stats().compactions, 2);
+    }
+
+    #[test]
+    fn a_wait_ends_after_one_failed_follow_up_on_a_hot_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("r.sqlite");
+        let gate = Arc::new(Gate::default());
+        let cfg = SqliteConfig {
+            compact_entries: 4,
+            compact_bytes: 0,
+            gates: Gates {
+                fold: Some(Arc::clone(&gate)),
+                ..Gates::default()
+            },
+            ..SqliteConfig::default()
+        };
+        let r = SqliteReplica::open_with(&db, cfg).unwrap();
+        let _release = gate.open_on_drop();
+        let es = entries(15, 11);
+        let ss = stored(&es);
+        r.append("k", &req(None, &es[..5], 5)).unwrap();
+        gate.wait_for_held_after(0);
+        // Every base write fails (rolled back to its savepoint).
+        let admin = Connection::open(&db).unwrap();
+        admin
+            .execute_batch(
+                "CREATE TRIGGER fail_base BEFORE INSERT ON bases \
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .unwrap();
+        r.append("k", &req(Some(&ss[4]), &es[5..10], 10)).unwrap();
+        let (reply, done) = mpsc::sync_channel(1);
+        r.enqueue_blocking(WriteCmd::Quiesce { reply }).unwrap();
+        // Job 1 (through 5) fails; its retry, job 2 (through 10), is held,
+        // and the wait (registered with 10 committed) is still pending.
+        gate.release_one();
+        gate.wait_for_held_after(1);
+        r.seal("probe", 1).unwrap();
+        assert_eq!(done.try_recv(), Err(mpsc::TryRecvError::Empty));
+        // The hot key commits more before job 2 reports.
+        r.append("k", &req(Some(&ss[9]), &es[10..], 15)).unwrap();
+        // Job 2 fails too and job 3 (through 15) is held, but the waiter has
+        // seen its follow-up resolve and must not wait for job 3.
+        gate.release_one();
+        gate.wait_for_held_after(2);
+        done.recv_timeout(Duration::from_secs(30))
+            .expect("waiter released after one follow-up");
+        assert!(r.base("k").unwrap().is_none());
+
+        admin.execute_batch("DROP TRIGGER fail_base;").unwrap();
+        gate.open();
+        r.wait_for_compactions();
+        assert_eq!(r.base("k").unwrap().unwrap().pos, ss[14].pos());
+        assert_eq!(r.stats().compactions_discarded, 2);
+    }
+
+    fn gated(dir: &Path, gate: &Arc<Gate>) -> SqliteReplica {
+        let cfg = SqliteConfig {
+            compact_entries: 4,
+            compact_bytes: 0,
+            gates: Gates {
+                fold: Some(Arc::clone(gate)),
+                ..Gates::default()
+            },
+            ..SqliteConfig::default()
+        };
+        SqliteReplica::open_with(dir.join("r.sqlite"), cfg).unwrap()
+    }
+
+    fn quiesce(r: &SqliteReplica) -> mpsc::Receiver<()> {
+        let (reply, done) = mpsc::sync_channel(1);
+        r.enqueue_blocking(WriteCmd::Quiesce { reply }).unwrap();
+        done
+    }
+
+    /// The waiter is still blocked. The seal goes through the writer after
+    /// every earlier batch (and its waiter check), so this is deterministic.
+    fn assert_pending(r: &SqliteReplica, done: &mpsc::Receiver<()>) {
+        r.seal("probe", 1).unwrap();
+        assert_eq!(done.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+
+    #[test]
+    fn a_wait_covers_one_follow_up_but_later_appends_never_extend_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Arc::new(Gate::default());
+        let r = gated(dir.path(), &gate);
+        let _release = gate.open_on_drop();
+        let es = entries(13, 12);
+        let ss = stored(&es);
+        // Fold through 5 held; 6 commits (below threshold); wait registers.
+        r.append("k", &req(None, &es[..5], 5)).unwrap();
+        gate.wait_for_held_after(0);
+        r.append("k", &req(Some(&ss[4]), &es[5..6], 6)).unwrap();
+        let done = quiesce(&r);
+        // 7..=9 commit; the held fold lands and its follow-up (through 9),
+        // which covers seq 6 as well, is held: the wait is still pending.
+        r.append("k", &req(Some(&ss[5]), &es[6..9], 9)).unwrap();
+        gate.release_one();
+        gate.wait_for_held_after(1);
+        assert_pending(&r, &done);
+        // More appends make a third fold due; the wait ends with the
+        // follow-up and never waits for it.
+        r.append("k", &req(Some(&ss[8]), &es[9..], 13)).unwrap();
+        gate.release_one();
+        gate.wait_for_held_after(2);
+        done.recv_timeout(Duration::from_secs(30))
+            .expect("waiter released after the follow-up");
+        assert_eq!(r.base("k").unwrap().unwrap().pos, ss[8].pos());
+
+        gate.open();
+        r.wait_for_compactions();
+        assert_eq!(r.base("k").unwrap().unwrap().pos, ss[12].pos());
+    }
+
+    #[test]
+    fn a_wait_covers_the_replacement_of_a_fold_invalidated_before_it_registered() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Arc::new(Gate::default());
+        let r = gated(dir.path(), &gate);
+        let _release = gate.open_on_drop();
+        let es = entries(8, 13);
+        let ss = stored(&es);
+        r.append("k", &req(None, &es, 8)).unwrap();
+        gate.wait_for_held_after(0);
+        // A matching base at 2 makes the held fold (from no base) stale.
+        r.install(
+            "k",
+            &InstallRequest {
+                leader_epoch: 1,
+                base: fold_base(None, &ss[..2]).unwrap(),
+            },
+        )
+        .unwrap();
+        let done = quiesce(&r);
+        gate.release_one();
+        // The replacement (from 2 through 8) is held: still pending.
+        gate.wait_for_held_after(1);
+        assert_pending(&r, &done);
+        gate.release_one();
+        done.recv_timeout(Duration::from_secs(30))
+            .expect("waiter released after the replacement");
+        assert_eq!(r.base("k").unwrap().unwrap().pos, ss[7].pos());
+    }
+
+    #[test]
+    fn a_wait_returns_with_a_below_threshold_remainder_in_the_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Arc::new(Gate::default());
+        let r = gated(dir.path(), &gate);
+        let _release = gate.open_on_drop();
+        let es = entries(6, 16);
+        let ss = stored(&es);
+        r.append("k", &req(None, &es[..5], 5)).unwrap();
+        gate.wait_for_held_after(0);
+        r.append("k", &req(Some(&ss[4]), &es[5..], 6)).unwrap();
+        let done = quiesce(&r);
+        gate.open();
+        done.recv_timeout(Duration::from_secs(30)).unwrap();
+        // Seq 6 is committed but alone below the threshold: it stays in the
+        // tail, as documented.
+        assert_eq!(r.base("k").unwrap().unwrap().pos, ss[4].pos());
+        assert_eq!(r.read("k", 6, 10).unwrap(), vec![ss[5].clone()]);
+    }
+
+    /// A writer driven synchronously: batches are passed to `process_batch`
+    /// in a known order and fold jobs are answered by hand.
+    struct Harness {
+        state: WriterState,
+        cfg: SqliteConfig,
+        jobs: mpsc::Receiver<CompactJob>,
+    }
+
+    impl Harness {
+        fn new(dir: &Path) -> Self {
+            let cfg = SqliteConfig {
+                compact_entries: 4,
+                compact_bytes: 0,
+                gc_chunk: 0,
+                ..SqliteConfig::default()
+            };
+            let conn = open_write_conn(&dir.join("r.sqlite"), 1000).unwrap();
+            init_schema(&conn).unwrap();
+            let (jobs_tx, jobs) = mpsc::channel();
+            let state = WriterState {
+                conn,
+                wal_frames: Arc::new(WalCounters::default()),
+                metas: HashMap::new(),
+                stats: Arc::new(StatsCell::default()),
+                jobs: Some(jobs_tx),
+                last_job: 0,
+                resolved_job: 0,
+                quiesce_waiters: Vec::new(),
+                checkpointer: None,
+                wal_gen: 0,
+                last_frames: 0,
+                ckpt_commit: u64::MAX,
+                gc_pending: 0,
+                gc: VecDeque::new(),
+            };
+            Self { state, cfg, jobs }
+        }
+
+        fn run(&mut self, mut batch: Vec<WriteCmd>) {
+            process_batch(&mut self.state, &self.cfg, &mut batch);
+            self.state.release_waiters();
+        }
+
+        fn append(key: &str, req: AppendRequest) -> WriteCmd {
+            let (reply, _) = mpsc::sync_channel(1);
+            WriteCmd::Append {
+                key: key.into(),
+                req,
+                reply: ReplyTx::Sync(reply),
+            }
+        }
+
+        fn quiesce(&mut self) -> mpsc::Receiver<()> {
+            let (reply, done) = mpsc::sync_channel(1);
+            self.run(vec![WriteCmd::Quiesce { reply }]);
+            done
+        }
+
+        fn next_job(&self) -> CompactJob {
+            self.jobs.try_recv().expect("a fold was dispatched")
+        }
+
+        fn result(job: &CompactJob, base: Option<Base>) -> WriteCmd {
+            WriteCmd::Compacted {
+                id: job.id,
+                key: job.key.clone(),
+                from: job.from,
+                target: job.target,
+                base,
+            }
+        }
+
+        fn base_seq(&self, key: &str) -> Seq {
+            self.state.metas[key].meta.base_seq()
+        }
+    }
+
+    #[test]
+    fn a_key_settles_before_a_later_command_in_the_same_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = Harness::new(dir.path());
+        let es = entries(12, 17);
+        let ss = stored(&es);
+        // Job 1 through 5 is in flight; 6..=9 commit; the wait owes the key.
+        h.run(vec![Harness::append("k", req(None, &es[..5], 5))]);
+        let job1 = h.next_job();
+        h.run(vec![Harness::append("k", req(Some(&ss[4]), &es[5..9], 9))]);
+        let done = h.quiesce();
+        // A matching base at 8 makes job 1 stale; only seq 9 would remain.
+        let (reply, _) = mpsc::sync_channel(1);
+        h.run(vec![WriteCmd::Install {
+            key: "k".into(),
+            req: InstallRequest {
+                leader_epoch: 1,
+                base: fold_base(None, &ss[..8]).unwrap(),
+            },
+            reply: ReplyTx::Sync(reply),
+        }]);
+        // One batch: job 1's (stale) result settles the key, then an append
+        // makes a new fold due. The wait must not pick that fold up.
+        h.run(vec![
+            Harness::result(&job1, Some(fold_base(None, &ss[..5]).unwrap())),
+            Harness::append("k", req(Some(&ss[8]), &es[9..], 12)),
+        ]);
+        assert!(h.state.metas["k"].compacting, "a new fold was scheduled");
+        done.try_recv()
+            .expect("the key settled when job 1 reported");
+        assert_eq!(h.base_seq("k"), 8);
+    }
+
+    #[test]
+    fn a_dispatched_follow_up_holds_the_wait_through_an_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = Harness::new(dir.path());
+        let es = entries(9, 19);
+        let ss = stored(&es);
+        // Job 1 through 5 in flight; 6..=9 commit; the wait owes the key.
+        h.run(vec![Harness::append("k", req(None, &es[..5], 5))]);
+        let job1 = h.next_job();
+        h.run(vec![Harness::append("k", req(Some(&ss[4]), &es[5..], 9))]);
+        let done = h.quiesce();
+        // Job 1 lands at 5 and dispatches the owed follow-up through 9.
+        let base5 = fold_base(None, &ss[..5]).unwrap();
+        h.run(vec![Harness::result(&job1, Some(base5.clone()))]);
+        let job2 = h.next_job();
+        assert_eq!(job2.target, ss[8].pos());
+        // A rolled-back batch evicts the key; the follow-up is still valid.
+        h.state.metas.remove("k");
+        let (reply, _) = mpsc::sync_channel(1);
+        h.run(vec![WriteCmd::Seal {
+            key: "probe".into(),
+            epoch: 1,
+            reply: ReplyTx::Sync(reply),
+        }]);
+        assert!(done.try_recv().is_err(), "released before the follow-up");
+        h.run(vec![Harness::result(
+            &job2,
+            Some(fold_base(Some(&base5), &ss[5..]).unwrap()),
+        )]);
+        done.try_recv()
+            .expect("released once the follow-up resolved");
+        assert_eq!(h.base_seq("k"), 9);
+    }
+
+    #[test]
+    fn a_result_from_before_an_eviction_does_not_settle_a_newer_fold() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = Harness::new(dir.path());
+        let es = entries(9, 18);
+        let ss = stored(&es);
+        // Job 1 through 9 in flight, then the key is evicted (as by a
+        // rolled-back batch).
+        h.run(vec![Harness::append("k", req(None, &es, 9))]);
+        let job1 = h.next_job();
+        assert_eq!(job1.target, ss[8].pos());
+        h.state.metas.remove("k");
+        // Reloaded, the key learns commit 5 (job 2 through 5), then commit 9
+        // (suppressed while job 2 runs), and a wait registers owing it.
+        h.run(vec![Harness::append("k", req(None, &es[..5], 5))]);
+        let job2 = h.next_job();
+        assert_eq!(job2.target, ss[4].pos());
+        h.run(vec![Harness::append("k", req(Some(&ss[4]), &es[5..], 9))]);
+        let done = h.quiesce();
+        // Job 1 fails. It is not the key's current fold: job 2 still runs.
+        h.run(vec![Harness::result(&job1, None)]);
+        assert!(h.state.metas["k"].compacting);
+        assert!(done.try_recv().is_err(), "settled by a stale result");
+        // Job 2 lands at 5 and owes the follow-up through 9 (job 3).
+        h.run(vec![Harness::result(
+            &job2,
+            Some(fold_base(None, &ss[..5]).unwrap()),
+        )]);
+        let job3 = h.next_job();
+        assert_eq!((job3.from, job3.target), (Some(ss[4].pos()), ss[8].pos()));
+        assert!(done.try_recv().is_err(), "released before the follow-up");
+        let base5 = fold_base(None, &ss[..5]).unwrap();
+        h.run(vec![Harness::result(
+            &job3,
+            Some(fold_base(Some(&base5), &ss[5..]).unwrap()),
+        )]);
+        done.try_recv().expect("released after the follow-up");
+        assert_eq!(h.base_seq("k"), 9);
+    }
+
+    #[test]
+    fn a_settled_key_does_not_hold_a_wait_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Arc::new(Gate::default());
+        let r = gated(dir.path(), &gate);
+        let _release = gate.open_on_drop();
+        let a = entries(12, 14);
+        let sa = stored(&a);
+        let b = entries(5, 15);
+        // Job 1: A through 5, held. A commits through 9. Job 2: B, queued.
+        r.append("a", &req(None, &a[..5], 5)).unwrap();
+        gate.wait_for_held_after(0);
+        r.append("a", &req(Some(&sa[4]), &a[5..9], 9)).unwrap();
+        r.append("b", &req(None, &b, 5)).unwrap();
+        let done = quiesce(&r);
+        // A matching base at 8 on A: job 1 is stale and only seq 9 remains,
+        // below threshold, so A settles with nothing pending.
+        r.install(
+            "a",
+            &InstallRequest {
+                leader_epoch: 1,
+                base: fold_base(None, &sa[..8]).unwrap(),
+            },
+        )
+        .unwrap();
+        gate.release_one();
+        gate.wait_for_held_after(1);
+        assert_pending(&r, &done);
+        // A commits through 12 while B's fold is held: a new fold for A
+        // becomes due (job 3), which the settled wait must not pick up.
+        r.append("a", &req(Some(&sa[8]), &a[9..], 12)).unwrap();
+        gate.release_one();
+        gate.wait_for_held_after(2);
+        done.recv_timeout(Duration::from_secs(30))
+            .expect("waiter released when B's fold resolved");
+        assert_eq!(r.base("a").unwrap().unwrap().pos, sa[7].pos());
+        assert!(r.base("b").unwrap().is_some());
+    }
+
+    #[test]
+    fn an_invalidated_fold_re_evaluates_the_committed_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Arc::new(Gate::default());
+        let cfg = SqliteConfig {
+            compact_entries: 4,
+            compact_bytes: 0,
+            gates: Gates {
+                fold: Some(Arc::clone(&gate)),
+                ..Gates::default()
+            },
+            ..SqliteConfig::default()
+        };
+        let r = SqliteReplica::open_with(dir.path().join("r.sqlite"), cfg).unwrap();
+        let _release = gate.open_on_drop();
+        let es = entries(10, 7);
+        let ss = stored(&es);
+        r.append("k", &req(None, &es[..5], 5)).unwrap();
+        gate.wait_for_waiter();
+        // While the fold (from no base, through 5) is held, an install moves
+        // the base, so that fold can no longer land; then 6..=10 commit.
+        let base2 = fold_base(None, &ss[..2]).unwrap();
+        r.install(
+            "k",
+            &InstallRequest {
+                leader_epoch: 1,
+                base: base2,
+            },
+        )
+        .unwrap();
+        r.append("k", &req(Some(&ss[4]), &es[5..], 10)).unwrap();
+        gate.open();
+        r.wait_for_compactions();
+        assert_eq!(r.base("k").unwrap().unwrap().pos, ss[9].pos());
+        let st = r.stats();
+        assert_eq!((st.compactions, st.compactions_discarded), (1, 0), "{st:?}");
+    }
+
+    #[test]
+    fn an_install_far_ahead_queues_only_stored_rows_for_gc() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("r.sqlite");
+        let r = SqliteReplica::open_with(&db, SqliteConfig::default()).unwrap();
+        let far = |tag: u8| {
+            Base::new(
+                LogPos {
+                    seq: 1_000_000,
+                    epoch: 1,
+                    hash: Hash([tag; 32]),
+                },
+                0,
+                None,
+                Vec::new(),
+            )
+        };
+        let install = |key: &str, base: Base| {
+            r.install(
+                key,
+                &InstallRequest {
+                    leader_epoch: 1,
+                    base,
+                },
+            )
+            .unwrap();
+            r.wait_for_compactions();
+        };
+        // Empty replica: nothing is stored below the base, nothing is queued.
+        install("empty", far(1));
+        assert_eq!(r.stats().gc_backlog, 0);
+
+        // A three-entry tail below the base: exactly those rows are queued,
+        // and idle collection removes them.
+        let es = entries(3, 8);
+        r.append("short", &req(None, &es, 0)).unwrap();
+        install("short", far(2));
+        assert!(r.stats().gc_backlog <= 3, "{:?}", r.stats());
+        let rows = || -> i64 {
+            Connection::open(&db)
+                .unwrap()
+                .query_row("SELECT count(*) FROM entries", [], |row| row.get(0))
+                .unwrap()
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while rows() > 0 || r.stats().gc_backlog > 0 {
+            assert!(Instant::now() < deadline, "rows never collected");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn reopen_queues_stored_runs_not_the_gaps_between_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("r.sqlite");
+        {
+            let cfg = SqliteConfig {
+                compact_entries: 0,
+                compact_bytes: 0,
+                gc_chunk: 0,
+                ..SqliteConfig::default()
+            };
+            let r = SqliteReplica::open_with(&db, cfg).unwrap();
+            let es = entries(6, 9);
+            r.append("k", &req(None, &es, 0)).unwrap();
+            let far = Base::new(
+                LogPos {
+                    seq: 1_000_000,
+                    epoch: 1,
+                    hash: Hash([3; 32]),
+                },
+                0,
+                None,
+                Vec::new(),
+            );
+            r.install(
+                "k",
+                &InstallRequest {
+                    leader_epoch: 1,
+                    base: far,
+                },
+            )
+            .unwrap();
+        }
+        let conn = Connection::open(&db).unwrap();
+        conn.execute("DELETE FROM entries WHERE key = 'k' AND seq = 4", [])
+            .unwrap();
+        let ranges: Vec<(String, Seq, Seq)> = find_compacted_entries(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|g| (g.key, g.lo, g.hi))
+            .collect();
+        assert_eq!(
+            ranges,
+            vec![("k".to_string(), 1, 3), ("k".to_string(), 5, 6)]
+        );
+    }
+
+    #[test]
+    fn the_streaming_fold_matches_fold_base_and_checks_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("r.sqlite");
+        let cfg = SqliteConfig {
+            compact_entries: 0,
+            compact_bytes: 0,
+            gc_chunk: 0,
+            ..SqliteConfig::default()
+        };
+        let r = SqliteReplica::open_with(&db, cfg).unwrap();
+        let es = entries(40, 10);
+        let ss = stored(&es);
+        r.append("k", &req(None, &es, 40)).unwrap();
+        let base10 = fold_base(None, &ss[..10]).unwrap();
+        r.enqueue_blocking(WriteCmd::Compacted {
+            id: 0,
+            key: "k".into(),
+            from: None,
+            target: ss[9].pos(),
+            base: Some(base10.clone()),
+        })
+        .unwrap();
+        r.wait_for_compactions();
+        assert_eq!(r.base("k").unwrap().unwrap(), base10);
+
+        let mut conn = open_read_conn(&db, 1000).unwrap();
+        let job = |from: Option<LogPos>, target: LogPos| CompactJob {
+            id: 0,
+            key: "k".into(),
+            from,
+            target,
+        };
+        // From an existing base, and from no base (rows below it are still
+        // stored because collection is off).
+        assert_eq!(
+            fold_job(&mut conn, &job(Some(ss[9].pos()), ss[39].pos())).unwrap(),
+            Some(fold_base(Some(&base10), &ss[10..40]).unwrap())
+        );
+        assert_eq!(
+            fold_job(&mut conn, &job(Some(ss[9].pos()), ss[20].pos())).unwrap(),
+            Some(fold_base(Some(&base10), &ss[10..21]).unwrap())
+        );
+        // Stale `from`, or a target the stored prefix does not end at.
+        assert_eq!(fold_job(&mut conn, &job(None, ss[20].pos())).unwrap(), None);
+        let mut forged = ss[20].pos();
+        forged.hash = Hash([7; 32]);
+        assert_eq!(
+            fold_job(&mut conn, &job(Some(ss[9].pos()), forged)).unwrap(),
+            None
+        );
+        // A gap in the stored prefix.
+        Connection::open(&db)
+            .unwrap()
+            .execute("DELETE FROM entries WHERE key = 'k' AND seq = 15", [])
+            .unwrap();
+        assert_eq!(
+            fold_job(&mut conn, &job(Some(ss[9].pos()), ss[20].pos())).unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -2975,6 +3810,7 @@ mod tests {
             ..SqliteConfig::default()
         };
         let r = Arc::new(SqliteReplica::open_with(dir.path().join("r.sqlite"), cfg).unwrap());
+        let _release = gate.open_on_drop();
         let a = entries(5, 1);
         r.append("a", &req(None, &a, 5)).unwrap();
         gate.wait_for_waiter();
