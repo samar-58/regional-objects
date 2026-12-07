@@ -59,7 +59,8 @@ pub struct SqliteConfig {
     pub idle_linger: Duration,
     /// Maximum number of idle read connections retained in the pool.
     pub max_read_conns: usize,
-    /// SQLite busy timeout applied to writer and reader connections.
+    /// SQLite busy timeout applied to writer and reader connections, clamped
+    /// to `i32::MAX` milliseconds (the largest value SQLite accepts).
     pub busy_timeout: Duration,
     /// Compactable tail entry count that triggers folding into a durable base.
     /// `0` disables the entry-count trigger.
@@ -335,16 +336,16 @@ impl PendingReply {
 
 struct ReadPool {
     path: PathBuf,
-    busy_timeout_ms: u64,
+    busy_timeout_ms: i32,
     max_idle: usize,
     idle: Mutex<Vec<Connection>>,
 }
 
 impl ReadPool {
-    fn new(path: PathBuf, busy_timeout: Duration, max_idle: usize) -> Self {
+    fn new(path: PathBuf, busy_timeout_ms: i32, max_idle: usize) -> Self {
         Self {
             path,
-            busy_timeout_ms: busy_timeout.as_millis().min(u128::from(u32::MAX)) as u64,
+            busy_timeout_ms,
             max_idle,
             idle: Mutex::new(Vec::new()),
         }
@@ -424,7 +425,7 @@ impl SqliteReplica {
     /// Open or create a durable replica at `path` with custom [`SqliteConfig`].
     pub fn open_with(path: impl AsRef<Path>, cfg: SqliteConfig) -> Result<Self, rusqlite::Error> {
         let path = path.as_ref().to_path_buf();
-        let busy_ms = cfg.busy_timeout.as_millis().min(u128::from(u32::MAX)) as u64;
+        let busy_ms = i32::try_from(cfg.busy_timeout.as_millis()).unwrap_or(i32::MAX);
         let conn = open_write_conn(&path, busy_ms)?;
         init_schema(&conn)?;
         let gc = if cfg.gc_chunk > 0 {
@@ -497,7 +498,7 @@ impl SqliteReplica {
             None
         };
 
-        let readers = ReadPool::new(path, cfg.busy_timeout, cfg.max_read_conns);
+        let readers = ReadPool::new(path, busy_ms, cfg.max_read_conns);
         let writer_stats = Arc::clone(&stats);
         let writer = thread::Builder::new()
             .name("replica-writer".into())
@@ -897,7 +898,7 @@ impl Replica for SqliteReplica {
     }
 }
 
-fn open_write_conn(path: &Path, busy_ms: u64) -> Result<Connection, rusqlite::Error> {
+fn open_write_conn(path: &Path, busy_ms: i32) -> Result<Connection, rusqlite::Error> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -923,7 +924,7 @@ fn open_write_conn(path: &Path, busy_ms: u64) -> Result<Connection, rusqlite::Er
 /// WAL file size kept after a restart (bytes).
 const JOURNAL_SIZE_LIMIT: i64 = 16 * 1024 * 1024;
 
-fn open_read_conn(path: &Path, busy_ms: u64) -> Result<Connection, rusqlite::Error> {
+fn open_read_conn(path: &Path, busy_ms: i32) -> Result<Connection, rusqlite::Error> {
     // Open read-write with query_only=ON so SQLite can map/create the -shm file
     // in WAL mode even if the writer hasn't written yet, while strictly
     // preventing any writes on this connection.
@@ -1242,7 +1243,7 @@ fn writer_loop(mut state: WriterState, rx: mpsc::Receiver<WriteCmd>, cfg: Sqlite
 /// group commit. Exits when the writer drops the job sender.
 fn compactor_loop(
     path: &Path,
-    busy_ms: u64,
+    busy_ms: i32,
     jobs: mpsc::Receiver<CompactJob>,
     out: mpsc::SyncSender<WriteCmd>,
     stats: Arc<StatsCell>,
@@ -1467,7 +1468,7 @@ struct Checkpointer {
 impl Checkpointer {
     fn start(
         path: PathBuf,
-        busy_ms: u64,
+        busy_ms: i32,
         stats: Arc<StatsCell>,
         #[cfg(test)] gate: Option<Arc<test_gates::Gate>>,
     ) -> std::io::Result<Self> {
@@ -1509,7 +1510,7 @@ impl Drop for Checkpointer {
     }
 }
 
-fn open_checkpoint_conn(path: &Path, busy_ms: u64) -> rusqlite::Result<Connection> {
+fn open_checkpoint_conn(path: &Path, busy_ms: i32) -> rusqlite::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(path, flags)?;
     conn.pragma_update(None, "busy_timeout", busy_ms)?;
@@ -1522,7 +1523,7 @@ fn open_checkpoint_conn(path: &Path, busy_ms: u64) -> rusqlite::Result<Connectio
 
 fn checkpointer_loop(
     path: &Path,
-    busy_ms: u64,
+    busy_ms: i32,
     shared: &CkptShared,
     stats: &StatsCell,
     #[cfg(test)] gate: Option<Arc<test_gates::Gate>>,
@@ -3044,5 +3045,20 @@ mod tests {
         assert!(!sqlite_has_wal_reset_fix(3_050_006));
         assert!(sqlite_has_wal_reset_fix(3_044_006));
         assert!(!sqlite_has_wal_reset_fix(3_045_000));
+    }
+
+    /// The bundled SQLite has the WAL-reset fix, so the default config runs
+    /// background checkpoints. Guards against a dependency change silently
+    /// falling back to writer-only checkpoints.
+    #[test]
+    fn bundled_sqlite_enables_background_checkpoints() {
+        assert!(
+            rusqlite::version_number() >= 3_051_003,
+            "bundled SQLite {} lacks the WAL-reset fix",
+            rusqlite::version()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let r = SqliteReplica::open(dir.path().join("r.sqlite")).unwrap();
+        assert!(r.background_checkpoints());
     }
 }

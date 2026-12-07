@@ -151,7 +151,7 @@ impl WalCapture {
     /// Pages written by transactions committed since the previous capture.
     pub fn capture(&mut self, conn: &Connection) -> Result<Option<PageDelta>, CaptureError> {
         if !conn.is_autocommit()
-            || conn.transaction_state(None)? != rusqlite::TransactionState::None
+            || conn.transaction_state(None::<&str>)? != rusqlite::TransactionState::None
         {
             return Err(CaptureError::ActiveTransaction);
         }

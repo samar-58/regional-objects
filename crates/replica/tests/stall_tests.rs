@@ -5,13 +5,13 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use regional_log::{
     apply_delta, chain, materialize, AppendReply, AppendRequest, Entry, Epoch, Hash, KeyHint,
-    Leader, PageDelta, Payload, Replica, ReplicaError, SealReply, Seq, Stored,
+    Leader, LeaderError, PageDelta, Payload, Replica, ReplicaError, SealReply, Seq, Stored,
 };
 use regional_replica::{HttpReplica, SqliteConfig, SqliteReplica};
 use tempfile::TempDir;
@@ -460,10 +460,15 @@ fn sigkill_during_compaction_and_checkpoints_loses_no_acknowledged_append() {
                 .unwrap();
         let reps: Vec<Arc<dyn Replica>> = vec![Arc::new(client)];
         let stop = Arc::new(AtomicBool::new(false));
+        // Set just before the kill: only then may an append lose its quorum.
+        let killed = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = mpsc::channel();
         let workers: Vec<_> = (0..KEYS)
             .map(|k| {
                 let reps = reps.clone();
                 let stop = Arc::clone(&stop);
+                let killed = Arc::clone(&killed);
+                let ready_tx = ready_tx.clone();
                 let history = Arc::clone(&histories[k]);
                 thread::spawn(move || {
                     let key = format!("crash/{k}");
@@ -477,13 +482,20 @@ fn sigkill_during_compaction_and_checkpoints_loses_no_acknowledged_append() {
                         h.sent.truncate(turns);
                         h.acked = turns;
                     }
+                    ready_tx.send(()).unwrap();
                     let mut i = 0u32;
                     while !stop.load(Ordering::Relaxed) {
-                        let pages: Vec<u32> = (0..6).map(|p| 1 + (i * 5 + p) % 40).collect();
+                        // Sorted: the run wraps past page 40 every eighth turn,
+                        // and deltas need strictly increasing page numbers.
+                        let mut pages: Vec<u32> = (0..6).map(|p| 1 + (i * 5 + p) % 40).collect();
+                        pages.sort_unstable();
                         let p = turn(4096, 40, &pages, (i as usize * 7 + k) as u8, Some(i as i64));
                         history.lock().unwrap().sent.push(p.clone());
-                        if leader.append(p).is_err() {
-                            break;
+                        match leader.append(p) {
+                            Ok(_) => {}
+                            // The kill: the only replica stopped answering.
+                            Err(LeaderError::NoQuorum(_)) if killed.load(Ordering::SeqCst) => break,
+                            Err(e) => panic!("{key} turn {i}: {e}"),
                         }
                         history.lock().unwrap().acked += 1;
                         i += 1;
@@ -491,16 +503,27 @@ fn sigkill_during_compaction_and_checkpoints_loses_no_acknowledged_append() {
                 })
             })
             .collect();
-        thread::sleep(Duration::from_millis(1500 + 400 * cycle));
+        drop(ready_tx);
+        // Start the kill timer once every worker has recovered, so the kill
+        // never interrupts a recovery.
+        let ready = (0..KEYS).all(|_| ready_rx.recv_timeout(Duration::from_secs(60)).is_ok());
+        if ready {
+            thread::sleep(Duration::from_millis(1500 + 400 * cycle));
+        }
+        killed.store(true, Ordering::SeqCst);
         child.kill().unwrap();
         child.wait().unwrap();
         stop.store(true, Ordering::Relaxed);
         for w in workers {
             w.join().unwrap();
         }
+        assert!(ready, "cycle {cycle}: a worker did not recover");
     }
 
     let store = Arc::new(SqliteReplica::open(&db).unwrap());
+    // The killed replicas ran the same default config, so the kills landed
+    // with background checkpoints enabled.
+    assert!(store.background_checkpoints());
     let mut total = 0;
     for (k, history) in histories.iter().enumerate() {
         let key = format!("crash/{k}");
