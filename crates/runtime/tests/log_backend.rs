@@ -428,15 +428,14 @@ mod backend_level {
     /// Publish `turns` one group at a time under a fresh acquisition.
     fn publish_all(b: &LogBackend, turns: &[TurnDelta]) -> i64 {
         let epoch = b.acquire(K).unwrap();
-        let mut rev = match b.turn_load(K).unwrap() {
+        let start = match b.turn_load(K).unwrap() {
             Some((rev, _, _)) => rev,
             None => 0,
         };
-        for t in turns {
+        for (rev, t) in (start..).zip(turns) {
             assert!(b
                 .publish_turns(K, epoch, rev, std::slice::from_ref(t))
                 .unwrap());
-            rev += 1;
         }
         epoch
     }
