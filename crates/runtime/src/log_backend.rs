@@ -7,9 +7,10 @@
 //!
 //! Turns check the head from the owner's memory ([`Backend::turn_head`]):
 //! publication appends through the owner's leader, so a superseded owner is
-//! fenced by the replicas and never publishes. Publication is a compare on
-//! the committed revision, not on the runtime's epoch, because every epoch this
-//! backend hands out belongs to the same process. Reads pass a read barrier,
+//! fenced by the replicas and never publishes. Publication succeeds only if
+//! the caller's epoch is still the owner's epoch (a recovery inside the
+//! backend takes a newer one, and the caller must re-acquire) and `previous`
+//! is the committed revision. Reads pass a read barrier,
 //! and absent keys read without taking ownership. Wake hints resolve each key
 //! to the freshest replica position across a majority.
 //!
@@ -84,6 +85,22 @@ impl Owned {
 
     fn usable(&self) -> bool {
         self.leader.poisoned().is_none()
+    }
+
+    /// Whether `epoch` is this owner's epoch. A recovery during the call
+    /// (settling, rebuilding an image) takes a newer epoch, after which a
+    /// caller holding the old one must re-acquire: it may have been
+    /// superseded in between (`Backend` publishes only at the current epoch).
+    fn issued(&self, epoch: i64) -> bool {
+        i64::try_from(self.leader.epoch()) == Ok(epoch)
+    }
+
+    /// The revision after `turns` more, checked before anything is appended.
+    fn next_revision(&self, turns: usize) -> BackendResult<i64> {
+        i64::try_from(turns)
+            .ok()
+            .and_then(|n| self.revision.checked_add(n))
+            .ok_or_else(|| BackendError::Invalid("revision overflows".into()))
     }
 
     /// Drop the base image a recovery left in the leader. It is kept only
@@ -322,6 +339,149 @@ impl LogBackend {
         Ok(finish(Some(owned)))
     }
 
+    /// `Backend::publish` with the key's slot locked.
+    fn publish_locked(
+        &self,
+        key: &str,
+        guard: &mut Option<Owned>,
+        epoch: i64,
+        previous: i64,
+        snapshot: &[u8],
+        due: Option<i64>,
+    ) -> BackendResult<bool> {
+        // An earlier append with an unknown outcome, or lost ownership, is
+        // resolved by recovering: the committed log then has the head.
+        self.ensure(key, guard, false)?;
+        if epoch > guard.as_ref().expect("owned").leader.epoch() as i64 {
+            return Err(BackendError::Invalid(format!(
+                "epoch {epoch} was not issued by this backend"
+            )));
+        }
+        // A revision mismatch is reported only on committed state: adopted
+        // turns of a lazy takeover may vanish.
+        if guard.as_ref().expect("owned").revision != previous {
+            self.settle(key, guard)?;
+            if guard.as_ref().is_none_or(|o| o.revision != previous) {
+                return Ok(false);
+            }
+        }
+        // A superseded caller is refused before any image is rebuilt.
+        if !guard.as_ref().expect("owned").issued(epoch) {
+            return Ok(false);
+        }
+        // Snapshot publication diffs against the head image. It is held
+        // here only, so every return drops it: the caller holds the
+        // snapshot, and the next publication rebuilds its own base.
+        self.ensure_image(key, guard)?;
+        let owned = guard.as_mut().expect("owned");
+        let base = owned.image.take();
+        owned.release_base_image();
+        // Rebuilding may have recovered under a newer epoch.
+        if owned.revision != previous || !owned.issued(epoch) {
+            return Ok(false);
+        }
+        let next = owned.next_revision(1)?;
+        let delta = diff_pages(base.as_deref().unwrap_or_default(), snapshot)?;
+        drop(base);
+        match owned.leader.append(Payload::Turn { due, delta }) {
+            Ok(_) => {
+                owned.revision = next;
+                owned.due = due;
+                Ok(true)
+            }
+            Err(LeaderError::Fenced { .. }) => {
+                *guard = None;
+                Ok(false)
+            }
+            // The poisoned leader stays, so a retry recovers and reports
+            // whether the entry survived.
+            Err(LeaderError::NoQuorum(m)) => Err(BackendError::Unavailable(m)),
+            Err(LeaderError::Corrupt(m)) => {
+                *guard = None;
+                Err(BackendError::Invalid(m))
+            }
+        }
+    }
+
+    /// `DeltaBackend::publish_turns` with the key's slot locked.
+    fn publish_turns_locked(
+        &self,
+        key: &str,
+        guard: &mut Option<Owned>,
+        epoch: i64,
+        previous: i64,
+        turns: &[TurnDelta],
+    ) -> BackendResult<bool> {
+        // Unlike snapshot publication there is no image to compare after a
+        // recovery, so lost or poisoned ownership is reported as stale. The
+        // caller reloads, and its event IDs settle any unknown outcome.
+        let Some(owned) = guard.as_mut().filter(|o| o.usable()) else {
+            *guard = None;
+            return Ok(false);
+        };
+        if epoch > owned.leader.epoch() as i64 {
+            return Err(BackendError::Invalid(format!(
+                "epoch {epoch} was not issued by this backend"
+            )));
+        }
+        if owned.revision != previous {
+            // Report a conflict only against committed state: the turns a
+            // lazy takeover adopted may not survive.
+            self.settle(key, guard)?;
+            if guard.as_ref().is_none_or(|o| o.revision != previous) {
+                return Ok(false);
+            }
+        }
+        let owned = guard.as_mut().expect("owned");
+        if !owned.issued(epoch) {
+            return Ok(false);
+        }
+        // An empty group publishes nothing, but only for the current owner
+        // at the head.
+        if turns.is_empty() {
+            // Only the replicas know whether another owner took over.
+            return match owned.leader.confirm() {
+                Ok(()) => Ok(true),
+                Err(LeaderError::NoQuorum(m)) => Err(BackendError::Unavailable(m)),
+                Err(LeaderError::Fenced { .. }) => {
+                    *guard = None;
+                    Ok(false)
+                }
+                Err(LeaderError::Corrupt(m)) => {
+                    *guard = None;
+                    Err(BackendError::Invalid(m))
+                }
+            };
+        }
+        let next = owned.next_revision(turns.len())?;
+        let payloads = turns
+            .iter()
+            .map(|t| Payload::Turn {
+                due: t.due,
+                delta: t.delta.clone(),
+            })
+            .collect();
+        match owned.leader.append_batch(payloads) {
+            Ok(_) => {
+                // The runtime holds the open database; keep no copy here.
+                owned.image = None;
+                owned.release_base_image();
+                owned.revision = next;
+                owned.due = turns.last().and_then(|t| t.due);
+                Ok(true)
+            }
+            Err(LeaderError::Fenced { .. }) => {
+                *guard = None;
+                Ok(false)
+            }
+            Err(LeaderError::NoQuorum(m)) => Err(BackendError::Unavailable(m)),
+            Err(LeaderError::Corrupt(m)) => {
+                *guard = None;
+                Err(BackendError::Invalid(m))
+            }
+        }
+    }
+
     /// Run `f` on every replica through the shared dispatcher. Returns the
     /// successful answers once all have replied, or a majority has replied
     /// and a short grace period has passed, or the timeout expires.
@@ -439,15 +599,20 @@ impl Backend for LogBackend {
     fn turn_load(&self, key: &str) -> BackendResult<Option<Head>> {
         let slot = self.slot(key);
         let mut guard = lock(&slot);
-        self.ensure(key, &mut guard, true)?;
-        self.settle(key, &mut guard)?;
-        self.ensure_image(key, &mut guard)?;
-        // The runtime opens the image as its database; keep no copy.
-        let owned = guard.as_mut().expect("owned");
-        let head = owned.take_head();
+        let loaded = self
+            .ensure(key, &mut guard, true)
+            .map(|_| ())
+            .and_then(|()| self.settle(key, &mut guard))
+            .and_then(|()| self.ensure_image(key, &mut guard));
+        let Some(owned) = guard.as_mut() else {
+            return loaded.map(|()| None);
+        };
+        // The runtime opens the image as its database; keep no copy. On
+        // failure (no quorum to settle, say) keep no recovery image either.
+        let head = loaded.map(|()| owned.take_head());
         owned.release_base_image();
         owned.leader.trim();
-        Ok(head)
+        head
     }
 
     fn turn_head_is_linearizable(&self) -> bool {
@@ -470,49 +635,12 @@ impl Backend for LogBackend {
     ) -> BackendResult<bool> {
         let slot = self.slot(key);
         let mut guard = lock(&slot);
-        // An earlier append with an unknown outcome, or lost ownership, is
-        // resolved by recovering: the committed log then has the head.
-        self.ensure(key, &mut guard, false)?;
-        if epoch > guard.as_ref().expect("owned").leader.epoch() as i64 {
-            return Err(BackendError::Invalid(format!(
-                "epoch {epoch} was not issued by this backend"
-            )));
+        let result = self.publish_locked(key, &mut guard, epoch, previous, snapshot, due);
+        // Whatever the outcome, keep no recovery image (see `settle`, `ensure`).
+        if let Some(owned) = guard.as_mut() {
+            owned.release_base_image();
         }
-        // A revision mismatch is reported only on committed state: adopted
-        // turns of a lazy takeover may vanish.
-        if guard.as_ref().expect("owned").revision != previous {
-            self.settle(key, &mut guard)?;
-            if guard.as_ref().is_none_or(|o| o.revision != previous) {
-                return Ok(false);
-            }
-        }
-        // Snapshot publication diffs against the head image.
-        self.ensure_image(key, &mut guard)?;
-        let owned = guard.as_mut().expect("owned");
-        if owned.revision != previous {
-            return Ok(false);
-        }
-        let delta = diff_pages(owned.image.as_deref().unwrap_or_default(), snapshot)?;
-        match owned.leader.append(Payload::Turn { due, delta }) {
-            Ok(_) => {
-                owned.image = Some(snapshot.to_vec());
-                owned.release_base_image();
-                owned.revision += 1;
-                owned.due = due;
-                Ok(true)
-            }
-            Err(LeaderError::Fenced { .. }) => {
-                *guard = None;
-                Ok(false)
-            }
-            // The poisoned leader stays, so a retry recovers and reports
-            // whether the entry survived.
-            Err(LeaderError::NoQuorum(m)) => Err(BackendError::Unavailable(m)),
-            Err(LeaderError::Corrupt(m)) => {
-                *guard = None;
-                Err(BackendError::Invalid(m))
-            }
-        }
+        result
     }
 
     fn deltas(&self) -> Option<&dyn DeltaBackend> {
@@ -582,58 +710,14 @@ impl DeltaBackend for LogBackend {
         previous: i64,
         turns: &[TurnDelta],
     ) -> BackendResult<bool> {
-        if turns.is_empty() {
-            return Ok(true);
-        }
         let slot = self.slot(key);
         let mut guard = lock(&slot);
-        // Unlike snapshot publication there is no image to compare after a
-        // recovery, so lost or poisoned ownership is reported as stale. The
-        // caller reloads, and its event IDs settle any unknown outcome.
-        let Some(owned) = guard.as_mut().filter(|o| o.usable()) else {
-            *guard = None;
-            return Ok(false);
-        };
-        if epoch > owned.leader.epoch() as i64 {
-            return Err(BackendError::Invalid(format!(
-                "epoch {epoch} was not issued by this backend"
-            )));
+        let result = self.publish_turns_locked(key, &mut guard, epoch, previous, turns);
+        // Whatever the outcome, keep no recovery image (see `settle`).
+        if let Some(owned) = guard.as_mut() {
+            owned.release_base_image();
         }
-        if owned.revision != previous {
-            // Report a conflict only against committed state: the turns a
-            // lazy takeover adopted may not survive.
-            self.settle(key, &mut guard)?;
-            if guard.as_ref().is_none_or(|o| o.revision != previous) {
-                return Ok(false);
-            }
-        }
-        let owned = guard.as_mut().expect("owned");
-        let payloads = turns
-            .iter()
-            .map(|t| Payload::Turn {
-                due: t.due,
-                delta: t.delta.clone(),
-            })
-            .collect();
-        match owned.leader.append_batch(payloads) {
-            Ok(_) => {
-                // The runtime holds the open database; keep no copy here.
-                owned.image = None;
-                owned.release_base_image();
-                owned.revision += turns.len() as i64;
-                owned.due = turns.last().and_then(|t| t.due);
-                Ok(true)
-            }
-            Err(LeaderError::Fenced { .. }) => {
-                *guard = None;
-                Ok(false)
-            }
-            Err(LeaderError::NoQuorum(m)) => Err(BackendError::Unavailable(m)),
-            Err(LeaderError::Corrupt(m)) => {
-                *guard = None;
-                Err(BackendError::Invalid(m))
-            }
-        }
+        result
     }
 }
 
@@ -794,5 +878,136 @@ mod retention_tests {
         let (rev, image, _) = b.turn_load(key).unwrap().unwrap();
         assert_eq!(rev, 400);
         assert_eq!(image, vec![143u8; 4096]);
+    }
+
+    fn snapshot_page(tag: u8) -> Vec<u8> {
+        let mut page = vec![tag; 512];
+        page[16..18].copy_from_slice(&512u16.to_be_bytes());
+        page
+    }
+
+    /// Review finding: snapshot publication keeps no image either.
+    #[test]
+    fn snapshot_publication_retains_no_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = backend(dir.path());
+        let key = "counter/acme/snap";
+        let epoch = b.acquire(key).unwrap();
+        for rev in 0..3 {
+            assert!(b
+                .publish(key, epoch, rev, &snapshot_page(rev as u8 + 1), None, "op")
+                .unwrap());
+            assert_eq!(b.retained().1, 0, "no image after revision {}", rev + 1);
+        }
+        assert_eq!(b.load(key).unwrap(), Some((3, snapshot_page(3), None)));
+    }
+
+    /// Review finding: the revision is checked for overflow before an
+    /// append, so nothing is committed that the owner cannot count.
+    #[test]
+    fn revision_overflow_is_refused_before_appending() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = backend(dir.path());
+        let key = "counter/acme/overflow";
+        let epoch = b.acquire(key).unwrap();
+        assert!(b.publish_turns(key, epoch, 0, &[turn(1, 512)]).unwrap());
+        let slot = b.existing(key).unwrap();
+        let last = |b: &LogBackend| {
+            let slot = b.existing(key).unwrap();
+            let guard = lock(&slot);
+            guard.as_ref().unwrap().leader.last()
+        };
+        let before = last(&b);
+        lock(&slot).as_mut().unwrap().revision = i64::MAX;
+        drop(slot);
+        assert!(matches!(
+            b.publish_turns(key, epoch, i64::MAX, &[turn(2, 512)]),
+            Err(BackendError::Invalid(_))
+        ));
+        assert!(matches!(
+            b.publish(key, epoch, i64::MAX, &snapshot_page(2), None, "op"),
+            Err(BackendError::Invalid(_))
+        ));
+        assert_eq!(last(&b), before, "nothing appended");
+    }
+
+    /// Replace the key's leader by a recovery under a newer epoch, as a
+    /// settle or image rebuild inside another call would.
+    fn recover_again(b: &LogBackend, key: &str) -> i64 {
+        let slot = b.existing(key).unwrap();
+        let mut guard = lock(&slot);
+        b.take(key, &mut guard, false).unwrap()
+    }
+
+    /// Review finding: a superseded snapshot caller is refused without
+    /// leaving a rebuilt image behind.
+    #[test]
+    fn a_fenced_snapshot_call_retains_no_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = backend(dir.path());
+        let key = "counter/acme/fenced";
+        let old = b.acquire(key).unwrap();
+        assert!(b
+            .publish(key, old, 0, &snapshot_page(1), None, "op")
+            .unwrap());
+        let new = recover_again(&b, key);
+        assert!(new > old);
+        assert!(!b
+            .publish(key, old, 1, &snapshot_page(2), None, "op")
+            .unwrap());
+        assert_eq!(b.retained().1, 0, "no image after a fenced call");
+        assert!(b
+            .publish(key, new, 1, &snapshot_page(2), None, "op")
+            .unwrap());
+        assert_eq!(b.retained().1, 0);
+    }
+
+    /// Review finding: an empty group is fenced and compared like any other.
+    #[test]
+    fn an_empty_group_is_fenced() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = backend(dir.path());
+        let key = "counter/acme/empty";
+        let old = b.acquire(key).unwrap();
+        assert!(b.publish_turns(key, old, 0, &[]).unwrap());
+        assert!(b.publish_turns(key, old, 0, &[turn(1, 512)]).unwrap());
+        assert!(
+            !b.publish_turns(key, old, 0, &[]).unwrap(),
+            "stale revision"
+        );
+        let new = recover_again(&b, key);
+        assert!(!b.publish_turns(key, old, 1, &[]).unwrap(), "stale epoch");
+        assert!(b.publish_turns(key, new, 1, &[]).unwrap());
+    }
+
+    /// Review finding: a superseded snapshot retry that recovers a compacted
+    /// key (its slot was evicted) keeps no recovery image either.
+    #[test]
+    fn a_fenced_retry_on_a_compacted_key_retains_no_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let replicas = (0..3)
+            .map(|_| Arc::new(MemReplica::with_compaction(4, 0)) as Arc<dyn Replica>)
+            .collect();
+        let epochs = Arc::new(SqliteAuthority::open(&dir.path().join("epochs.sqlite"), 2).unwrap());
+        let b = LogBackend::with_timeout(epochs, replicas, Duration::from_millis(500));
+        let key = "counter/acme/compacted";
+        let old = b.acquire(key).unwrap();
+        for rev in 0..12 {
+            assert!(b
+                .publish(key, old, rev, &snapshot_page(rev as u8 + 1), None, "op")
+                .unwrap());
+        }
+        // Evict the slot: the next call recovers from the replicas' base.
+        lock(&b.owned).remove(key);
+        assert!(!b
+            .publish(key, old, 12, &snapshot_page(99), None, "op")
+            .unwrap());
+        let slot = b.existing(key).unwrap();
+        assert!(
+            lock(&slot).as_ref().unwrap().leader.base().is_some(),
+            "recovered from a compacted base"
+        );
+        drop(slot);
+        assert_eq!(b.retained().1, 0, "no recovery image kept");
     }
 }

@@ -841,7 +841,26 @@ mod backend_level {
         s.set_down(0, true);
         s.backend().acquire(K).unwrap();
         let z = turn(1, 1, 512, 0xCC);
-        assert!(a.publish_turns(K, ea, 1, std::slice::from_ref(&z)).unwrap());
+        // A settles: fenced, it recovers without replica 0 under a newer
+        // epoch, so X is gone and revision 1 is the head. A caller still
+        // holding A's superseded epoch must re-acquire before publishing.
+        assert!(!a.publish_turns(K, ea, 1, std::slice::from_ref(&z)).unwrap());
+        // (Inspect replicas directly: a load through another backend would
+        // take the key over and fence A again.)
+        let turns_on = |i: usize| {
+            s.replicas[i]
+                .inner
+                .entries(K)
+                .iter()
+                .filter(|e| matches!(e.entry.payload, regional_log::Payload::Turn { .. }))
+                .count()
+        };
+        assert_eq!((turns_on(1), turns_on(2)), (1, 1), "nothing published");
+        let ea2 = a.acquire(K).unwrap();
+        assert!(ea2 > ea);
+        assert!(a
+            .publish_turns(K, ea2, 1, std::slice::from_ref(&z))
+            .unwrap());
         assert_eq!(
             s.backend().load(K).unwrap(),
             Some((2, image(&[t1.clone(), z]), Some(0xCC)))
@@ -901,6 +920,8 @@ mod backend_level {
         assert!(!a
             .publish(K, epoch, 1, &snapshot(2), Some(7), "op2")
             .unwrap());
+        // A revision that is not the head is stale (the overflow guard is
+        // covered in log_backend.rs, where the revision can be forced).
         assert!(!a
             .publish(K, epoch, i64::MAX, &snapshot(3), None, "op3")
             .unwrap());
@@ -911,5 +932,22 @@ mod backend_level {
         assert!(b.publish(K, eb, 2, &snapshot(3), None, "op4").unwrap());
         assert!(!a.publish(K, epoch, 2, &snapshot(9), None, "op5").unwrap());
         assert_eq!(s.backend().load(K).unwrap(), Some((3, snapshot(3), None)));
+    }
+
+    /// Review finding: an empty group is acknowledged only after the
+    /// replicas confirm no other owner took over.
+    #[test]
+    fn an_empty_group_after_another_owners_takeover_is_stale() {
+        let s = Setup::new();
+        let a = s.backend();
+        let ea = a.acquire(K).unwrap();
+        assert!(a.publish_turns(K, ea, 0, &[turn(1, 1, 512, 1)]).unwrap());
+        assert!(a.publish_turns(K, ea, 1, &[]).unwrap());
+        let b = s.backend();
+        let eb = b.acquire(K).unwrap();
+        b.turn_load(K).unwrap();
+        assert!(b.publish_turns(K, eb, 1, &[turn(1, 1, 512, 2)]).unwrap());
+        // A still believes revision 1 is its head.
+        assert!(!a.publish_turns(K, ea, 1, &[]).unwrap());
     }
 }
