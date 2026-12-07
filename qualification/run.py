@@ -13,6 +13,7 @@ import math
 import os
 from pathlib import Path
 import secrets
+import signal
 import socket
 import subprocess
 import sys
@@ -157,6 +158,8 @@ class Workload:
         self.tokens = tokens
         self.command = command
         self.prefix = secrets.token_hex(8)
+        self.killed_at = None
+        self.kill_report = None
         self.sequence = dict.fromkeys(TENANTS, 0)
         self.samples = {tenant: deque(maxlen=args.samples) for tenant in TENANTS}
 
@@ -179,6 +182,7 @@ class Workload:
                        "expires_at": int(time.time()) + 5, "payload": "x" * 1024}
         if barrier is not None:
             barrier.wait(timeout=10)
+        sent = time.monotonic()
         status, digest, latency = self.post(path, tenant, event, command)
         finished = time.monotonic()
         followup = None
@@ -186,13 +190,13 @@ class Workload:
             # Close the pending request so the hot key can accept another one.
             approve = {"type": "Approve", "request_id": event}
             followup, _, _ = self.post(path, tenant, event + "-close", approve)
-        return status, digest, latency, finished, f"{path}/receipts/{event}", followup
+        return status, digest, latency, finished, f"{path}/receipts/{event}", followup, sent
 
     def post(self, path, tenant, event, command):
         body = encode({"event_id": event, "command": command})
         return self.client.request("POST", path + "/events", self.tokens[tenant], body, event)
 
-    def phase(self, phase):
+    def phase(self, phase, kill_replica=None):
         counts = {tenant: Stats() for tenant in TENANTS}
         started = time.monotonic()
         with ThreadPoolExecutor(max_workers=self.args.concurrency + 1) as pool:
@@ -206,7 +210,7 @@ class Workload:
                 for tenant in TENANTS:
                     self.collect(tenant, counts[tenant], futures[tenant], started)
             else:
-                self.soak(pool, counts, started)
+                self.soak(pool, counts, started, kill_replica)
         elapsed = max(0.000001, time.monotonic() - started)
         return {
             "elapsed_seconds": round(elapsed, 3),
@@ -214,21 +218,30 @@ class Workload:
         }
 
     def collect(self, tenant, stats, futures, started):
-        for status, digest, latency, finished, path, followup in sorted(
+        for status, digest, latency, finished, path, followup, sent in sorted(
                 (future.result() for future in futures), key=lambda item: item[3]):
             stats.record(status, latency, finished - started)
+            if self.killed_at is not None and sent >= self.killed_at and digest:
+                self.kill_report["accepted_after_kill"][tenant] += 1
             if followup is not None:
                 stats.followups[followup] += 1
             if digest:
                 self.samples[tenant].append((path, digest))
 
-    def soak(self, pool, counts, started):
+    def soak(self, pool, counts, started, kill_replica):
         rates = {"a": self.args.rate, "b": self.args.peer_rate}
         capacity = {"a": self.args.concurrency, "b": 1}
         pending = {tenant: [] for tenant in TENANTS}
         deadline = started + self.args.duration
         while True:
             now = time.monotonic()
+            if (kill_replica and self.kill_report is None and
+                    now - started >= self.args.kill_replica_at):
+                kill_replica()
+                now = time.monotonic()
+                self.killed_at = now
+                self.kill_report = {"elapsed_seconds": round(now - started, 3),
+                                    "accepted_after_kill": dict.fromkeys(TENANTS, 0)}
             for tenant in TENANTS:
                 done = [future for future in pending[tenant] if future.done()]
                 self.collect(tenant, counts[tenant], done, started)
@@ -250,6 +263,8 @@ class Workload:
                     if missed > int(available):
                         counts[tenant].outcomes["client_skipped"] += missed - int(available)
                 next_ticks.append(started + self.sequence[tenant] / rate)
+            if kill_replica and self.kill_report is None:
+                next_ticks.append(started + self.args.kill_replica_at)
             pause = min(min(next_ticks), deadline) - time.monotonic()
             if pause > 0:
                 time.sleep(pause)
@@ -291,6 +306,8 @@ class Service:
     def __init__(self, args, directory):
         self.restart_hook = args.restart_hook
         self.process = None
+        self.replicas = []
+        self.directory = Path(directory)
         if args.url:
             self.url = args.url
             self.tokens = {tenant: os.environ.get(f"REGIONAL_QUAL_TOKEN_{tenant.upper()}", "")
@@ -308,15 +325,77 @@ class Service:
             port = listener.getsockname()[1]
         self.url = f"http://127.0.0.1:{port}"
         self.tokens = {tenant: secrets.token_hex(32) for tenant in TENANTS}
-        self.env = dict(os.environ, REGIONAL_BACKEND="sqlite", REGIONAL_BIND=f"127.0.0.1:{port}",
+        credentials = [{"tenant": tenant, "token": token} for tenant, token in self.tokens.items()]
+        if args.commit_metrics:
+            self.operator_token = secrets.token_hex(32)
+            credentials.append({"tenant": "a", "token": self.operator_token, "operator": True,
+                                "actor": "qualification"})
+        self.env = dict(os.environ, REGIONAL_BACKEND=args.backend, REGIONAL_BIND=f"127.0.0.1:{port}",
                         REGIONAL_DB=str(Path(directory) / "qualification.sqlite"),
-                        REGIONAL_CREDENTIALS=json.dumps([
-                            {"tenant": tenant, "token": token}
-                            for tenant, token in self.tokens.items()]))
+                        REGIONAL_CREDENTIALS=json.dumps(credentials))
         if args.mock:
             self.command = [sys.executable, str(Path(__file__).with_name("mock_server.py"))]
         else:
             self.command = [str(Path(args.server_bin).resolve())]
+
+    def start_replicas(self, replica_bin):
+        token = secrets.token_hex(32)
+        urls = []
+        for index in range(3):
+            while True:
+                with socket.socket() as listener:
+                    listener.bind(("127.0.0.1", 0))
+                    addr = f"127.0.0.1:{listener.getsockname()[1]}"
+                url = "http://" + addr
+                if url != self.url and url not in urls:
+                    break
+            env = dict(os.environ, REPLICA_TOKEN=token, REPLICA_BIND=addr,
+                       REPLICA_DB=str(self.directory / f"replica-{index}.sqlite"))
+            try:
+                process = subprocess.Popen([str(Path(replica_bin).resolve())], env=env,
+                                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.DEVNULL)
+            except OSError:
+                raise Failure("replica_launch_failed") from None
+            self.replicas.append(process)
+            client = Client(url, 1)
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                if process.poll() is not None:
+                    raise Failure("replica_exited")
+                if client.request("GET", "/v1/due")[0] == "401":
+                    break
+                time.sleep(0.05)
+            else:
+                raise Failure("replica_not_ready")
+            urls.append(url)
+        self.env.update(REGIONAL_REPLICAS=",".join(urls), REGIONAL_REPLICA_TOKEN=token,
+                        REGIONAL_EPOCHS="sqlite", REGIONAL_CACHE_DIR=str(self.directory / "cache"))
+
+    def kill_replica(self):
+        process = self.replicas[-1]
+        if process.poll() is not None:
+            raise Failure("replica_exited_before_kill")
+        process.kill()
+        if process.wait(timeout=10) != -signal.SIGKILL:
+            raise Failure("replica_kill_failed")
+
+    def commit_metrics(self, client):
+        conn = client.connection(client.host, client.port, timeout=client.timeout)
+        try:
+            conn.request("GET", "/operator/metrics",
+                         headers={"Authorization": "Bearer " + self.operator_token})
+            with conn.getresponse() as response:
+                raw = response.read(MAX_BODY + 1)
+                if response.status != 200 or len(raw) > MAX_BODY:
+                    raise Failure("commit_metrics_failed")
+                lines = [line for line in raw.decode("ascii").splitlines()
+                         if line.startswith("regional_commit_stage_nanoseconds_")]
+                if not lines:
+                    raise Failure("commit_metrics_missing")
+                return lines
+        finally:
+            conn.close()
 
     def start(self, client):
         if self.env is not None:
@@ -342,7 +421,7 @@ class Service:
     def restart(self, client):
         started = time.monotonic()
         if self.env is not None:
-            self.stop()
+            self.stop_server()
             self.start(client)
         else:
             env = dict(os.environ)
@@ -357,11 +436,20 @@ class Service:
             self.ready(client)
         return round(time.monotonic() - started, 3)
 
-    def stop(self):
+    def stop_server(self):
         if self.process is not None:
             self.process.kill()
             self.process.wait(timeout=10)
             self.process = None
+
+    def stop(self):
+        try:
+            self.stop_server()
+        finally:
+            for process in self.replicas:
+                process.kill()
+            for process in self.replicas:
+                process.wait()
 
 
 class Parser(argparse.ArgumentParser):
@@ -377,6 +465,10 @@ def settings():
     origin.add_argument("--server-bin", help="launch a local regional-server executable")
     origin.add_argument("--url", help="use an existing HTTP origin with a restart hook")
     parser.add_argument("--restart-hook", help="executable which completes the external restart")
+    parser.add_argument("--backend", choices=("sqlite", "log"), default="sqlite")
+    parser.add_argument("--replica-bin", help="regional-replica executable for a managed log backend")
+    parser.add_argument("--kill-replica-at", type=float, help="kill one replica this many seconds into soak")
+    parser.add_argument("--commit-metrics", action="store_true", help="capture managed server stage histograms")
     duration = parser.add_mutually_exclusive_group()
     duration.add_argument("--duration", type=float, help="short soak duration in seconds (default 3)")
     duration.add_argument("--full", action="store_true", help="explicitly run a 24-hour soak")
@@ -401,7 +493,11 @@ def settings():
     if args.max_peer_gap is None and 0.1 <= args.peer_rate <= 10000:
         args.max_peer_gap = max(5, 3 / args.peer_rate)
 
-    if (bool(args.url) != bool(args.restart_hook) or (args.full and args.mock) or
+    if ((args.backend == "log") != bool(args.replica_bin) or
+            ((args.replica_bin or args.commit_metrics) and not args.server_bin) or
+            (args.kill_replica_at is not None and
+             (not args.replica_bin or not 0 < args.kill_replica_at < args.duration)) or
+            bool(args.url) != bool(args.restart_hook) or (args.full and args.mock) or
             not (0.1 <= args.duration <= FULL_SECONDS) or
             (args.duration == FULL_SECONDS and not args.full) or
             not (0.1 <= args.rate <= 10000 and 0.1 <= args.peer_rate <= 10000) or
@@ -452,6 +548,8 @@ def qualification_passed(report):
     if (report["soak"]["tenants"]["b"]["max_seconds_without_success"]
             > report["settings"]["max_peer_gap"]):
         return False
+    if "replica_kill" in report and not all(report["replica_kill"]["accepted_after_kill"].values()):
+        return False
     if report["unauthenticated_receipt"] != "401":
         return False
     for tenant in TENANTS:
@@ -478,12 +576,21 @@ def main():
             service = Service(args, directory)
             client = Client(service.url, args.timeout)
             try:
+                if args.replica_bin:
+                    report["settings"]["backend"] = "log"
+                    service.start_replicas(args.replica_bin)
                 service.start(client)
                 workload = Workload(args, client, service.tokens, command)
                 report["burst"] = workload.phase("burst")
                 if args.full and not phase_passed(report["burst"], command is None):
                     raise Failure("burst_preflight_failed")
-                report["soak"] = workload.phase("soak")
+                kill = service.kill_replica if args.kill_replica_at is not None else None
+                report["soak"] = workload.phase("soak", kill)
+                if kill:
+                    report["settings"]["kill_replica_at"] = args.kill_replica_at
+                    report["replica_kill"] = workload.kill_report
+                if args.commit_metrics:
+                    report["commit_stage_metrics"] = service.commit_metrics(client)
                 report["unauthenticated_receipt"] = "untested"
                 if workload.samples["a"]:
                     path, _ = workload.samples["a"][0]
@@ -507,4 +614,7 @@ def main():
 
 
 if __name__ == "__main__":
+    def terminate(_signum, _frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, terminate)
     raise SystemExit(main())

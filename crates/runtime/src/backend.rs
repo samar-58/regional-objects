@@ -81,6 +81,28 @@ pub trait Backend: Send + Sync + 'static {
     fn load_changed(&self, key: &str, cached: i64) -> BackendResult<HeadCheck> {
         Ok(HeadCheck::compare(self.load(key)?, cached))
     }
+    /// Head check at the start of a turn by the epoch's owner. A turn is
+    /// published only through the fenced `publish`, so an implementation
+    /// that fences publication may answer from its own committed state
+    /// instead of a linearizable read. The default is `load_changed`.
+    fn turn_head(&self, key: &str, cached: i64) -> BackendResult<HeadCheck> {
+        self.load_changed(key, cached)
+    }
+    /// Whether `turn_head` is as linearizable as `load_changed`. If not, a
+    /// turn that would publish nothing rechecks with `load_changed` before
+    /// concluding there is no work, since it never reaches the fenced
+    /// `publish`.
+    fn turn_head_is_linearizable(&self) -> bool {
+        true
+    }
+    /// Head for a turn about to stage on it. A backend whose publication is
+    /// fenced may return state it has adopted but not yet committed, as
+    /// long as that state is exposed only through a later publication by
+    /// the same owner (see `turn_head_is_linearizable`). The default is
+    /// `load`.
+    fn turn_load(&self, key: &str) -> BackendResult<Option<Head>> {
+        self.load(key)
+    }
     fn publish(
         &self,
         key: &str,
@@ -91,6 +113,44 @@ pub trait Backend: Send + Sync + 'static {
         op_id: &str,
     ) -> BackendResult<bool>;
     fn due_keys(&self, now: i64) -> BackendResult<Vec<String>>;
+    /// Page-delta publication, when the backend supports it. The runtime
+    /// then keeps owned objects open and publishes only the pages each turn
+    /// wrote (see [`DeltaBackend`]).
+    #[cfg(feature = "replicated-log")]
+    fn deltas(&self) -> Option<&dyn DeltaBackend> {
+        None
+    }
+}
+
+/// One published turn: the pages it wrote and the object's wake hint after it.
+#[cfg(feature = "replicated-log")]
+#[derive(Clone, Debug)]
+pub struct TurnDelta {
+    pub delta: regional_log::PageDelta,
+    pub due: Option<i64>,
+}
+
+/// Publication of consecutive turns as page deltas.
+///
+/// `publish_turns(key, epoch, previous, turns)` publishes revisions
+/// `previous + 1 ..= previous + turns.len()` atomically as a group:
+///
+/// * `Ok(true)`: all of them are committed.
+/// * `Ok(false)`: none of them was published (the head is not `previous`,
+///   or this owner was superseded). Reload and retry.
+/// * `Err(_)`: the outcome is unknown. Some prefix of the turns may be
+///   committed. Reload before staging again.
+///
+/// The head image is the previous image with the deltas applied in order.
+#[cfg(feature = "replicated-log")]
+pub trait DeltaBackend: Send + Sync {
+    fn publish_turns(
+        &self,
+        key: &str,
+        epoch: i64,
+        previous: i64,
+        turns: &[TurnDelta],
+    ) -> BackendResult<bool>;
 }
 
 /// The root crate's single-file SQLite authority.

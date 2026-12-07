@@ -11,6 +11,22 @@ Results are returned only after publication. Work that was staged but not publis
 
 Run `cargo test` for the default build. Run `cargo test --features regional-store` to include the object-store adapter test.
 
+## Hot owner path (delta backends)
+
+With the `replicated-log` feature, a backend that implements `DeltaBackend` (currently `LogBackend`) switches the runtime to a different turn path. The snapshot path above stays unchanged for the SQLite and object-store authorities.
+
+1. **Open objects.** The owner keeps each active object's database open in WAL mode. Ownership is acquired once and kept until a publication is fenced.
+2. **Page deltas.** After the local commit, the turn's pages are read from the WAL (`regional_log::capture`) and the WAL is truncated. Only those pages are published. Nothing reopens, rereads or hashes the whole file.
+3. **Pipelined commits.** Staged turns join a per-object queue. A caller that finds no group in flight publishes the whole queue as one group with `DeltaBackend::publish_turns`, and keeps publishing while turns arrive. Others stage new turns on the uncommitted local state meanwhile. Every caller returns only after its own turn is published.
+4. **Failure handling:**
+   - A fenced or stale group was not published. Its turns, and every turn staged after them, are discarded and staged again on reloaded state.
+   - A group with an unknown outcome returns `Unconfirmed` for its turns and drops the local copy. A retry with the same event ID finds the receipt if the group survived.
+   - An idle alarm turn confirms the head with `load_changed` before it reports no work.
+5. **Reads** see committed state only. They wait for the queue to drain, confirm the head with `load_changed` (a read barrier for the log), then run on the open database.
+6. **Eviction.** Objects nobody is using are closed and their local files deleted once `max_cached_objects` is reached. The next access reloads them from the backend.
+
+Run `RO_TEST_BACKEND=log cargo test --features replicated-log` to run the whole suite on the hot path. `tests/hot.rs` covers grouped commits, unknown outcomes, superseded owners with queued turns, eviction, and page-sized deltas.
+
 ## Ingress ABI
 
 All of these are synchronous and take `&self`. `Runtime` is `Send + Sync`. Call it from `spawn_blocking`, never from async code.
@@ -130,8 +146,8 @@ path.
 | `local_stage` | Opening SQLite and staging the turn, including receipt checks, handler work, rollback and local commit |
 | `apply`, `pending` | Handler callbacks within local staging |
 | `sqlite_commit` | SQLite transaction commit within local staging |
-| `snapshot_read`, `snapshot_hash` | Reading the committed local SQLite file and computing its publication operation ID |
-| `publish` | Publishing one staged snapshot, including retry backoff and any uncertainty check |
+| `snapshot_read`, `snapshot_hash` | Reading the committed local SQLite file and computing its publication operation ID. On the hot path, `snapshot_read` times WAL page capture, and the byte total counts captured page bytes. |
+| `publish` | Publishing one staged snapshot, including retry backoff and any uncertainty check. On the hot path, publishing one commit group. |
 | `publish_attempt` | One call to the publication backend, including calls that fail or are fenced |
 
 Nested stage times overlap. An outer retry after fencing may stage and publish

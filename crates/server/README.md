@@ -33,6 +33,21 @@ Page through committed revisions with `GET /v1/{kind}/{name}/events?after=0&limi
 
 A lost or timed-out response may follow a committed write. Retry with the original event ID and identical command. The agent handler accepts public start, cancellation and approval-decision commands. A client credential with `"external_tools":true` may also submit a [model-independent tool batch](../../integrations/mcp/README.md) with `run_tools`. To resume a parked run, send `{"op":"decide_approval","call_id":"run1:2","approved":true}` using the call ID from inspection and a new event ID. Running model and sandbox calls requires a separate driver.
 
+## Internal worker API
+
+Set `REGIONAL_WORKER_TOKEN` on the server to enable these routes. Use a distinct secret of at least 32 printable, non-space ASCII bytes and send it as `Authorization: Bearer <token>`. An unset token leaves the routes unregistered (404). The server rejects a token reused in `REGIONAL_CREDENTIALS`. Tenant and operator credentials receive 401 on worker routes. The worker credential receives 401 on tenant and operator routes.
+
+The worker credential can operate on objects across tenants, independently of tenant object grants. Use the same literal object kinds, names, tenant identifiers and event ID grammar as tenant ingress.
+
+| Method and route | Successful response |
+| --- | --- |
+| `POST /internal/v1/objects/{kind}/{tenant}/{name}/send` | Accepts `{"event_id":"id","command":{...}}`, including agent claims and effect results. Returns `{"fresh":true,"receipt":{...}}` for a fresh commit. An identical replay returns the stored receipt with `"fresh":false`. |
+| `GET /internal/v1/objects/{kind}/{tenant}/{name}` | The committed object inspection, or 404 for an unpublished object. |
+| `GET /internal/v1/ready-agents?now=<i64>` | A JSON array of ready agent keys at the supplied Unix time in seconds. |
+| `GET /internal/v1/limits` | A JSON object with the runtime's `max_command_bytes`. |
+
+Internal send preserves the event ID and uses the public send error mapping, including 409 `event_conflict`, 422 `rejected` with a receipt, and 503 `unconfirmed` with `retryable:true`. After a lost or unconfirmed response, resend the same event ID and command. Only a confirmed fresh claim authorizes dispatch. Internal requests share the daemon's global concurrency slots, drain behavior and 30-second request timeout. The send body limit is the runtime command limit plus 1 KiB for the JSON envelope.
+
 ## Operations
 
 Provision a separate credential with `"operator":true` and a stable `"actor":"support1"` for each operator and tenant. The authenticated configuration derives both the tenant and the actor; non-operator tokens receive 403 on `/operator/...`, and operator tokens receive 403 on `/v1/...`. All operator recovery `GET` endpoints are strictly read-only, never create storage or acquire ownership, never replay calls automatically, and stay separate from the dispatch wake queue.
@@ -150,14 +165,23 @@ application label is `stage`. Divide the change in `_sum` by the change in
 
 `GET /health` checks process liveness. `GET /ready` returns 503 during drain or after a failed scheduler pass. The scheduler runs once per second on its own blocking task. Operator metrics include the number of alarms fired and the count of individual key failures reported by successful scans. Failed scans increment the runtime error counter. SIGTERM and Ctrl-C close admission, finish active work and stop the scheduler.
 
-Each tenant shares a burst of 40 requests, replenished at 20 requests per second, across its credentials. Two requests per tenant and eight requests process-wide can hold admission slots concurrently. Excess demand receives 429 immediately. JSON bodies are capped at 32 KiB. A 30-second request timeout includes body reading. A blocking SQLite operation keeps its slots until it finishes even if the client disconnects. Limits and metrics apply to one daemon process.
+Each tenant shares a burst of 40 requests, replenished at 20 requests per second, across its credentials. Two requests per tenant and eight requests process-wide can hold admission slots concurrently. Excess demand receives 429 immediately. Tenant and operator JSON bodies are capped at 32 KiB. A 30-second request timeout includes body reading. A blocking SQLite operation keeps its slots until it finishes even if the client disconnects. Limits and metrics apply to one daemon process.
 
 
 Override per-process admission with `REGIONAL_LIMITS`, a JSON object with optional integer fields. Global slots range from 2 to 128. Tenant slots start at 1 and must be smaller than the global limit. Tenant requests per second range from 1 to 2,000 and burst capacity from 1 to 4,000. For example, `{"global_slots":32,"tenant_slots":12,"tenant_rps":250,"tenant_burst":300}` permits a 200 RPS qualification attempt. Measure achieved throughput on the intended storage and tenant mix.
 
 ## Storage backends
 
-`REGIONAL_BACKEND=sqlite` is the default. `REGIONAL_DB` selects the authority database file and defaults to `authority.sqlite`. For staging, use the default-feature binary with `REGIONAL_BACKEND=s3`, `REGIONAL_S3_BUCKET`, and a nonempty `REGIONAL_S3_PREFIX` shared with the worker. `REGIONAL_CACHE_DIR` selects local disposable storage and defaults to `regional-cache`. Supply the object store's AWS region, credentials and optional endpoint through its environment configuration. The S3 endpoint must support conditional writes. Readiness performs a scheduled storage scan before admitting the process into a ready endpoint pool.
+`REGIONAL_BACKEND=sqlite` is the default. `REGIONAL_DB` selects the authority database file and defaults to `authority.sqlite`. For staging, use the default-feature binary with `REGIONAL_BACKEND=s3`, `REGIONAL_S3_BUCKET`, and a nonempty `REGIONAL_S3_PREFIX` shared by processes that open the authority. `REGIONAL_CACHE_DIR` selects local disposable storage and defaults to `regional-cache`. Supply the object store's AWS region, credentials and optional endpoint through its environment configuration. The S3 endpoint must support conditional writes. Readiness performs a scheduled storage scan before admitting the process into a ready endpoint pool.
+
+The default server build includes the `log` and `s3` features. Select `REGIONAL_BACKEND=log` to commit turns to the replicated log. Configure the following on the owning server. Run effect workers in remote mode with `REGIONAL_RUNTIME_URL` pointing to that server and the matching `REGIONAL_WORKER_TOKEN`. Public and worker turns then use the same owner and epoch.
+
+- `REGIONAL_REPLICAS` lists one or more comma-separated HTTP(S) base URLs, one per distinct durable replica. Use the same fixed membership on all processes. An odd count is recommended. Three replicas can continue writing with one offline.
+- `REGIONAL_REPLICA_TOKEN` must match `REPLICA_TOKEN` on every replica.
+- `REGIONAL_EPOCHS` defaults to `sqlite`. All owners must share the same persistent `REGIONAL_DB` (default `authority.sqlite`) for ownership epochs. With `REGIONAL_EPOCHS=s3`, use the `s3` feature and the same S3 bucket, prefix and provider settings on all owners. Keep the epoch authority for the lifetime of the replica data.
+- `REGIONAL_CACHE_DIR` selects disposable local storage and defaults to `regional-cache`.
+
+Log mode reads object history and receipts from the configured replicas. Switching a populated v1 deployment requires migrating its existing objects separately.
 
 ## Shared-tenant qualification
 
@@ -169,6 +193,6 @@ export REGIONAL_OBJECT_GRANTS='[{"tenant":"demo","objects":[{"kind":"agent","nam
 
 List every credentialed tenant exactly once. Each list contains 0–1,024 distinct, case-sensitive kind/name pairs. An empty list denies all object access for that tenant. The daemon rejects malformed policies, missing or extra tenants, duplicate grants, unsupported kinds and invalid names at startup. Every credential for a tenant shares its list, including operators. An authenticated request for a valid, unlisted object receives 403 before object dispatch on commands, object and run inspection, history, receipts, operator evidence and operator actions. Bounded interrupted-call discovery at `GET /operator/v1/interrupted-calls` scans only the authenticated tenant's granted `agent` names and returns `501` when `REGIONAL_OBJECT_GRANTS` is unset.
 
-With a fresh authority and identical fixed grants on all ingress servers, each tenant can address at most the number of pairs on its list across replicas and restarts. This guarantee covers HTTP ingress. Direct runtime or storage writers require separate controls. Servers validate their own copy of the policy. Pin the same configuration revision across the deployment and drain servers with obsolete grants before enabling traffic. Removing or rotating grants leaves earlier objects and scheduled work in storage. Over time the cumulative set can include every previously granted pair.
+With a fresh authority and identical fixed grants on all ingress servers, each tenant can address at most the number of pairs on its list across replicas and restarts. This guarantee covers tenant and operator HTTP ingress. Trusted workers can address objects across grants through the internal API. Direct runtime and storage writers also require separate controls. Servers validate their own copy of the policy. Pin the same configuration revision across the deployment and drain servers with obsolete grants before enabling traffic. Removing or rotating grants leaves earlier objects and scheduled work in storage. Over time the cumulative set can include every previously granted pair.
 
 The allowance counts object identities. Repeated commands on one identity can accumulate revisions, receipts, snapshots and old blob versions. Byte usage and retention require separate storage controls.

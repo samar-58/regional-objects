@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import tomllib
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -39,11 +40,16 @@ def build(work, name, old_ref=None):
                 capture_output=True,
             ).stdout
             destination.write_text(source, encoding="utf-8")
+    # The handler links SQLite alongside the agent, so it must use the same
+    # rusqlite requirement as the agent revision it is built against.
+    with open(dependency / "Cargo.toml", "rb") as manifest:
+        rusqlite = tomllib.load(manifest)["dependencies"]["rusqlite"]
     (crate / "Cargo.toml").write_text(
         f'[package]\nname = "{name}"\nversion = "0.0.0"\nedition = "2021"\n'
         '[dependencies]\n'
         f'regional-agent = {{ path = {json.dumps(str(dependency))} }}\n'
-        'rusqlite = { version = "0.32", features = ["bundled"] }\n'
+        f'rusqlite = {{ version = {json.dumps(rusqlite["version"])}, '
+        f'features = {json.dumps(rusqlite.get("features", []))} }}\n'
         'serde_json = "1"\n',
         encoding="utf-8",
     )

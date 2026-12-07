@@ -2,7 +2,7 @@ use crate::{valid, Entry};
 use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
-    env, io,
+    io,
 };
 
 #[derive(Deserialize)]
@@ -23,14 +23,6 @@ pub(super) type Grants = HashMap<String, HashSet<Object>>;
 
 fn invalid() -> io::Error {
     io::Error::other("invalid REGIONAL_OBJECT_GRANTS")
-}
-
-pub(super) fn load(entries: &[Entry]) -> io::Result<Option<Grants>> {
-    match env::var("REGIONAL_OBJECT_GRANTS") {
-        Err(env::VarError::NotPresent) => Ok(None),
-        Err(_) => Err(invalid()),
-        Ok(json) => parse(&json, entries).map(Some),
-    }
 }
 
 pub(super) fn parse(json: &str, entries: &[Entry]) -> io::Result<Grants> {

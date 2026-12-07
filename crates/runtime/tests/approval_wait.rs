@@ -1,6 +1,7 @@
 #![cfg(feature = "agent")]
 //! An agent parks on a human approval across a worker restart without
 //! becoming ready, then continues only through the public decision.
+mod common;
 
 use regional_runtime::{Config, Runtime};
 use serde_json::{json, Value};
@@ -9,7 +10,7 @@ use tempfile::tempdir;
 const KEY: &str = "agent/acme/deployer";
 
 fn worker(path: &std::path::Path) -> Runtime {
-    Runtime::open_worker(path, Config::default()).unwrap()
+    common::worker_with(path, Config::default()).unwrap()
 }
 
 fn decide(call_id: &str, approved: bool) -> Value {

@@ -119,18 +119,82 @@ impl Drop for Slot {
 
 /// Ownership cache and local object copies shared by every `Runtime` handle
 /// on one worker.
-struct Worker {
-    backend: Arc<dyn Backend>,
+pub(crate) struct Worker {
+    pub(crate) backend: Arc<dyn Backend>,
     dir: PathBuf,
     owns_dir: bool,
     slots: Mutex<HashMap<String, Arc<Slot>>>,
     inflight: AtomicUsize,
-    commit_metrics: CommitMetrics,
+    pub(crate) commit_metrics: CommitMetrics,
     scratch: AtomicU64,
     /// Slot generation counter and LRU clock.
     clock: AtomicU64,
     /// Last key visited by a truncated tick batch.
     tick_cursor: Mutex<Option<String>>,
+    /// Open owned objects, for backends that publish page deltas.
+    #[cfg(feature = "replicated-log")]
+    pub(crate) hot: Option<crate::hot::Hot>,
+    /// Exclusive lock on `dir/.owner` while this worker lives, so a later
+    /// process can tell an abandoned cache directory from a live one.
+    _owner: Option<fs::File>,
+}
+
+/// Create `path` readable and writable by this user only (missing parents
+/// too). Open objects are installed from staged files (templates and
+/// restored heads), which do not get SQLite's 0644 creation mode, so the
+/// directories themselves keep other users out of live databases.
+#[cfg(feature = "replicated-log")]
+fn private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)?;
+        // `mode` does not apply to a directory that already existed.
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(not(unix))]
+    fs::create_dir_all(path)
+}
+
+/// Name of the lock file inside each owned worker directory.
+const OWNER_LOCK: &str = ".owner";
+
+/// Delete sibling worker directories left behind by processes that died
+/// without cleaning up (for example after SIGKILL). A directory is removed
+/// only if nobody holds its owner lock, or, for a directory with no lock
+/// file, if it has not been modified for a minute (so a worker that is
+/// just being created is never removed).
+fn sweep_abandoned(parent: &Path) {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let path = entry.path();
+        let worker_dir = (name.starts_with('w') || name.starts_with('p'))
+            && name[1..].chars().all(|c| c.is_ascii_digit() || c == '-');
+        if !worker_dir || !path.is_dir() {
+            continue;
+        }
+        let abandoned = match fs::File::open(path.join(OWNER_LOCK)) {
+            // Holding the lock proves the owner is gone; it is released
+            // again when the file closes at the end of this arm.
+            Ok(file) => file.try_lock().is_ok(),
+            Err(_) => entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > Duration::from_secs(60)),
+        };
+        if abandoned {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
 }
 
 impl Drop for Worker {
@@ -141,7 +205,7 @@ impl Drop for Worker {
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -157,7 +221,7 @@ fn unique() -> String {
     )
 }
 
-fn backoff(attempt: usize) {
+pub(crate) fn backoff(attempt: usize) {
     let jitter = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos())
@@ -170,11 +234,34 @@ impl Worker {
     fn new(backend: Arc<dyn Backend>, dir: PathBuf, owns_dir: bool) -> Result<Self> {
         if owns_dir {
             let _ = fs::remove_dir_all(&dir);
+            if let Some(parent) = dir.parent() {
+                sweep_abandoned(parent);
+            }
+        }
+        // A worker that keeps open objects keeps its whole directory private
+        // from the start, so nobody else can replace `.owner` (which would
+        // let a sweep delete a live worker) or `hot` (which holds the open
+        // databases, installed from staged files rather than created by
+        // SQLite).
+        #[cfg(feature = "replicated-log")]
+        if backend.deltas().is_some() {
+            private_dir(&dir)?;
         }
         fs::create_dir_all(&dir)?;
+        let owner = if owns_dir {
+            let file = fs::File::create(dir.join(OWNER_LOCK))?;
+            file.try_lock()
+                .map_err(|e| Error::Local(format!("lock worker directory: {e}")))?;
+            Some(file)
+        } else {
+            None
+        };
+        #[cfg(feature = "replicated-log")]
+        if backend.deltas().is_some() {
+            private_dir(&dir.join("hot"))?;
+        }
         Ok(Self {
-            backend,
-            dir,
+            _owner: owner,
             owns_dir,
             slots: Mutex::new(HashMap::new()),
             inflight: AtomicUsize::new(0),
@@ -182,6 +269,13 @@ impl Worker {
             scratch: AtomicU64::new(0),
             clock: AtomicU64::new(0),
             tick_cursor: Mutex::new(None),
+            #[cfg(feature = "replicated-log")]
+            hot: backend
+                .deltas()
+                .is_some()
+                .then(|| crate::hot::Hot::new(dir.join("hot"))),
+            backend,
+            dir,
         })
     }
 
@@ -308,7 +402,7 @@ enum Published {
     Unknown(String),
 }
 
-enum TurnOut {
+pub(crate) enum TurnOut {
     Existing(Stored),
     Fresh(Stored),
     Idle,
@@ -320,9 +414,9 @@ enum TurnOut {
 /// When the last handle drops the worker and its local copies are released,
 /// and a later open reads the authority file afresh. `Send + Sync`.
 pub struct Runtime {
-    worker: Arc<Worker>,
+    pub(crate) worker: Arc<Worker>,
     registry: Registry,
-    limits: Limits,
+    pub(crate) limits: Limits,
 }
 
 fn objects_dir(authority: &Path) -> PathBuf {
@@ -407,7 +501,12 @@ impl Runtime {
     }
 
     /// An independent worker on any [`Backend`] (e.g. the regional object
-    /// store). Local copies go in a fresh subdirectory of `local_dir`.
+    /// store). Local copies go in a fresh subdirectory of `local_dir`. For a
+    /// backend that publishes page deltas that subdirectory is private
+    /// (0700 on Unix). `local_dir` must be dedicated to this runtime and
+    /// writable only by trusted principals: workers delete abandoned sibling
+    /// directories in it and open their lock files, so a shared directory,
+    /// even a sticky one, lets others plant entries that a worker acts on.
     pub fn open_with_backend(
         backend: Arc<dyn Backend>,
         local_dir: &Path,
@@ -454,7 +553,7 @@ impl Runtime {
         Ok((k, h))
     }
 
-    fn call<T>(
+    pub(crate) fn call<T>(
         &self,
         f: impl Fn(&dyn Backend) -> std::result::Result<T, BackendError>,
     ) -> Result<T> {
@@ -724,6 +823,10 @@ impl Runtime {
         k: &ObjectKey,
         f: impl FnOnce(&Transaction<'_>, i64, Option<i64>) -> Result<T>,
     ) -> Result<Option<T>> {
+        #[cfg(feature = "replicated-log")]
+        if let Some(hot) = &self.worker.hot {
+            return self.hot_read(hot, k, f);
+        }
         let key = k.as_str();
         let scratch = Scratch(self.worker.scratch_path());
         let slot = lock(&self.worker.slots).get(key).cloned();
@@ -788,6 +891,10 @@ impl Runtime {
         event_id: &str,
         stage: &mut dyn FnMut(&mut rusqlite::Connection, &Turn<'_>) -> Result<Staged>,
     ) -> Result<TurnOut> {
+        #[cfg(feature = "replicated-log")]
+        if let Some(hot) = &self.worker.hot {
+            return self.hot_turn(hot, k, handler, event_id, stage);
+        }
         let key = k.as_str();
         let slot = self.worker.slot(key, &self.limits)?;
         struct Waiter<'a>(&'a AtomicUsize);
@@ -819,12 +926,17 @@ impl Runtime {
             };
             // `st.rev` is only ever a confirmed published revision, so a
             // present copy at that revision needs no snapshot transfer.
+            // Set when the head came from a non-linearizable owner check.
+            let mut unverified = false;
             let prev = metrics.time(Stage::Head, || {
                 let head = match st.rev.filter(|_| path.exists()) {
-                    Some(rev) => match self.call(|b| b.load_changed(key, rev))? {
-                        HeadCheck::Unchanged => return Ok(rev),
-                        HeadCheck::Changed(head) => head,
-                    },
+                    Some(rev) => {
+                        unverified = !self.worker.backend.turn_head_is_linearizable();
+                        match self.call(|b| b.turn_head(key, rev))? {
+                            HeadCheck::Unchanged => return Ok(rev),
+                            HeadCheck::Changed(head) => head,
+                        }
+                    }
                     None => self.call(|b| b.load(key))?,
                 };
                 let bytes = head.as_ref().map_or(0, |(_, bytes, _)| bytes.len());
@@ -852,6 +964,16 @@ impl Runtime {
                     st.rev = None;
                     return Err(e);
                 }
+                // Nothing to publish means no fenced publication confirmed the
+                // head this turn read. Recheck it linearizably before
+                // concluding there is no work.
+                Ok(Staged::Idle) if unverified => match self.call(|b| b.load_changed(key, prev))? {
+                    HeadCheck::Unchanged => return Ok(TurnOut::Idle),
+                    HeadCheck::Changed(head) => {
+                        restore_head(&mut st, &path, head)?;
+                        continue;
+                    }
+                },
                 Ok(Staged::Idle) => return Ok(TurnOut::Idle),
                 Ok(Staged::Existing(s)) => return Ok(TurnOut::Existing(s)),
                 Ok(Staged::Committed { receipt, hint }) => (receipt, hint),

@@ -1,5 +1,7 @@
 #![cfg(feature = "agent")]
-use regional_runtime::{Config, Runtime};
+mod common;
+
+use regional_runtime::Config;
 use serde_json::json;
 use tempfile::tempdir;
 
@@ -8,7 +10,7 @@ fn a_hundred_runs_keep_workspace_and_replay_safety_across_cold_workers() {
     let dir = tempdir().unwrap();
     let authority = dir.path().join("authority.sqlite");
     let key = "agent/acme/long-lived";
-    let mut rt = Runtime::open_worker(&authority, Config::default()).unwrap();
+    let mut rt = common::worker_with(&authority, Config::default()).unwrap();
     let original = json!({"op":"run_tools","run_id":"r0","tools":[{"op":"write_file","path":"keep","content":"hello"}]});
     let receipt = rt.send(key, "start-0", original.clone()).unwrap();
     rt.send(key, "claim-0", json!({"op":"claim","call_id":"r0:1"}))
@@ -17,7 +19,7 @@ fn a_hundred_runs_keep_workspace_and_replay_safety_across_cold_workers() {
     for n in 1..100 {
         if n % 25 == 0 {
             drop(rt);
-            rt = Runtime::open_worker(&authority, Config::default()).unwrap();
+            rt = common::worker_with(&authority, Config::default()).unwrap();
         }
         let run = format!("r{n}");
         let call = format!("{run}:1");
@@ -44,7 +46,7 @@ fn a_hundred_runs_keep_workspace_and_replay_safety_across_cold_workers() {
         .unwrap();
     }
     drop(rt);
-    let rt = Runtime::open_worker(&authority, Config::default()).unwrap();
+    let rt = common::worker_with(&authority, Config::default()).unwrap();
     assert_eq!(
         rt.send_fresh(key, "start-0", original.clone()).unwrap(),
         (false, receipt)

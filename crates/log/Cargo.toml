@@ -1,0 +1,17 @@
+[package]
+name = "regional-log"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Replicated per-object commit log: page deltas acknowledged by a majority of replicas, fenced by epoch."
+
+[features]
+sqlite = ["dep:rusqlite"]
+
+[dependencies]
+rusqlite = { version = "0.43", features = ["bundled"], optional = true }
+sha2 = "0.10"
+
+[dev-dependencies]
+rusqlite = { version = "0.43", features = ["bundled"] }
+tempfile = "3"

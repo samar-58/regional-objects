@@ -3,8 +3,8 @@ mod common;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use common::{config, worker, Counter, Fault, Faulty};
-use regional_runtime::{Config, Error, Limits, Registry, Runtime};
+use common::{config, worker, worker_with, Counter, Fault, Faulty};
+use regional_runtime::{Config, Error, Limits, Registry, Runtime, SqliteAuthority};
 use serde_json::{json, Value};
 use tempfile::tempdir;
 
@@ -90,7 +90,7 @@ fn alarm_that_exceeds_the_reply_limit_remains_due_after_restart() {
 
     let mut cfg = config();
     cfg.limits.max_reply_bytes = 8;
-    let limited = Runtime::open_worker(&path, cfg).unwrap();
+    let limited = worker_with(&path, cfg).unwrap();
     let report = limited.tick_report(100).unwrap();
     assert_eq!(report.failures.len(), 1);
     assert_eq!(limited.inspect(AP).unwrap().unwrap()["status"], "pending");
@@ -113,7 +113,7 @@ fn oversized_alarm_state_retries_but_a_handler_rejection_is_terminal() {
     let path = dir.path().join("a.sqlite");
     let mut cfg = config();
     cfg.limits.max_state_bytes = 64 * 1024;
-    let rt = Runtime::open_worker(&path, cfg).unwrap();
+    let rt = worker_with(&path, cfg).unwrap();
     let oversized = "counter/acme/large";
     let rejected = "counter/acme/rejected";
     rt.send(
@@ -495,7 +495,7 @@ fn admission_bounds_are_enforced() {
         max_inflight: 0,
         ..Limits::default()
     };
-    let rt = Runtime::open_worker(&dir.path().join("a.sqlite"), cfg).unwrap();
+    let rt = worker_with(&dir.path().join("a.sqlite"), cfg).unwrap();
     let e = rt.send("counter/acme/c", "e", json!({})).unwrap_err();
     assert_eq!((e.status(), e.retryable()), (429, true));
     let mut cfg = config();
@@ -503,7 +503,7 @@ fn admission_bounds_are_enforced() {
         max_waiters_per_key: 0,
         ..Limits::default()
     };
-    let rt = Runtime::open_worker(&dir.path().join("a.sqlite"), cfg).unwrap();
+    let rt = worker_with(&dir.path().join("a.sqlite"), cfg).unwrap();
     assert!(matches!(
         rt.send("counter/acme/c", "e", json!({})).unwrap_err(),
         Error::Overloaded(_)
@@ -513,7 +513,7 @@ fn admission_bounds_are_enforced() {
         max_state_bytes: 64 * 1024,
         ..Limits::default()
     };
-    let rt = Runtime::open_worker(&dir.path().join("b.sqlite"), cfg).unwrap();
+    let rt = worker_with(&dir.path().join("b.sqlite"), cfg).unwrap();
     rt.send("counter/acme/c", "e1", json!({"add": 1})).unwrap();
     let e = rt
         .send("counter/acme/c", "e2", json!({"add": 1, "blob": 200_000}))
@@ -552,7 +552,7 @@ fn custom_registry_without_builtins() {
     let mut registry = Registry::empty();
     registry.register("counter", Counter).unwrap();
     assert!(registry.register("bad/type", Counter).is_err());
-    let rt = Runtime::open_worker(
+    let rt = worker_with(
         &dir.path().join("a.sqlite"),
         Config {
             registry,
@@ -580,7 +580,7 @@ fn tick_rotates_past_a_permanently_failing_key() {
         max_tick_keys: 1,
         ..Limits::default()
     };
-    let rt = Runtime::open_worker(&dir.path().join("a.sqlite"), cfg).unwrap();
+    let rt = worker_with(&dir.path().join("a.sqlite"), cfg).unwrap();
     rt.send("counter/acme/a", "e1", json!({"poison_alarm": 1}))
         .unwrap(); // due first, always panics
     rt.send("counter/acme/b", "e1", json!({"alarm": 2}))
@@ -635,7 +635,7 @@ fn object_cache_eviction_is_bounded_and_keeps_state() {
         max_cached_objects: 4,
         ..Limits::default()
     };
-    let rt = Runtime::open_worker(&path, cfg).unwrap();
+    let rt = worker_with(&path, cfg).unwrap();
     for round in 1..=3 {
         for i in 0..40 {
             let r = rt
@@ -663,7 +663,7 @@ fn concurrent_turns_under_eviction_pressure() {
         max_cached_objects: 16,
         ..Limits::default()
     };
-    let rt = Arc::new(Runtime::open_worker(&path, cfg).unwrap());
+    let rt = Arc::new(worker_with(&path, cfg).unwrap());
     let threads: Vec<_> = (0..8)
         .map(|t| {
             let rt = rt.clone();
@@ -791,10 +791,44 @@ fn commit_metrics_cover_commands_rejections_and_alarms_across_handlers() {
     assert_eq!(count("publish_attempt"), 3);
     assert!(peer.commit_metrics().snapshot_read_bytes_total > first.snapshot_read_bytes_total);
 
+    // v1-specific: the peers above use the SQLite authority directly.
     let cold = Runtime::open_worker(&path, config()).unwrap();
     cold.send(AP, "request", request(100)).unwrap();
     let cold_metrics = cold.commit_metrics();
     assert!(cold_metrics.restored_bytes_total > 0);
     assert_eq!(cold_metrics.snapshot_read_bytes_total, 0);
     assert_eq!(cold_metrics.publish_attempt_bytes_total, 0);
+}
+
+#[test]
+fn abandoned_worker_directories_are_swept_but_live_ones_kept() {
+    let dir = tempdir().unwrap();
+    let local = dir.path().join("cache");
+    let backend = Arc::new(SqliteAuthority::open(&dir.path().join("a.sqlite"), 1).unwrap());
+    let live = Runtime::open_with_backend(backend.clone(), &local, config()).unwrap();
+    live.send("counter/acme/live", "e1", json!({"add": 1}))
+        .unwrap();
+    // A directory left behind by a process killed before cleanup: its
+    // owner lock file exists but nobody holds the lock.
+    let stale = local.join("w999-0-0");
+    std::fs::create_dir_all(&stale).unwrap();
+    std::fs::write(stale.join(".owner"), b"").unwrap();
+    std::fs::write(stale.join("copy.sqlite"), vec![0u8; 4096]).unwrap();
+    let live_dirs = |local: &std::path::Path| {
+        std::fs::read_dir(local)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().join(".owner").exists())
+            .count()
+    };
+    assert_eq!(live_dirs(&local), 2);
+    let second = Runtime::open_with_backend(backend, &local, config()).unwrap();
+    assert!(!stale.exists(), "abandoned directory removed");
+    assert_eq!(
+        live_dirs(&local),
+        2,
+        "both live workers keep their directories"
+    );
+    assert_eq!(live.inspect("counter/acme/live").unwrap().unwrap()["n"], 1);
+    drop(second);
 }

@@ -77,8 +77,54 @@ pub fn config() -> Config {
     }
 }
 
+/// A worker on the SQLite authority at `path`. With the `replicated-log`
+/// feature and `RO_TEST_BACKEND=log`, the worker commits through
+/// `LogBackend` instead: epochs from that authority, turns on three
+/// in-memory replicas shared by every worker of `path` in this process.
 pub fn worker(path: &Path) -> Runtime {
-    Runtime::open_worker(path, config()).unwrap()
+    worker_with(path, config()).unwrap()
+}
+
+/// `Runtime::open_worker` with `cfg`, honoring `RO_TEST_BACKEND=log`.
+pub fn worker_with(path: &Path, cfg: Config) -> regional_runtime::Result<Runtime> {
+    #[cfg(feature = "replicated-log")]
+    if std::env::var("RO_TEST_BACKEND").as_deref() == Ok("log") {
+        return Ok(log_worker_with(path, cfg));
+    }
+    Runtime::open_worker(path, cfg)
+}
+
+#[cfg(feature = "replicated-log")]
+pub fn log_cluster(path: &Path) -> Vec<Arc<regional_log::MemReplica>> {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+    static CLUSTERS: OnceLock<Mutex<HashMap<PathBuf, Vec<Arc<regional_log::MemReplica>>>>> =
+        OnceLock::new();
+    let mut map = CLUSTERS.get_or_init(Default::default).lock().unwrap();
+    map.entry(path.to_path_buf())
+        .or_insert_with(|| {
+            (0..3)
+                .map(|_| Arc::new(regional_log::MemReplica::new()))
+                .collect()
+        })
+        .clone()
+}
+
+#[cfg(feature = "replicated-log")]
+pub fn log_worker(path: &Path) -> Runtime {
+    log_worker_with(path, config())
+}
+
+#[cfg(feature = "replicated-log")]
+pub fn log_worker_with(path: &Path, cfg: Config) -> Runtime {
+    let replicas = log_cluster(path)
+        .into_iter()
+        .map(|r| r as Arc<dyn regional_log::Replica>)
+        .collect();
+    let epochs = Arc::new(SqliteAuthority::open(path, 2).unwrap());
+    let backend = Arc::new(regional_runtime::LogBackend::new(epochs, replicas));
+    Runtime::open_with_backend(backend, path.parent().unwrap(), cfg).unwrap()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

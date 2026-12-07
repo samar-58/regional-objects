@@ -23,6 +23,8 @@ fn spawn(db: &Path) -> Worker {
             .env("REGIONAL_BACKEND", "sqlite")
             .env("REGIONAL_MODEL", "scripted")
             .env_remove("REGIONAL_PAUSE_FILE")
+            .env_remove("REGIONAL_RUNTIME_URL")
+            .env_remove("REGIONAL_WORKER_TOKEN")
             .env_remove("REGIONAL_DAYTONA_CONFIG")
             .spawn()
             .unwrap(),

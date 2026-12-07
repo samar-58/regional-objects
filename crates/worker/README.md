@@ -1,12 +1,21 @@
 # Regional agent worker
 
-Start this companion on the same local authority database as regional-server. The server publishes agent work. The worker reads the authority’s published ready-agent index and runs one driver step per admitted object. When that step completes a host file tool, it can immediately execute up to three more host file tools for the same active run. The worker checks shutdown and a 50 ms elapsed-time budget before each continuation. Each call still claims and commits separately. An in-progress commit can finish after the time budget. Provider dispatch, shell commands, and other runs require their own admission. Each batch rotates tenants and each tenant’s objects. The default limit is four concurrent tenants and one object per tenant. Set `REGIONAL_WORKERS` to an integer from 1 to 64. Limits apply per process.
+This companion runs agent effects for regional-server. By default it opens the same local authority database as the server. The server publishes agent work. The worker reads the authority’s published ready-agent index and runs one driver step per admitted object. When that step completes a host file tool, it can immediately execute up to three more host file tools for the same active run. The worker checks shutdown and a 50 ms elapsed-time budget before each continuation. Each call still claims and commits separately. An in-progress commit can finish after the time budget. Provider dispatch, shell commands, and other runs require their own admission. Each batch rotates tenants and each tenant’s objects. The default limit is four concurrent tenants and one object per tenant. Set `REGIONAL_WORKERS` to an integer from 1 to 64. Limits apply per process.
 
 ```sh
 REGIONAL_DB=/absolute/path/regional.sqlite REGIONAL_MODEL=scripted \
   REGIONAL_PAUSE_FILE=/absolute/path/worker.paused \
   cargo run --manifest-path crates/worker/Cargo.toml
 ```
+
+For the replicated-log backend, run the worker in remote mode against the server that owns the objects. Set `REGIONAL_WORKER_TOKEN` on that server, then give the worker the same token and the owner's HTTP(S) base URL. Use TLS when accessing the server across a network. For example, with the matching secret already exported:
+
+```sh
+REGIONAL_RUNTIME_URL=http://127.0.0.1:8080 REGIONAL_MODEL=scripted \
+  cargo run --manifest-path crates/worker/Cargo.toml
+```
+
+Set both `REGIONAL_RUNTIME_URL` and `REGIONAL_WORKER_TOKEN` for remote mode, or leave both unset for local mode. Supplying only one fails startup. Remote mode fetches the owner's command limit at startup and sends discovery, inspection and all turns to the owner, including both recovery subcommands. The worker opens no database, cache or replica connections and needs no storage features or replica credentials. HTTP calls use a 3-second connection timeout and a 35-second total timeout per attempt. A send retries once on a transport failure, an unconfirmed publication, or a server request timeout, with the original event ID and command. A replayed claim never dispatches an effect.
 
 Start a run through the server. In scripted mode, ordinary prompts receive a text response. The exact prompt `demo:file` writes and reads the logical file `demo.txt`. The exact prompt `demo:sandbox` requests a fixed remote command. The exact prompt `demo:approval` parks the run on a human approval. Send `{"op":"decide_approval","call_id":"<run>:2","approved":true}` through the server to continue it with a text reply, or false to end it. A tenant without a sandbox capability receives a terminal model reply explaining the disabled capability. The worker cancels a previously queued exec run before claim when its capability has been revoked. The scripted model derives each reply from the durable transcript so a process restart can continue between calls.
 
@@ -37,6 +46,8 @@ Create the configured pause file to stop admitting turns. Delete it to resume. S
 
 To use the regional object store, build the worker with the `s3` feature, set `REGIONAL_BACKEND=s3`, and supply the same `REGIONAL_S3_BUCKET`, `REGIONAL_S3_PREFIX` and provider credentials as the server. `REGIONAL_CACHE_DIR` selects the disposable local object cache. The SQLite default is `authority.sqlite`.
 
+A local-mode worker can open a log backend directly with `--features log` for SQLite epochs or `--features log,s3` for S3 epochs. Each switch between independent runtime owners requires a new epoch and recovery. Use remote mode for a server and companion sharing log-backed agents. The [server storage guide](../server/README.md#storage-backends) lists the owning server's replica and epoch settings.
+
 ## Offline guest and external agents
 
 Set `REGIONAL_GUEST_CONFIG` to a JSON file containing an absolute Node executable path (`node`), the deployed `guest-shell` directory (`package_dir`) and the authorized `tenants` array. This selects the offline workspace executor for those tenants. Overlapping Daytona and Unkernel grants fail at startup. `REGIONAL_MODEL=external` lets external clients drive the tools with their own model. The [external agent guide](../../integrations/mcp/README.md) includes the deployment commands and MCP configuration.
@@ -55,7 +66,7 @@ Each exec captures the published agent inspection’s logical UTF-8 `files` map 
 
 ## Abandoned calls
 
-Inspect the call ledger and establish that its dispatcher has stopped. Coordinate all workers before intervening. For a stranded started call, run the following command with the same authority database. The operator and reason are recorded on the call.
+Inspect the call ledger and establish that its dispatcher has stopped. Coordinate all workers before intervening. For a stranded started call, run the following command with the same runtime configuration as the worker. This example uses a local authority. The operator and reason are recorded on the call.
 
 ```sh
 REGIONAL_DB=/absolute/path/regional.sqlite regional-worker mark-unknown agent/acme/example run:1 ops 'Dispatcher stopped; provider outcome unconfirmed'

@@ -1,20 +1,24 @@
+// Both deployable binaries use the same backend configuration.
+#[path = "../../server/src/backend.rs"]
+mod backend;
 mod effects;
 mod github;
 mod guest;
+mod runtime;
 mod schedule;
 #[cfg(test)]
 mod tests;
 
 use agent_driver::{Driver, Receipt, Result, Runtime as DriverRuntime};
 use effects::{Mode, Remote};
-use regional_runtime::Runtime;
 use regional_sandbox::{Daytona, Deployment};
+use runtime::{RuntimeConfig, WorkerRuntime};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     env, fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -31,14 +35,16 @@ fn event_id() -> Result<String> {
 
 #[derive(Clone)]
 struct Object {
-    runtime: Arc<Runtime>,
+    runtime: Arc<dyn WorkerRuntime>,
     key: String,
 }
 impl Object {
     #[cfg(test)]
-    fn open(db: &Path, key: &str) -> Result<Self> {
+    fn open(db: &std::path::Path, key: &str) -> Result<Self> {
         Ok(Self {
-            runtime: Arc::new(Runtime::open(db).map_err(|e| e.to_string())?),
+            runtime: Arc::new(runtime::Local(
+                regional_runtime::Runtime::open(db).map_err(|e| e.to_string())?,
+            )),
             key: key.into(),
         })
     }
@@ -46,8 +52,7 @@ impl Object {
 impl DriverRuntime for Object {
     fn inspect(&mut self) -> Result<Value> {
         self.runtime
-            .inspect(&self.key)
-            .map_err(|e| e.to_string())?
+            .inspect(&self.key)?
             .ok_or_else(|| "agent is unpublished".into())
     }
     fn send(&mut self, id: &str, mut cmd: Value) -> Result<Receipt> {
@@ -55,15 +60,12 @@ impl DriverRuntime for Object {
         // single turn must report failure without applying a prefix of the edits.
         if cmd["op"] == "workspace_result"
             && serde_json::to_vec(&cmd).map_err(|e| e.to_string())?.len()
-                > self.runtime.limits().max_command_bytes
+                > self.runtime.max_command_bytes()
         {
             cmd = serde_json::json!({"op":"sandbox_result", "call_id":cmd["call_id"],
                 "exit_code":125, "text":"Workspace changes exceed the atomic result limit; no files were committed."});
         }
-        let (fresh, result) = self
-            .runtime
-            .send_fresh(&self.key, id, cmd)
-            .map_err(|e| e.to_string())?;
+        let (fresh, result) = self.runtime.send_fresh(&self.key, id, cmd)?;
         Ok(if fresh {
             Receipt::Fresh(result.get("reply").ok_or("missing applied reply")?.clone())
         } else {
@@ -139,7 +141,7 @@ struct NativeTools<'a> {
     github: Option<&'a Arc<regional_github::Github>>,
 }
 fn turn(
-    runtime: &Arc<Runtime>,
+    runtime: &Arc<dyn WorkerRuntime>,
     key: &str,
     mode: &Mode,
     service: Arc<Daytona>,
@@ -260,31 +262,8 @@ fn turn(
     }
     Ok(())
 }
-fn authority(db: &Path) -> Result<Arc<Runtime>> {
-    match env::var("REGIONAL_BACKEND")
-        .unwrap_or_else(|_| "sqlite".into())
-        .as_str()
-    {
-        "sqlite" => Runtime::open(db).map(Arc::new).map_err(|e| e.to_string()),
-        #[cfg(feature = "s3")]
-        "s3" => {
-            let bucket = effects::setting("REGIONAL_S3_BUCKET")?;
-            let prefix = effects::setting("REGIONAL_S3_PREFIX")?;
-            let store = regional_store::RegionalStore::from_s3_env(&bucket, &prefix)
-                .map_err(|e| e.to_string())?;
-            let backend = regional_runtime::RegionalStoreBackend::new(store, 2, 16)
-                .map_err(|e| e.to_string())?;
-            let cache = PathBuf::from(
-                env::var_os("REGIONAL_CACHE_DIR").unwrap_or_else(|| "regional-cache".into()),
-            );
-            Runtime::open_with_backend(Arc::new(backend), &cache, Default::default())
-                .map(Arc::new)
-                .map_err(|e| e.to_string())
-        }
-        _ => Err("unsupported REGIONAL_BACKEND (build with --features s3 for S3)".into()),
-    }
-}
 fn run() -> Result<()> {
+    let runtime_config = RuntimeConfig::from_env()?;
     let db = PathBuf::from(env::var_os("REGIONAL_DB").unwrap_or_else(|| "authority.sqlite".into()));
     let args: Vec<_> = env::args().skip(1).collect();
     if let [op, key, call] = args.as_slice() {
@@ -294,7 +273,7 @@ fn run() -> Result<()> {
         let clients = github::load()?;
         let client = clients.get(key).ok_or("no GitHub grant for this object")?;
         let mut object = Object {
-            runtime: authority(&db)?,
+            runtime: runtime_config.open(&db)?,
             key: key.clone(),
         };
         println!("{}", github::recover_pr(&mut object, call, client)?);
@@ -305,7 +284,7 @@ fn run() -> Result<()> {
             return Err("unknown subcommand".into());
         }
         let mut object = Object {
-            runtime: authority(&db)?,
+            runtime: runtime_config.open(&db)?,
             key: key.clone(),
         };
         let id = event_id()?;
@@ -336,7 +315,7 @@ fn run() -> Result<()> {
     let service = service()?;
     let guest = guest::Config::load(&service)?;
     let github = github::load()?;
-    let runtime = authority(&db)?;
+    let runtime = runtime_config.open(&db)?;
     let retries = CleanupRetries::default();
     let mut scheduler = schedule::Schedule::default();
     thread::scope(|scope| -> Result<()> {

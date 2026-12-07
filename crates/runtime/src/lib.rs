@@ -17,7 +17,11 @@ mod commit_metrics;
 mod error;
 mod handler;
 pub mod hint;
+#[cfg(feature = "replicated-log")]
+mod hot;
 mod key;
+#[cfg(feature = "replicated-log")]
+mod log_backend;
 mod runtime;
 mod store;
 
@@ -25,6 +29,8 @@ pub use approval::Approval;
 #[cfg(feature = "regional-store")]
 pub use backend::RegionalStoreBackend;
 pub use backend::{Backend, BackendError, BackendResult, Head, HeadCheck, SqliteAuthority};
+#[cfg(feature = "replicated-log")]
+pub use backend::{DeltaBackend, TurnDelta};
 pub use commit_metrics::{CommitMetricsSnapshot, CommitStageMetrics, COMMIT_STAGE_BOUNDS_NS};
 pub use error::{Error, Result};
 pub use handler::{
@@ -32,5 +38,7 @@ pub use handler::{
     Registry,
 };
 pub use key::{validate_event_id, ObjectKey, MAX_EVENT_ID, RESERVED_EVENT_PREFIX};
+#[cfg(feature = "replicated-log")]
+pub use log_backend::LogBackend;
 pub use runtime::{Config, Limits, PublishedInspection, Runtime, TickReport};
 pub use store::{OBJECT_FORMAT, RECEIPT_FORMAT};

@@ -36,16 +36,23 @@ fn entries() -> Vec<Entry> {
 }
 
 fn open_app(path: &std::path::Path, policy: Option<&str>) -> Arc<App> {
-    let entries = entries();
-    let grants = policy.map(|json| grants::parse(json, &entries).unwrap());
+    configured_app(path, policy, None).unwrap()
+}
+
+fn configured_app(
+    path: &std::path::Path,
+    policy: Option<&str>,
+    worker_token: Option<&str>,
+) -> io::Result<Arc<App>> {
     App::new(
         Runtime::open_worker(&path.join("store"), regional_runtime::Config::default()).unwrap(),
-        entries,
+        entries(),
         Limits::default(),
-        grants,
+        policy,
+        worker_token,
     )
-    .unwrap()
 }
+
 async fn call(api: &Router, method: Method, url: &str, token: &str, body: &str) -> Response {
     api.clone()
         .oneshot(
@@ -60,6 +67,50 @@ async fn call(api: &Router, method: Method, url: &str, token: &str, body: &str) 
         .await
         .unwrap()
 }
+#[cfg(feature = "log")]
+#[tokio::test]
+async fn log_router_recovers_acknowledged_receipt_in_a_fresh_runtime() {
+    use regional_runtime::{LogBackend, SqliteAuthority};
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        let epochs = SqliteAuthority::open(&dir.path().join("epochs"), 1).unwrap();
+        let replicas = (0..3)
+            .map(|n| {
+                Arc::new(
+                    regional_replica::SqliteReplica::open(dir.path().join(format!("replica-{n}")))
+                        .unwrap(),
+                ) as Arc<_>
+            })
+            .collect();
+        let runtime = Runtime::open_with_backend(
+            Arc::new(LogBackend::new(Arc::new(epochs), replicas)),
+            &dir.path().join("cache"),
+            Default::default(),
+        )
+        .unwrap();
+        router(App::new(runtime, entries(), Limits::default(), None, None).unwrap())
+    };
+    let api = open();
+    let request = r#"{"event_id":"requested","command":{"type":"Request","request_id":"review","expires_at":1}}"#;
+    let reply = call(&api, Method::POST, "/v1/approval/job/events", A, request).await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    let acknowledged = to_bytes(reply.into_body(), 8192).await.unwrap();
+    drop(api);
+    let reply = call(
+        &open(),
+        Method::GET,
+        "/v1/approval/job/receipts/requested",
+        A,
+        "",
+    )
+    .await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(reply.into_body(), 8192).await.unwrap(),
+        acknowledged
+    );
+}
+
 #[tokio::test]
 async fn ingress_checks_credentials_paths_roles_internal_commands_and_size() {
     let (_d, _app, api) = setup();
@@ -1471,4 +1522,193 @@ async fn github_operator_resolution_redacts_provider_result() {
     assert_eq!(evidence["call"]["result_summary"]["present"], true);
     assert_eq!(evidence["call"]["resolution"]["actor"], "support");
     assert!(!evidence.to_string().contains("private-file-contents"));
+}
+
+const WORKER: &str = "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww";
+const LIMITS_ROUTE: &str = "/internal/v1/limits";
+const OBJECT_ROUTE: &str = "/internal/v1/objects/agent/a/job";
+
+async fn response_json(reply: Response, expected: StatusCode) -> Value {
+    let status = reply.status();
+    let bytes = to_bytes(reply.into_body(), 1024 * 1024).await.unwrap();
+    assert_eq!(status, expected, "{}", String::from_utf8_lossy(&bytes));
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
+async fn worker_credentials_are_optional_and_disjoint_from_tenant_and_operator_credentials() {
+    let (dir, _, disabled) = setup();
+    assert_eq!(
+        call(&disabled, Method::GET, LIMITS_ROUTE, WORKER, "")
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    for invalid in ["", "short", A, O] {
+        assert!(configured_app(dir.path(), None, Some(invalid)).is_err());
+    }
+    let app = configured_app(dir.path(), None, Some(WORKER)).unwrap();
+    let api = router(app.clone());
+    let no_auth = Request::builder()
+        .uri(LIMITS_ROUTE)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        api.clone().oneshot(no_auth).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    for token in [A, O, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"] {
+        assert_eq!(
+            call(&api, Method::GET, LIMITS_ROUTE, token, "")
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    for route in ["/v1/agent/job", "/operator/metrics"] {
+        assert_eq!(
+            call(&api, Method::GET, route, WORKER, "").await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        response_json(
+            call(&api, Method::GET, LIMITS_ROUTE, WORKER, "").await,
+            StatusCode::OK
+        )
+        .await["max_command_bytes"],
+        app.runtime.limits().max_command_bytes
+    );
+}
+
+#[tokio::test]
+async fn worker_claim_and_replay_share_the_tenant_objects_committed_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let grants =
+        r#"[{"tenant":"a","objects":[{"kind":"agent","name":"job"}]},{"tenant":"b","objects":[]}]"#;
+    let app = configured_app(dir.path(), Some(grants), Some(WORKER)).unwrap();
+    let api = router(app.clone());
+    let send_route = format!("{OBJECT_ROUTE}/send");
+    let ready = "/internal/v1/ready-agents?now=1";
+    let public = "/v1/agent/job/events";
+    let start = r#"{"event_id":"start","command":{"op":"start","run_id":"r","prompt":"hi"}}"#;
+    let claim = r#"{"event_id":"one","command":{"op":"claim","call_id":"r:1"}}"#;
+    assert_eq!(
+        call(&api, Method::GET, OBJECT_ROUTE, WORKER, "")
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(&api, Method::GET, "/v1/agent/job", B, "")
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(
+            &api,
+            Method::GET,
+            "/internal/v1/objects/agent/b/job",
+            WORKER,
+            ""
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    response_json(
+        call(&api, Method::POST, public, A, start).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        response_json(
+            call(&api, Method::GET, ready, WORKER, "").await,
+            StatusCode::OK
+        )
+        .await,
+        json!(["agent/a/job"])
+    );
+    assert_eq!(
+        call(&api, Method::POST, public, A, claim).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    let send = || call(&api, Method::POST, &send_route, WORKER, claim);
+    let first = response_json(send().await, StatusCode::OK).await;
+    assert_eq!(first["fresh"], true);
+    assert_eq!(first["receipt"]["reply"]["claimed"], true);
+    let second = response_json(send().await, StatusCode::OK).await;
+    assert_eq!(second, json!({"fresh":false,"receipt":first["receipt"]}));
+    let state = response_json(
+        call(&api, Method::GET, OBJECT_ROUTE, WORKER, "").await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(state, app.runtime.inspect("agent/a/job").unwrap().unwrap());
+    assert_eq!(state["calls"][0]["status"], "started");
+    assert_eq!(
+        response_json(
+            call(&api, Method::GET, ready, WORKER, "").await,
+            StatusCode::OK
+        )
+        .await,
+        json!([])
+    );
+
+    let conflicting = claim.replace("r:1", "r:2");
+    let error = response_json(
+        call(&api, Method::POST, &send_route, WORKER, &conflicting).await,
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(error["error"], "event_conflict");
+    assert_eq!(error["retryable"], false);
+
+    for bad in [
+        "agent/a/%6aob",
+        "agent/a.b/job",
+        "custom/a/job",
+        "agent/a/j.ob",
+    ] {
+        assert_eq!(
+            call(
+                &api,
+                Method::GET,
+                &format!("/internal/v1/objects/{bad}"),
+                WORKER,
+                ""
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    // The envelope still fits, so the runtime reports the command-size error.
+    let large_command = json!({"event_id":"large","command":{"op":"start","prompt":"x".repeat(app.runtime.limits().max_command_bytes)}}).to_string();
+    let too_large = response_json(
+        call(&api, Method::POST, &send_route, WORKER, &large_command).await,
+        StatusCode::PAYLOAD_TOO_LARGE,
+    )
+    .await;
+    assert_eq!(too_large["error"], "too_large");
+    let oversized = "x".repeat(app.runtime.limits().max_command_bytes + 1025);
+    assert_eq!(
+        call(&api, Method::POST, &send_route, WORKER, &oversized)
+            .await
+            .status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+}
+
+#[test]
+fn unconfirmed_send_error_preserves_wire_retry_contract() {
+    let err = ApiError::from_runtime(regional_runtime::Error::Unconfirmed {
+        key: "agent/a/job".into(),
+        event_id: "one".into(),
+        detail: "lost ack".into(),
+    });
+    assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err.body["error"], "unconfirmed");
+    assert_eq!(err.body["retryable"], true);
 }

@@ -5,6 +5,9 @@ edition = "2021"
 publish = false
 
 [dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+regional-replica = { path = "../replica", optional = true }
+url = { version = "2", optional = true }
 regional-agent = { path = "../agent" }
 regional-github = { path = "../github" }
 libc = "0.2"
@@ -18,10 +21,14 @@ signal-hook = "0.3"
 getrandom = "0.3"
 
 [features]
+log = ["regional-runtime/replicated-log", "dep:regional-replica", "dep:url"]
 s3 = ["dep:regional-store", "regional-runtime/regional-store"]
 http-model = ["agent-driver/http-model"]
 
 [dev-dependencies]
+regional-server = { path = "../server", default-features = false }
+regional-replica = { path = "../replica" }
+regional-runtime = { path = "../runtime", features = ["replicated-log"] }
 regional-github = { path = "../github", features = ["loopback-test"] }
 tempfile = "3"
 axum = "0.8"
