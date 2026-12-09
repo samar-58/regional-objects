@@ -19,7 +19,6 @@ sha2 = "0.10"
 subtle = "2"
 regional-runtime = { path = "../runtime" }
 regional-store = { path = "../regional-store", optional = true, features = ["s3"] }
-regional-agent = { path = "../agent" }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

@@ -1,3 +1,4 @@
+mod backend;
 mod grants;
 mod internal;
 mod recovery;
@@ -9,14 +10,18 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use regional_runtime::{Runtime, COMMIT_STAGE_BOUNDS_NS};
+use regional_runtime::{Registry, Runtime, COMMIT_STAGE_BOUNDS_NS};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
+    env,
     fmt::Write as _,
+    future::Future,
     io,
+    net::SocketAddr,
+    path::{Path as FsPath, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
@@ -161,6 +166,40 @@ pub struct Entry {
     external_tools: bool,
 }
 
+impl Entry {
+    /// Create a tenant credential.
+    pub fn tenant(tenant: impl Into<String>, token: impl Into<String>) -> Self {
+        Self {
+            tenant: tenant.into(),
+            token: token.into(),
+            operator: false,
+            actor: None,
+            external_tools: false,
+        }
+    }
+
+    /// Create an operator credential scoped to `tenant` and audited as `actor`.
+    pub fn operator(
+        tenant: impl Into<String>,
+        token: impl Into<String>,
+        actor: impl Into<String>,
+    ) -> Self {
+        Self {
+            tenant: tenant.into(),
+            token: token.into(),
+            operator: true,
+            actor: Some(actor.into()),
+            external_tools: false,
+        }
+    }
+
+    /// Allow or disallow `run_tools` on public agent ingress for this credential.
+    pub fn with_external_tools(mut self, enabled: bool) -> Self {
+        self.external_tools = enabled;
+        self
+    }
+}
+
 #[derive(Clone, Copy, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 /// Per-process and per-tenant HTTP admission settings.
@@ -233,7 +272,32 @@ fn valid_token(token: &str) -> bool {
 }
 
 impl App {
+    /// Open a SQLite-backed owner runtime with a custom [`Registry`] and build the HTTP server.
+    ///
+    /// Uses an independent worker cache per call so a restarted instance
+    /// restores state from the authority file on disk.
+    pub fn with_registry(
+        authority: &FsPath,
+        registry: Registry,
+        entries: Vec<Entry>,
+        limits: Limits,
+        grants_json: Option<&str>,
+        worker_token: Option<&str>,
+    ) -> io::Result<Arc<Self>> {
+        let limits = limits.validate()?;
+        let mut config = regional_runtime::Config {
+            registry,
+            limits: regional_runtime::Limits::default(),
+        };
+        config.limits.max_inflight = limits.global_slots + 1;
+        let runtime = Runtime::open_worker(authority, config).map_err(io::Error::other)?;
+        Self::new(runtime, entries, limits, grants_json, worker_token)
+    }
+
     /// Build the server with optional fixed tenant grants and a distinct worker credential.
+    ///
+    /// Object kinds accepted on HTTP ingress and in `grants_json` are taken from
+    /// `runtime.registry()`.
     pub fn new(
         runtime: Runtime,
         entries: Vec<Entry>,
@@ -242,12 +306,17 @@ impl App {
         worker_token: Option<&str>,
     ) -> io::Result<Arc<Self>> {
         let limits = limits.validate()?;
+        if runtime.registry().types().next().is_none()
+            || runtime.registry().types().any(|kind| !valid(kind))
+        {
+            return Err(io::Error::other("invalid handler registry"));
+        }
         let invalid = || io::Error::other("invalid REGIONAL_CREDENTIALS");
         if entries.is_empty() || entries.len() > 512 {
             return Err(invalid());
         }
         let mut grants = grants_json
-            .map(|s| grants::parse(s, &entries))
+            .map(|s| grants::parse(s, &entries, runtime.registry()))
             .transpose()?;
         let worker_digest = worker_token
             .map(|token| {
@@ -320,6 +389,11 @@ impl App {
             alarms_fired: 0.into(),
             alarm_failures: 0.into(),
         }))
+    }
+
+    /// Access the underlying owner runtime.
+    pub fn runtime(&self) -> &Runtime {
+        &self.runtime
     }
 }
 #[derive(Clone)]
@@ -455,15 +529,16 @@ where
     .await
     .map_err(|_| ApiError::internal("worker task failed"))?
 }
-fn object_key(kind: &str, tenant: &str, name: &str) -> Api<String> {
-    if !matches!(kind, "agent" | "approval") || !valid(tenant) || !valid(name) {
+fn object_key(app: &App, kind: &str, tenant: &str, name: &str) -> Api<String> {
+    if !valid(kind) || app.runtime.registry().get(kind).is_none() || !valid(tenant) || !valid(name)
+    {
         return Err(ApiError::bad_request("invalid object kind, tenant or name"));
     }
     Ok(format!("{kind}/{tenant}/{name}"))
 }
 
-pub(crate) fn key(a: &Access, kind: &str, name: &str) -> Api<String> {
-    let key = object_key(kind, &a.tenant.name, name)?;
+pub(crate) fn key(app: &App, a: &Access, kind: &str, name: &str) -> Api<String> {
+    let key = object_key(app, kind, &a.tenant.name, name)?;
     if a.tenant.objects.as_ref().is_some_and(|objects| {
         !objects.contains(&grants::Object {
             kind: kind.to_owned(),
@@ -497,17 +572,19 @@ async fn send(
     Path((kind, name)): Path<(String, String)>,
     Json(body): Json<Envelope>,
 ) -> Api<Json<Value>> {
-    let key = key(&a, &kind, &name)?;
+    let key = key(&app, &a, &kind, &name)?;
     body.validate()?;
+    let handler = app
+        .runtime
+        .registry()
+        .get(&kind)
+        .ok_or_else(|| ApiError::bad_request("invalid object kind, tenant or name"))?;
     if kind == "agent" && body.command["op"] == "run_tools" && !a.external_tools {
         return Err(ApiError::forbidden("credential lacks external tool access"));
     }
-    if kind == "agent" && regional_agent::is_internal(&body.command) {
-        return Err(ApiError::forbidden(
-            "internal command is not allowed on public ingress",
-        ));
-    }
-    if kind == "approval" && body.command["type"] == "Expire" {
+    if handler.admit_public(&body.command).is_err()
+        || handler.admit_external(&body.command).is_err()
+    {
         return Err(ApiError::forbidden(
             "internal command is not allowed on public ingress",
         ));
@@ -534,7 +611,7 @@ async fn inspect(
     Extension(l): Extension<Leases>,
     Path((kind, name)): Path<(String, String)>,
 ) -> Api<Json<Value>> {
-    let key = key(&a, &kind, &name)?;
+    let key = key(&app, &a, &kind, &name)?;
     inspect_key(app, l, key).await
 }
 
@@ -552,7 +629,7 @@ async fn inspect_run(
     Extension(l): Extension<Leases>,
     Path((kind, name, run_id)): Path<(String, String, String)>,
 ) -> Api<Json<Value>> {
-    let key = key(&a, &kind, &name)?;
+    let key = key(&app, &a, &kind, &name)?;
     if kind != "agent" {
         return Err(ApiError::not_found(
             "run inspection is only available for agents",
@@ -571,7 +648,7 @@ async fn receipt(
     Extension(l): Extension<Leases>,
     Path((kind, name, id)): Path<(String, String, String)>,
 ) -> Api<Json<Value>> {
-    let key = key(&a, &kind, &name)?;
+    let key = key(&app, &a, &kind, &name)?;
     if !valid(&id) {
         return Err(ApiError::bad_request("invalid receipt event_id"));
     }
@@ -604,7 +681,7 @@ async fn reconcile(
     if !a.operator {
         return Err(ApiError::forbidden("operator credential required"));
     }
-    let key = key(&a, "agent", &name)?;
+    let key = key(&app, &a, "agent", &name)?;
     validate_action(&body.call_id, &body.event_id, &body.reason)?;
     if body.text.as_ref().is_some_and(|text| text.len() > 4096) {
         return Err(ApiError::bad_request("resolution text exceeds 4096 bytes"));
@@ -659,7 +736,7 @@ async fn events(
     Path((kind, name)): Path<(String, String)>,
     Query(cursor): Query<Cursor>,
 ) -> Api<Json<Value>> {
-    let key = key(&a, &kind, &name)?;
+    let key = key(&app, &a, &kind, &name)?;
     if cursor.after < 0 || !(1..=100).contains(&cursor.limit) {
         return Err(ApiError::bad_request("invalid cursor parameters"));
     }
@@ -725,7 +802,7 @@ async fn mark_unknown(
     if !a.operator {
         return Err(ApiError::forbidden("operator credential required"));
     }
-    let key = key(&a, "agent", &name)?;
+    let key = key(&app, &a, "agent", &name)?;
     let actor = a
         .actor
         .ok_or_else(|| ApiError::forbidden("operator actor required"))?;
@@ -853,19 +930,20 @@ async fn signal() {
         .await
         .expect("install shutdown handler");
 }
-/// Serve requests and drive scheduled alarms until a shutdown signal arrives.
-pub async fn serve(
+/// Serve requests and drive scheduled alarms until `shutdown` resolves.
+pub async fn serve_until(
     listener: tokio::net::TcpListener,
     app: Arc<App>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (stop, rx) = tokio::sync::watch::channel(false);
     let timer = tokio::spawn(wake(app.clone(), rx));
-    let shutdown = app.clone();
+    let draining = app.clone();
     let stopping = stop.clone();
     let result = axum::serve(listener, router(app))
         .with_graceful_shutdown(async move {
-            signal().await;
-            shutdown.draining.store(true, Ordering::Release);
+            shutdown.await;
+            draining.draining.store(true, Ordering::Release);
             stopping.send_replace(true);
         })
         .await;
@@ -873,6 +951,70 @@ pub async fn serve(
     timer.await?;
     result?;
     Ok(())
+}
+
+/// Serve requests and drive scheduled alarms until a shutdown signal arrives.
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    app: Arc<App>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    serve_until(listener, app, signal()).await
+}
+
+fn optional_setting(name: &str) -> io::Result<Option<String>> {
+    match env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(_) => Err(io::Error::other(format!("invalid {name}"))),
+    }
+}
+
+fn open_env_runtime(registry: Registry, limits: Limits) -> io::Result<Runtime> {
+    let mut config = regional_runtime::Config {
+        registry,
+        limits: regional_runtime::Limits::default(),
+    };
+    config.limits.max_inflight = limits.global_slots + 1;
+    let db = PathBuf::from(env::var_os("REGIONAL_DB").unwrap_or_else(|| "authority.sqlite".into()));
+    backend::open(&db, config)
+}
+
+async fn run_env(registry: Registry, limits: Limits) -> Result<(), Box<dyn std::error::Error>> {
+    let addr: SocketAddr = env::var("REGIONAL_BIND")
+        .unwrap_or_else(|_| "127.0.0.1:8080".into())
+        .parse()?;
+    let entries: Vec<Entry> = serde_json::from_str(&env::var("REGIONAL_CREDENTIALS")?)
+        .map_err(|_| io::Error::other("invalid REGIONAL_CREDENTIALS JSON"))?;
+    let grants = optional_setting("REGIONAL_OBJECT_GRANTS")?;
+    let worker_token = optional_setting("REGIONAL_WORKER_TOKEN")?;
+    let runtime = tokio::task::spawn_blocking(move || open_env_runtime(registry, limits)).await??;
+    let app = App::new(
+        runtime,
+        entries,
+        limits,
+        grants.as_deref(),
+        worker_token.as_deref(),
+    )?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    serve(listener, app).await
+}
+
+/// Start the environment-configured HTTP daemon serving every handler in `registry`.
+///
+/// Configures the Tokio blocking pool from `REGIONAL_LIMITS`, opens the selected
+/// storage backend (`REGIONAL_BACKEND`, `REGIONAL_DB`, etc.), validates
+/// `REGIONAL_CREDENTIALS` and optional `REGIONAL_OBJECT_GRANTS` against
+/// `registry`, and serves until SIGTERM or Ctrl-C.
+pub fn run_from_env(registry: Registry) -> Result<(), Box<dyn std::error::Error>> {
+    let limits = serde_json::from_str::<Limits>(
+        &env::var("REGIONAL_LIMITS").unwrap_or_else(|_| "{}".into()),
+    )?
+    .validate()?;
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .max_blocking_threads(limits.global_slots + 4)
+        .build()?
+        .block_on(run_env(registry, limits))
 }
 
 #[cfg(test)]

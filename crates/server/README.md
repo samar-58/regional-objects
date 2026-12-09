@@ -13,7 +13,7 @@ The default listener is `127.0.0.1:8080`. Set `REGIONAL_BIND` to a socket addres
 
 ## Tenant API
 
-Supply `Authorization: Bearer <token>`. The credential determines the tenant. Object kinds are `approval` and `agent`. Names, tenant identifiers and client event IDs contain 1–64 ASCII letters, digits, hyphens or underscores. Use literal path segments.
+Supply `Authorization: Bearer <token>`. The credential determines the tenant. The default daemon serves the built-in `approval` and `agent` kinds; custom binaries can serve any valid kind registered in their [`regional_runtime::Registry`](../runtime/README.md#handler-sdk) via `App::with_registry`, `App::new`, or `regional_server::run_from_env`. Public `POST /v1/{kind}/{name}/events` checks `Handler::admit_public` (which fails closed by default) and `Handler::admit_external`, returning `403` for internal-only and alarm-only commands. Kinds, names, tenant identifiers and client event IDs contain 1–64 ASCII letters, digits, hyphens or underscores. Use literal path segments. See the standalone [`scheduled-job`](../../examples/scheduled-job/README.md) example for a custom object with a durable alarm.
 
 ```sh
 curl --fail-with-body http://127.0.0.1:8080/v1/agent/session/events \

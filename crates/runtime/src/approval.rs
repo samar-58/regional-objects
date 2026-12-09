@@ -217,6 +217,13 @@ impl Handler for Approval {
         Ok(())
     }
 
+    fn admit_public(&self, command: &Value) -> Result<(), String> {
+        match command.get("type").and_then(Value::as_str) {
+            Some("Request" | "Approve") => Ok(()),
+            _ => Err("only Request and Approve are allowed on public ingress".into()),
+        }
+    }
+
     fn inspect(&self, tx: &Transaction<'_>) -> Result<Value, String> {
         Ok(match load(tx)? {
             Some(r) => view(&r),

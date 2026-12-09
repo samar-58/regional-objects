@@ -37,7 +37,7 @@ async fn send(
     Path((kind, tenant, name)): Path<(String, String, String)>,
     Json(body): Json<Envelope>,
 ) -> Api<Json<Value>> {
-    let key = object_key(&kind, &tenant, &name)?;
+    let key = object_key(&app, &kind, &tenant, &name)?;
     body.validate()?;
     work(app, leases, move |runtime| {
         let (fresh, receipt) = runtime
@@ -53,7 +53,7 @@ async fn inspect(
     Extension(leases): Extension<Leases>,
     Path((kind, tenant, name)): Path<(String, String, String)>,
 ) -> Api<Json<Value>> {
-    let key = object_key(&kind, &tenant, &name)?;
+    let key = object_key(&app, &kind, &tenant, &name)?;
     inspect_key(app, leases, key).await
 }
 

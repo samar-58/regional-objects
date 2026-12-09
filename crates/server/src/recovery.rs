@@ -386,7 +386,7 @@ pub(crate) async fn agent_evidence(
     if !a.operator {
         return Err(ApiError::forbidden("operator credential required"));
     }
-    let object_key = key(&a, "agent", &name)?;
+    let object_key = key(&app, &a, "agent", &name)?;
     if let Some(ref call_id) = query.call_id {
         if !valid_call_id(call_id) {
             return Err(ApiError::bad_request("invalid call_id"));

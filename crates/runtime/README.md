@@ -81,7 +81,7 @@ Errors: `Error::status()` gives the HTTP status, `code()` a stable code, `retrya
 
 ## Handler SDK
 
-Implement `Handler` (`apply`, `inspect`, and optionally `pending` and `admit_external`) and register it with `Registry::register("type", handler)`. You can also use `FnHandler::new(apply_fn, inspect_fn)`, where:
+Implement `Handler` (`apply`, `inspect`, and optionally `pending`, `admit_external`, and `admit_public`) and register it with `Registry::register("type", handler)`. You can also use `FnHandler::new(apply_fn, inspect_fn)` with `.with_pending(...)`, `.with_admit_external(...)`, and `.with_admit_public(...)`, where:
 
 ```rust
 apply_fn:   fn(&Transaction, &Value) -> Result<Value, String>
@@ -92,6 +92,7 @@ How a handler interacts with the turn:
 
 - **Results:** `Err` from `apply` rolls back the handler's writes and records a rejected receipt. A panic commits nothing.
 - **Alarms:** schedule them with `alarms::schedule(tx, name, due, command)`. A handler that does not depend on this crate can insert into `rt_alarms` directly.
+- **Command boundaries:** `admit_external` gates all `Runtime::send` calls (keeping alarm-only commands out of both public and internal sends). `admit_public` gates public tenant HTTP ingress in `regional-server` and fails closed by default so custom types must explicitly allowlist public commands.
 - **Table names:** tables prefixed `rt_` belong to the runtime.
 
 `tests/common/mod.rs` contains a complete custom type (`Counter`).
