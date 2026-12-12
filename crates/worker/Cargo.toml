@@ -5,6 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+regional-workspace = { path = "../workspace" }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 regional-replica = { path = "../replica", optional = true }
 url = { version = "2", optional = true }

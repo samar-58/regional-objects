@@ -1274,6 +1274,7 @@ dependencies = [
  "regional-sandbox",
  "regional-server",
  "regional-store",
+ "regional-workspace",
  "reqwest",
  "serde",
  "serde_json",

@@ -123,7 +123,23 @@ pub struct ShellResult {
     pub base_digest: String,
     pub changes: std::collections::BTreeMap<String, Option<String>>,
 }
+pub struct TreeResult {
+    pub digest: String,
+    pub result: Value,
+}
+
 pub trait WorkspaceShell {
+    fn supports_tree(&self) -> bool {
+        false
+    }
+    fn tree_tool(
+        &mut self,
+        _tool: &Value,
+        _digest: &str,
+        _stop: &mut dyn FnMut() -> bool,
+    ) -> Result<TreeResult> {
+        Err("tree workspace unavailable".into())
+    }
     /// Stable SHA-256 of the deployed offline execution environment.
     fn image_digest(&self) -> &str;
     /// Verify the mounted files against base_digest before starting the guest.
@@ -298,7 +314,7 @@ impl<R: Runtime, M: Model> Driver<R, M> {
 
     // An ambiguous reply is safe to leave alone. Either the result was
     // published or the durable alarm will make the next decision.
-    fn step_offline(&mut self, call: &Value, files: &Value, within_budget: bool) -> Result<Step> {
+    fn step_offline(&mut self, call: &Value, state: &Value, within_budget: bool) -> Result<Step> {
         let id = call["call_id"].as_str().ok_or("missing call id")?;
         let previous = call["offline"]["attempt"].as_u64().unwrap_or(0);
         let shell = match &mut self.sandbox {
@@ -311,12 +327,13 @@ impl<R: Runtime, M: Model> Driver<R, M> {
             .map_err(|e| e.to_string())?
             .as_secs();
         let runtime = &mut self.runtime;
-        let Receipt::Fresh(claim) = send(
-            runtime,
-            json!({"op":"offline_claim",
-            "call_id":id, "previous_attempt":previous,"image_digest":image,"now":now}),
-        )?
-        else {
+        let root = &state["workspace"];
+        let mut request = json!({"op":"offline_claim",
+            "call_id":id, "previous_attempt":previous,"image_digest":image,"now":now});
+        if !root.is_null() {
+            request["base"] = root.clone();
+        }
+        let Receipt::Fresh(claim) = send(runtime, request)? else {
             return Ok(Step::Idle);
         };
         if claim["claimed"] == false {
@@ -332,6 +349,7 @@ impl<R: Runtime, M: Model> Driver<R, M> {
             || claim["call_id"] != id
             || claim["run_id"] != call["run_id"]
             || claim["command"] != call["tool"]["command"]
+            || &pin["base"] != root
             || pin["attempt"] != previous + 1
             || pin["image_digest"].as_str() != image
         {
@@ -362,15 +380,24 @@ impl<R: Runtime, M: Model> Driver<R, M> {
         if stop() {
             return Ok(Step::Stopped);
         }
-        let result = shell.execute(command, files, base, &mut stop)?;
+        let cmd = if root.is_object() {
+            if root["digest"] != base {
+                return Err("tree claim digest mismatch".into());
+            }
+            let result = shell.tree_tool(&call["tool"], base, &mut stop)?;
+            json!({"op":"tree_result","call_id":id,"attempt":pin["attempt"],"base":root,
+                "digest":result.digest,"result":result.result})
+        } else {
+            let result = shell.execute(command, &state["files"], base, &mut stop)?;
+            if result.base_digest != base {
+                return Err("offline result came from the wrong workspace".into());
+            }
+            json!({"op":"workspace_result","call_id":id,"attempt":pin["attempt"],
+                "base_digest":base,"text":result.text,"exit_code":result.exit_code,"changes":result.changes})
+        };
         if stop() {
             return Ok(Step::Stopped);
         }
-        if result.base_digest != base {
-            return Err("offline result came from the wrong workspace".into());
-        }
-        let cmd = json!({"op":"workspace_result","call_id":id,"attempt":pin["attempt"],
-            "base_digest":base,"text":result.text,"exit_code":result.exit_code,"changes":result.changes});
         match send(runtime, cmd)? {
             Receipt::Fresh(body) if body["accepted"] == true => Ok(Step::Sandbox),
             _ => Ok(Step::Idle),
@@ -384,6 +411,9 @@ impl<R: Runtime, M: Model> Driver<R, M> {
         }
         let calls = state["calls"].as_array().ok_or("missing calls")?;
         let runs = state["runs"].as_array().ok_or("missing runs")?;
+        let tree = &state["workspace"];
+        let tree_blocked = tree.is_object()
+            && !matches!(&self.sandbox, Some(Executor::Workspace(s)) if s.supports_tree());
         let mut blocked = None;
         let Some((_, call)) = calls.iter().enumerate().find(|(index, c)| {
             let run = &c["run_id"];
@@ -405,6 +435,7 @@ impl<R: Runtime, M: Model> Driver<R, M> {
                 }
             }
             let (limit, exhausted) = match c["kind"].as_str() {
+                Some("tool" | "sandbox") if tree_blocked => (0, "tree workspace unavailable"),
                 Some("tool") => return true,
                 Some("sandbox") if self.sandbox.is_none() => (0, "sandbox capability disabled"),
                 Some("github") if self.github.is_none() => (0, "github capability disabled"),
@@ -428,10 +459,24 @@ impl<R: Runtime, M: Model> Driver<R, M> {
         };
         let id = call["call_id"].as_str().ok_or("missing call id")?;
         let run = call["run_id"].as_str().ok_or("missing run id")?;
+        // Native tools have no external effects. Concurrent workers may prepare
+        // the same edit, but only a pending call on this exact root can publish.
+        if tree.is_object() && call["kind"] == "tool" {
+            let Some(Executor::Workspace(shell)) = &mut self.sandbox else {
+                return Err("tree workspace unavailable".into());
+            };
+            let digest = tree["digest"].as_str().ok_or("missing tree digest")?;
+            let result = shell.tree_tool(&call["tool"], digest, &mut || false)?;
+            let cmd = json!({"op":"tree_result","call_id":id,"base":tree,"digest":result.digest,"result":result.result});
+            return match send(&mut self.runtime, cmd)? {
+                Receipt::Fresh(body) if body["accepted"] == true => Ok(Step::Tool),
+                _ => Ok(Step::Idle),
+            };
+        }
         if call["kind"] == "sandbox"
             && (call["offline"].is_object() || matches!(self.sandbox, Some(Executor::Workspace(_))))
         {
-            return self.step_offline(call, &state["files"], blocked.is_none());
+            return self.step_offline(call, &state, blocked.is_none());
         }
         // Until a fresh receipt confirms this worker owns the claim, another
         // worker may hold it: never dispatch and never mark it unknown.

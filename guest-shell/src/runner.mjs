@@ -63,8 +63,8 @@ function collectFiles(fs) {
   return validateFiles(files, "output");
 }
 
-export async function run(opts, request, log) {
-  const fs = new LimitedFs();
+export async function run(opts, request, log, mounted = null) {
+  const fs = mounted ?? new LimitedFs();
   for (const [path, text] of request.files) fs.writeFile(`/${path}`, text);
 
   let logged = 0;
@@ -112,5 +112,5 @@ export async function run(opts, request, log) {
   output.set(res.stdout);
   output.set(res.stderr, res.stdout.length);
   const text = boundedText(output);
-  return encodeResult({ text, exitCode, files: collectFiles(fs) });
+  return encodeResult({ text, exitCode, files: mounted ? [] : collectFiles(fs) });
 }

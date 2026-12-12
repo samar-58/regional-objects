@@ -1,6 +1,7 @@
 //! Tenant-scoped, offline workspace shells. Only the trusted runner sees this protocol.
-use agent_driver::{Result, ShellResult, WorkspaceShell};
+use agent_driver::{Result, ShellResult, TreeResult, WorkspaceShell};
 use regional_sandbox::Daytona;
+use regional_workspace::{Store, Tree};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -21,8 +22,14 @@ use std::{
 #[derive(Clone, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Engine {
-    Node { node: PathBuf, package_dir: PathBuf },
-    Embedded { embedded_v8: PathBuf },
+    Node {
+        node: PathBuf,
+        package_dir: PathBuf,
+    },
+    Embedded {
+        embedded_v8: PathBuf,
+        workspace_db: Option<PathBuf>,
+    },
 }
 
 #[derive(Clone, Deserialize)]
@@ -37,6 +44,13 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn database(&self) -> Option<&std::path::Path> {
+        match &self.engine {
+            Engine::Embedded { workspace_db, .. } => workspace_db.as_deref(),
+            _ => None,
+        }
+    }
+
     pub fn load(daytona: &Daytona) -> Result<Option<Self>> {
         let Some(path) = env::var_os("REGIONAL_GUEST_CONFIG") else {
             return Ok(None);
@@ -59,7 +73,18 @@ impl Config {
                 }
                 *package_dir = package_dir.canonicalize().map_err(|e| e.to_string())?;
             }
-            Engine::Embedded { embedded_v8 } => absolute(embedded_v8)?,
+            Engine::Embedded {
+                embedded_v8,
+                workspace_db,
+            } => {
+                absolute(embedded_v8)?;
+                if workspace_db
+                    .as_ref()
+                    .is_some_and(|p| !p.is_absolute() || p.is_dir())
+                {
+                    return Err("workspace_db must be an absolute file path".into());
+                }
+            }
         }
         for name in &config.tenants {
             if name.is_empty()
@@ -100,7 +125,7 @@ impl Config {
         hash.update(b"regional-guest-shell-v1");
         hash.update([self.disable_jit as u8]);
         let (node, package_dir) = match &self.engine {
-            Engine::Embedded { embedded_v8 } => {
+            Engine::Embedded { embedded_v8, .. } => {
                 // This executable embeds the SDK, Wasm and shared runner modules.
                 hash_file(&mut hash, "embedded_v8", embedded_v8)?;
                 return Ok(format!("{:x}", hash.finalize()));
@@ -155,6 +180,7 @@ impl From<&'static str> for GuestError {
 }
 
 pub struct Shell {
+    key: String,
     config: Config,
     shutdown: Arc<AtomicBool>,
 }
@@ -169,8 +195,9 @@ struct Output {
 }
 
 impl Shell {
-    pub fn new(config: &Config, shutdown: Arc<AtomicBool>) -> Self {
+    pub fn new(config: &Config, key: &str, shutdown: Arc<AtomicBool>) -> Self {
         Self {
+            key: key.into(),
             config: config.clone(),
             shutdown,
         }
@@ -179,12 +206,13 @@ impl Shell {
     fn run(
         &self,
         request: Vec<u8>,
+        tree: Option<&mut Tree>,
         stop: &mut dyn FnMut() -> bool,
     ) -> std::result::Result<Output, GuestError> {
         // A maximum-size UTF-8 workspace may expand sixfold under JSON escaping.
         const MAX_WIRE: u64 = 2 * 1024 * 1024;
         let mut cmd = match &self.config.engine {
-            Engine::Embedded { embedded_v8 } => Command::new(embedded_v8),
+            Engine::Embedded { embedded_v8, .. } => Command::new(embedded_v8),
             Engine::Node { node, package_dir } => {
                 let mut cmd = Command::new(node);
                 cmd.args([
@@ -204,6 +232,9 @@ impl Shell {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        if tree.is_some() {
+            cmd.arg("--tree");
+        }
         if self.config.disable_jit {
             cmd.arg("--no-jit");
         }
@@ -228,8 +259,12 @@ impl Shell {
         let mut stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         thread::scope(|scope| {
-            let writer = scope.spawn(move || stdin.write_all(&request));
             let reader = scope.spawn(move || {
+                if let Some(tree) = tree {
+                    return crate::tree::serve(tree, stdin, stdout, &request);
+                }
+                stdin.write_all(&request)?;
+                drop(stdin);
                 let mut bytes = Vec::new();
                 stdout.take(MAX_WIRE + 1).read_to_end(&mut bytes)?;
                 Ok::<_, std::io::Error>(bytes)
@@ -262,10 +297,6 @@ impl Shell {
                 Some(2 | 3) => return Err("guest rejected workspace or command".into()),
                 _ => return Err(GuestError::Interrupted),
             }
-            writer
-                .join()
-                .map_err(|_| "guest input failed")?
-                .map_err(|_| "guest input failed")?;
             let bytes = reader
                 .join()
                 .map_err(|_| "guest output failed")?
@@ -280,6 +311,68 @@ impl Shell {
 }
 
 impl WorkspaceShell for Shell {
+    fn supports_tree(&self) -> bool {
+        self.config.database().is_some()
+    }
+
+    fn tree_tool(
+        &mut self,
+        tool: &Value,
+        digest: &str,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<TreeResult> {
+        let path = self
+            .config
+            .database()
+            .ok_or("tree workspace not configured")?;
+        let tool: regional_agent::Tool =
+            serde_json::from_value(tool.clone()).map_err(|_| "invalid workspace tool")?;
+        let shell = matches!(tool, regional_agent::Tool::Exec { .. });
+        let failed = |reason: &str| TreeResult {
+            digest: digest.to_string(),
+            result: if shell {
+                json!({"exit_code":125,"text":reason})
+            } else {
+                json!({"ok":false,"error":reason})
+            },
+        };
+        let mut tree = match Store::open(path, &self.key).and_then(|s| Tree::open(s, digest)) {
+            Ok(tree) => tree,
+            Err(_) => return Ok(failed("workspace unavailable or corrupt")),
+        };
+        let result = if let regional_agent::Tool::Exec { command } = tool {
+            let data = serde_json::to_vec(&json!({"command":command,"files":{}}))
+                .map_err(|e| e.to_string())?;
+            match self.run(data, Some(&mut tree), stop) {
+                Ok(out) if out.files.is_empty() => {
+                    json!({"text":out.text,"exit_code":out.exit_code})
+                }
+                Err(GuestError::Interrupted) => return Err("offline runner unavailable".into()),
+                _ if self.shutdown.load(Ordering::Acquire) => {
+                    return Err("worker shutting down".into())
+                }
+                _ => return Ok(failed("tree guest failed, no changes committed")),
+            }
+        } else {
+            match crate::tree::native(&mut tree, &tool) {
+                Ok(value) => value,
+                Err("ENOENT") => return Ok(failed("missing_file")),
+                Err(code) => return Ok(failed(code)),
+            }
+        };
+        if self.shutdown.load(Ordering::Acquire) || stop() {
+            return Err("tree attempt stopped".into());
+        }
+        let (digest, stats) = match tree.finish() {
+            Ok(staged) => staged,
+            Err(_) => return Ok(failed("workspace staging failed")),
+        };
+        if env::var_os("REGIONAL_WORKSPACE_METRICS").is_some() {
+            eprintln!("workspace staging {}", json!(stats));
+        }
+        Ok(TreeResult { digest, result })
+    }
+
     fn image_digest(&self) -> &str {
         &self.config.image_digest
     }
@@ -300,7 +393,7 @@ impl WorkspaceShell for Shell {
             .map_err(|e| e.to_string())?;
         // The disposable guest has no authority or external effects. If it fails to
         // return a complete result, all private writes are discarded.
-        let result = match self.run(request, stop) {
+        let result = match self.run(request, None, stop) {
             Ok(output) => output,
             Err(GuestError::Interrupted) => return Err("offline runner unavailable".into()),
             Err(_) if self.shutdown.load(Ordering::Acquire) => {
@@ -358,7 +451,7 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
             let config =
                 serde_json::from_value(json!({"tenants":["t"],"embedded_v8":path})).unwrap();
-            let mut shell = Shell::new(&config, Arc::new(AtomicBool::new(false)));
+            let mut shell = Shell::new(&config, "agent/t/a", Arc::new(AtomicBool::new(false)));
             let result = shell.execute("true", &files, &digest, &mut || false);
             if interrupted {
                 assert_eq!(result.err().as_deref(), Some("offline runner unavailable"));

@@ -1,0 +1,168 @@
+//! Host operations for the private, content-addressed workspace. Only this
+//! worker can select the artifact namespace and publish a proposed root.
+use super::{event_id, guest, DriverRuntime, Object, Receipt, Result};
+use regional_agent::Tool;
+use regional_runtime::ObjectKey;
+use regional_workspace::{Store, Tree};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    io::{BufRead, BufReader, Read, Write},
+    path::Path,
+};
+
+pub(super) fn import(
+    object: &mut Object,
+    config: &guest::Config,
+    source: Option<&Path>,
+) -> Result<()> {
+    let key = ObjectKey::parse(&object.key).map_err(|e| e.to_string())?;
+    if key.kind() != "agent" || !config.tenants.contains(key.tenant()) {
+        return Err("workspace import requires a guest grant for this agent".into());
+    }
+    let path = config
+        .database()
+        .ok_or("embedded_v8 and workspace_db required")?;
+    let state = object
+        .runtime
+        .inspect(&object.key)?
+        .unwrap_or_else(|| json!({"files":{}}));
+    if state["workspace"].is_object() {
+        return Err("agent already has a tree".into());
+    }
+    let files: BTreeMap<String, String> =
+        serde_json::from_value(state["files"].clone()).map_err(|_| "invalid inline workspace")?;
+    let inline_digest = regional_agent::workspace_digest(&files);
+    let store = Store::open(path, &object.key)?;
+    let (digest, stats) = if let Some(source) = source {
+        if !files.is_empty() {
+            return Err("directory import requires an empty inline workspace".into());
+        }
+        if path
+            .canonicalize()
+            .map_err(|e| e.to_string())?
+            .starts_with(source.canonicalize().map_err(|e| e.to_string())?)
+        {
+            return Err("artifact database must be outside import directory".into());
+        }
+        store.import(source)?
+    } else {
+        let mut tree = Tree::empty(store);
+        for (name, content) in files {
+            tree.write_file(&name, content.as_bytes())?;
+        }
+        tree.finish()?
+    };
+    let command = json!({"op":"import_tree","inline_digest":inline_digest,"digest":digest});
+    match object.send(&event_id()?, command)? {
+        Receipt::Fresh(v) if v["accepted"] == true => {
+            println!("{}", json!({"workspace":v["workspace"],"artifacts":stats}));
+            Ok(())
+        }
+        Receipt::Replayed => Err("import reply replayed, inspect the agent's workspace".into()),
+        _ => Err("workspace changed or agent is busy".into()),
+    }
+}
+
+// Native file tools operate on the same private view as /work. Preserve the
+// existing bounded text and unique-match semantics for reads and edits.
+pub(super) fn native(tree: &mut Tree, tool: &Tool) -> regional_workspace::Result<Value> {
+    Ok(match tool {
+        Tool::ListFiles {} => {
+            let paths = tree.list_files(1024)?;
+            let result = json!({"ok":true,"paths":paths});
+            if result.to_string().len() > 32768 {
+                return Err("EFBIG");
+            }
+            result
+        }
+        Tool::DeleteFile { path } => json!({"ok":true,"removed":tree.delete_file(path)?}),
+        Tool::WriteFile { path, content } => {
+            tree.write_file(path, content.as_bytes())?;
+            json!({"ok":true})
+        }
+        Tool::ReadFile { path } | Tool::EditFile { path, .. } => {
+            let data = tree.read_file(path)?;
+            if data.len() > 4096 {
+                return Err("file_too_large");
+            }
+            let text = std::str::from_utf8(data).map_err(|_| "not_utf8")?;
+            if let Tool::EditFile {
+                old_text, new_text, ..
+            } = tool
+            {
+                let start = text.find(old_text).ok_or("match_not_found")?;
+                if text.rfind(old_text) != Some(start) {
+                    return Err("ambiguous_match");
+                }
+                let mut changed = text.to_string();
+                changed.replace_range(start..start + old_text.len(), new_text);
+                if changed.len() > 4096 {
+                    return Err("file_too_large");
+                }
+                tree.write_file(path, changed.as_bytes())?;
+                json!({"ok":true})
+            } else {
+                json!({"ok":true,"content":text})
+            }
+        }
+        _ => return Err("EINVAL"),
+    })
+}
+
+fn invalid() -> std::io::Error {
+    std::io::ErrorKind::InvalidData.into()
+}
+
+/// A child sees only a line-delimited exchange of filesystem operations and
+/// the final shell result. The supervisor can kill a stalled child at any time.
+pub(super) fn serve(
+    tree: &mut Tree,
+    mut input: impl Write,
+    output: impl Read,
+    request: &[u8],
+) -> std::io::Result<Vec<u8>> {
+    input.write_all(request)?;
+    input.write_all(b"\n")?;
+    let mut output = BufReader::new(output);
+    let mut budget = 256 * 1024 * 1024usize;
+    let mut frame = Vec::new();
+    let mut storage_failed = false;
+    for _ in 0..200_000 {
+        frame.clear();
+        output
+            .by_ref()
+            .take(512 * 1024 + 1)
+            .read_until(b'\n', &mut frame)?;
+        if !frame.ends_with(b"\n") {
+            return Err(invalid());
+        }
+        let msg: Value = serde_json::from_slice(&frame)?;
+        if msg.get("op").is_none() {
+            if storage_failed || !output.fill_buf()?.is_empty() {
+                return Err(invalid());
+            }
+            return Ok(frame);
+        }
+        let reply = match tree.request(&frame) {
+            Ok(value) => json!({"value":value}),
+            // Return a normal errno so the child can finish the protocol. Even
+            // if the shell masks the failure, discard the entire overlay.
+            Err("EIO") => {
+                storage_failed = true;
+                json!({"error":"EIO"})
+            }
+            Err(error) => json!({"error":error}),
+        };
+        let bytes = serde_json::to_vec(&reply)?;
+        if bytes.len() > 2 * 1024 * 1024 {
+            return Err(invalid());
+        }
+        budget = budget
+            .checked_sub(frame.len() + bytes.len())
+            .ok_or_else(invalid)?;
+        input.write_all(&bytes)?;
+        input.write_all(b"\n")?;
+    }
+    Err(invalid())
+}

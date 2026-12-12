@@ -1,6 +1,11 @@
 //! One request per process. No Deno CLI, Node runtime, filesystem loader or network ops.
 use deno_core::{JsRuntime, ModuleSpecifier, OpState, RuntimeOptions, StaticModuleLoader, op2, v8};
-use std::{io::Read, process::ExitCode, rc::Rc, sync::Arc};
+use std::{
+    io::{BufRead, Read, Write},
+    process::ExitCode,
+    rc::Rc,
+    sync::Arc,
+};
 
 #[op2]
 fn op_kernel<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> Option<v8::Local<'s, v8::Value>> {
@@ -24,6 +29,34 @@ fn op_args() -> Vec<String> {
     std::env::args().skip(1).collect()
 }
 
+// In tree mode stdin stays open for one bounded reply per filesystem call.
+#[op2]
+#[string]
+fn op_workspace(state: &mut OpState, #[string] request: String) -> String {
+    let fail = r#"{"error":"EIO"}"#;
+    if !*state.borrow::<bool>() || request.len() > 512 * 1024 || request.contains('\n') {
+        return fail.into();
+    }
+    let mut stdout = std::io::stdout().lock();
+    if writeln!(stdout, "{request}")
+        .and_then(|_| stdout.flush())
+        .is_err()
+    {
+        return fail.into();
+    }
+    let mut line = String::new();
+    if std::io::stdin()
+        .lock()
+        .take(2 * 1024 * 1024 + 1)
+        .read_line(&mut line)
+        .is_err()
+        || !line.ends_with('\n')
+    {
+        return fail.into();
+    }
+    line
+}
+
 #[op2(fast)]
 fn op_entropy(#[buffer] bytes: &mut [u8]) -> bool {
     bytes.len() <= 65536 && getrandom::fill(bytes).is_ok()
@@ -36,18 +69,31 @@ fn op_result(state: &mut OpState, code: u32, #[string] line: String) {
 
 deno_core::extension!(
     guest,
-    ops = [op_kernel, op_request, op_args, op_entropy, op_result]
+    ops = [
+        op_kernel,
+        op_request,
+        op_args,
+        op_entropy,
+        op_result,
+        op_workspace
+    ]
 );
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let mut request = Vec::new();
-    std::io::stdin()
-        .take(2 * 1024 * 1024 + 1)
-        .read_to_end(&mut request)?;
+    let tree = std::env::args().nth(1).as_deref() == Some("--tree");
+    let mut input = std::io::stdin().lock().take(2 * 1024 * 1024 + 1);
+    if tree {
+        input.read_until(b'\n', &mut request)?;
+    } else {
+        input.read_to_end(&mut request)?;
+    }
+    drop(input);
     let main = ModuleSpecifier::parse("file:///guest/main.mjs")?;
     let loader = StaticModuleLoader::new([
         (main.clone(), include_str!("main.mjs")),
+        (main.join("tree.mjs")?, include_str!("tree.mjs")),
         (main.join("sdk.mjs")?, include_str!("sdk.mjs")),
         (
             main.join("core.mjs")?,
@@ -82,6 +128,7 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         ],
         ..Default::default()
     });
+    js.op_state().borrow_mut().put(tree);
     js.op_state().borrow_mut().put(request);
     js.execute_script("bootstrap.js", include_str!("bootstrap.js"))?;
     let id = js.load_main_es_module(&main).await?;
