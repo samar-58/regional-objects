@@ -25,8 +25,8 @@ fn op_request(state: &mut OpState) -> Vec<u8> {
 
 #[op2]
 #[serde]
-fn op_args() -> Vec<String> {
-    std::env::args().skip(1).collect()
+fn op_args(state: &mut OpState) -> Vec<String> {
+    state.take::<Vec<String>>()
 }
 
 // In tree mode stdin stays open for one bounded reply per filesystem call.
@@ -79,10 +79,19 @@ deno_core::extension!(
     ]
 );
 
+const BASELINE_FLAG: &str = "--wasm-baseline-only";
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
+    // Set process-wide V8 flags before creating the single isolate. This
+    // controls Wasm compilation independently of Unkernel's arm64 translator.
+    let mut args: Vec<_> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == BASELINE_FLAG) {
+        args.retain(|arg| arg != BASELINE_FLAG);
+        v8::V8::set_flags_from_string("--liftoff-only --max-semi-space-size=1 --optimize-for-size");
+    }
     let mut request = Vec::new();
-    let tree = std::env::args().nth(1).as_deref() == Some("--tree");
+    let tree = args.first().is_some_and(|arg| arg == "--tree");
     let mut input = std::io::stdin().lock().take(2 * 1024 * 1024 + 1);
     if tree {
         input.read_until(b'\n', &mut request)?;
@@ -128,6 +137,7 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         ],
         ..Default::default()
     });
+    js.op_state().borrow_mut().put(args);
     js.op_state().borrow_mut().put(tree);
     js.op_state().borrow_mut().put(request);
     js.execute_script("bootstrap.js", include_str!("bootstrap.js"))?;

@@ -29,7 +29,7 @@ python3 -B ops/demo/external_agent.py --embedded-v8 "$guest"
 
 The MCP client and JS test harness use Node. Run the MCP demo separately from `cargo test --workspace --all-features`. The demo rebuilds the default worker at the same path used by the process tests, which need the HTTP model feature.
 
-The worker needs only the built executable for the embedded guest. Point [the worker config](../../../crates/worker/README.md#offline-guest-and-external-agents) at a trusted read-only copy. The deployment digest covers the whole executable and the JIT setting. Drain outstanding claims before a rebuild or engine change. Requalify after SDK updates because the bundled chunk and its exports are private implementation details. Review the bundled Linux, SDK and V8 distribution obligations before shipping the binary.
+The worker needs only the built executable for the embedded guest. Point [the worker config](../../../crates/worker/README.md#offline-guest-and-external-agents) at a trusted read-only copy. The deployment digest covers the whole executable, the guest JIT setting and the Wasm compiler profile. Drain outstanding claims before a rebuild or engine change. Requalify after SDK updates because the bundled chunk and its exports are private implementation details. Review the bundled Linux, SDK and V8 distribution obligations before shipping the binary.
 
 ## Wasmtime compatibility
 
@@ -53,3 +53,24 @@ Run `python3 -B qualification/unkernel/engines.py --count 7` from the repository
 | 12,000 shell increments | Off | 1,259.4 ms | 1,299.8 ms | 150.2 MiB | 130.9 MiB |
 
 With JIT enabled, the embedded host cut median cold file-edit time by 24% and peak RSS by 10%. The arithmetic loop took about 3% longer. Keep JIT enabled for mixed workloads. Even with JIT disabled the embedded medians exceeded 128 MiB RSS. These small, single-process tests exclude worker discovery and durable publication. Measure concurrent workloads and repository-scale commands on the deployment OS before setting admission limits.
+
+## Mounted workspace memory
+
+Run `python3 -B qualification/unkernel/mounted_memory.py --count 5` on macOS with Python 3.11+ and the binaries built above. The [harness](../mounted_memory.py) imports a workspace and submits ordered calls through the HTTP owner and a single worker. It validates command output, completion and a single attempt for every call. Each guest is a fresh process. The worker and its artifact cache persist within each profile. File copies use `cp` followed by `cmp` against the source in the same mount.
+
+The default profile lets V8 promote hot Wasm functions to optimized code. The optional `--wasm-baseline-only` profile uses Liftoff throughout, sets `--optimize-for-size` and limits V8 semi-spaces to 1 MiB. Both profiles use the same 64 MiB Linux guest, arm64 JIT, 128 MiB V8 heap limit and worker deadlines. The V8 heap limit covers only part of process RSS. For the worker configuration use [these settings](../../../crates/worker/README.md#offline-guest-and-external-agents).
+
+The harness wraps the guest with macOS `/usr/bin/time -l` to capture peak RSS and wall time from launch through exit, including filesystem requests. Worker RSS is sampled separately with `ps` at roughly 50 ms intervals during each call. This can miss brief worker peaks. The elapsed times exclude discovery and final owner publication. The memory figures describe one concurrent guest on this machine. OS enforcement and concurrent admission limits require separate qualification.
+
+[Recorded run](../mounted-memory-results.json) on Apple silicon with a release guest and debug worker. Each cell is the median of five calls. The tiered profile ran first.
+
+| Mounted workload | Tiered peak RSS | Baseline peak RSS | Tiered time | Baseline time |
+| --- | ---: | ---: | ---: | ---: |
+| Sort 11 bytes into a file and read it | 167.02 MiB | 101.56 MiB | 390 ms | 390 ms |
+| Copy and compare 1 MiB | 178.00 MiB | 106.34 MiB | 650 ms | 690 ms |
+| Copy and compare 8 MiB | 196.83 MiB | 124.64 MiB | 2,400 ms | 2,660 ms |
+| 12,000 shell increments | 173.94 MiB | 105.06 MiB | 1,200 ms | 3,030 ms |
+
+The largest baseline guest reached 124.78 MiB across 20 calls. Sampled worker peaks were 89.27 MiB with tiered guests and 84.27 MiB with baseline guests. Worker RSS after the last command was 89.19 and 84.19 MiB respectively. A stopped guest releases its process memory while the worker retains its allocator and bounded artifact cache. The 128 MiB target applies to the guest process alone. Use tiered compilation for CPU-heavy commands and check deadlines before selecting the smaller profile.
+
+To exercise worker and owner loss under this profile, run `python3 -B ops/demo/guest_recovery.py --tree --wasm-baseline-only --embedded-v8 "$guest"` with the guest path set as above. Add `--backend log` for the three-replica owner.

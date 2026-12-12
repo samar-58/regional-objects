@@ -29,6 +29,8 @@ enum Engine {
     Embedded {
         embedded_v8: PathBuf,
         workspace_db: Option<PathBuf>,
+        #[serde(default)]
+        wasm_baseline_only: bool,
     },
 }
 
@@ -78,6 +80,7 @@ impl Config {
             Engine::Embedded {
                 embedded_v8,
                 workspace_db,
+                ..
             } => {
                 absolute(embedded_v8)?;
                 if workspace_db
@@ -130,7 +133,14 @@ impl Config {
         hash.update(b"regional-guest-shell-v1");
         hash.update([self.disable_jit as u8]);
         let (node, package_dir) = match &self.engine {
-            Engine::Embedded { embedded_v8, .. } => {
+            Engine::Embedded {
+                embedded_v8,
+                wasm_baseline_only,
+                ..
+            } => {
+                if *wasm_baseline_only {
+                    hash.update(b"wasm-baseline-only");
+                }
                 // This executable embeds the SDK, Wasm and shared runner modules.
                 hash_file(&mut hash, "embedded_v8", embedded_v8)?;
                 return Ok(format!("{:x}", hash.finalize()));
@@ -217,7 +227,17 @@ impl Shell {
         // A maximum-size UTF-8 workspace may expand sixfold under JSON escaping.
         const MAX_WIRE: u64 = 2 * 1024 * 1024;
         let mut cmd = match &self.config.engine {
-            Engine::Embedded { embedded_v8, .. } => Command::new(embedded_v8),
+            Engine::Embedded {
+                embedded_v8,
+                wasm_baseline_only,
+                ..
+            } => {
+                let mut cmd = Command::new(embedded_v8);
+                if *wasm_baseline_only {
+                    cmd.arg("--wasm-baseline-only");
+                }
+                cmd
+            }
             Engine::Node { node, package_dir } => {
                 let mut cmd = Command::new(node);
                 cmd.args([
@@ -477,6 +497,7 @@ mod tests {
             json!({"tenants":[],"node":"/node","package_dir":"/dir","embedded_v8":"/bin"}),
             json!({"tenants":[],"embedded_v8":"/bin","network":true}),
             json!({"tenants":[],"node":"/node","package_dir":"/dir","network":true}),
+            json!({"tenants":[],"node":"/node","package_dir":"/dir","wasm_baseline_only":true}),
         ] {
             assert!(serde_json::from_value::<Config>(config).is_err());
         }
@@ -486,6 +507,11 @@ mod tests {
         let config: Config =
             serde_json::from_value(json!({"tenants":["t"],"embedded_v8":path})).unwrap();
         let first = config.fingerprint().unwrap();
+        let baseline: Config = serde_json::from_value(json!({
+            "tenants":["t"],"embedded_v8":path,"wasm_baseline_only":true
+        }))
+        .unwrap();
+        assert_ne!(first, baseline.fingerprint().unwrap());
         fs::write(&path, "two").unwrap();
         assert_ne!(first, config.fingerprint().unwrap());
     }
