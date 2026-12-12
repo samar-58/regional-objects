@@ -157,6 +157,9 @@ pub enum Action {
     },
     Import {
         origin: Origin,
+        files: u64,
+        skipped_count: u64,
+        bytes: u64,
     },
     Checkpoint {
         name: String,
@@ -181,6 +184,7 @@ impl State {
         }
         let versions = self.versions.get_or_insert_with(Versions::default);
         self.format_floor = VERSIONS_STORAGE_VERSION;
+        let mut summary = None;
         let digest = match action {
             Action::Write {
                 path,
@@ -193,7 +197,13 @@ impl State {
                 }
                 digest
             }
-            Action::Import { origin } => {
+            Action::Import {
+                origin,
+                files,
+                skipped_count,
+                bytes,
+            } => {
+                summary = Some(json!({"files":files,"skipped_count":skipped_count,"bytes":bytes}));
                 bounded(&origin.repository, 256)?;
                 bounded(&origin.branch, 255)?;
                 if origin.commit.len() != 40
@@ -245,6 +255,10 @@ impl State {
             .checked_add(1)
             .ok_or("workspace generation exhausted")?;
         self.workspace = Some(Root { generation, digest });
-        Ok(json!({"accepted":true,"workspace":self.workspace}))
+        let mut reply = json!({"accepted":true,"workspace":self.workspace});
+        if let Some(report) = summary {
+            reply["import"] = report;
+        }
+        Ok(reply)
     }
 }

@@ -390,7 +390,8 @@ pub(super) async fn handle(
                 }
                 let mut reply = publish(
                     base,
-                    json!({"kind":"import","origin":{"repository":q.repository,"branch":q.branch,"commit":q.commit,"digest":digest}}),
+                    json!({"kind":"import","files":report.files,"skipped_count":report.skipped_count,
+                        "bytes":report.bytes,"origin":{"repository":q.repository,"branch":q.branch,"commit":q.commit,"digest":digest}}),
                 )?;
                 reply["import"] = json!(report);
                 Ok(result(reply))
