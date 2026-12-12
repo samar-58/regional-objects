@@ -5,6 +5,8 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 mod offline;
+mod tree;
+pub use tree::Root;
 
 const MAX_RUNS: usize = 32;
 const MAX_ARCHIVED_RUNS: usize = 4096;
@@ -32,7 +34,19 @@ pub enum Command {
     Claim {
         call_id: String,
     },
+    ImportTree {
+        inline_digest: String,
+        digest: String,
+    },
+    TreeResult {
+        call_id: String,
+        base: Root,
+        attempt: Option<u8>,
+        digest: String,
+        result: Value,
+    },
     OfflineClaim {
+        base: Option<Root>,
         call_id: String,
         previous_attempt: u8,
         image_digest: Option<String>,
@@ -468,6 +482,8 @@ struct State {
     runs: Vec<Run>,
     calls: Vec<Call>,
     files: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace: Option<Root>,
 }
 
 fn is_zero(count: &usize) -> bool {
@@ -668,6 +684,8 @@ impl State {
         let run_id = self.runs[r].run_id.clone();
         if self.runs[r].status != Active
             || self.calls[c].offline.is_some()
+            || (self.workspace.is_some()
+                && matches!(self.calls[c].kind.as_str(), "tool" | "sandbox"))
             || self.calls[c].status != Pending
             || !self.prior_calls_completed(c)
         {
@@ -882,12 +900,29 @@ impl State {
                 Ok(json!({"run_id":run_id,"status":self.runs[r].status}))
             }
             Command::Claim { call_id } => self.claim(call_id),
+            Command::ImportTree {
+                inline_digest,
+                digest,
+            } => self.import_tree(&inline_digest, digest),
+            Command::TreeResult {
+                call_id,
+                base,
+                attempt,
+                digest,
+                result,
+            } => self.finish_tree(tx, &call_id, base, attempt, digest, result),
             Command::OfflineClaim {
+                base,
                 call_id,
                 previous_attempt,
                 image_digest,
                 now,
-            } => self.claim_offline(tx, call_id, previous_attempt, image_digest, now),
+            } => {
+                if base != self.workspace {
+                    return Ok(json!({"claimed":false}));
+                }
+                self.claim_offline(tx, call_id, previous_attempt, image_digest, now)
+            }
             Command::OfflineExpire { call_id, attempt } => {
                 self.expire_offline(tx, &call_id, attempt)
             }
@@ -1123,6 +1158,7 @@ const ARCHIVE_STORAGE_VERSION: i64 = 5;
 const GITHUB_STORAGE_VERSION: i64 = 6;
 const WORKSPACE_TOOLS_STORAGE_VERSION: i64 = 7;
 const OFFLINE_STORAGE_VERSION: i64 = 8;
+const TREE_STORAGE_VERSION: i64 = 9;
 const INSPECT_VERSION: i64 = 1;
 
 fn load(tx: &Transaction) -> Result<State, String> {
@@ -1147,10 +1183,16 @@ fn load(tx: &Transaction) -> Result<State, String> {
             | ARCHIVE_STORAGE_VERSION
             | GITHUB_STORAGE_VERSION
             | WORKSPACE_TOOLS_STORAGE_VERSION
-            | OFFLINE_STORAGE_VERSION),
+            | OFFLINE_STORAGE_VERSION
+            | TREE_STORAGE_VERSION),
             body,
         )) => {
             let mut state: State = serde_json::from_str(&body).map_err(error)?;
+            if (version == TREE_STORAGE_VERSION) != state.workspace.is_some()
+                || state.workspace.is_some() && !state.files.is_empty()
+            {
+                return Err("invalid workspace format".into());
+            }
             if version >= GITHUB_STORAGE_VERSION {
                 state.format_floor = version;
             }

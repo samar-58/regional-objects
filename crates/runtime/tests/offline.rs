@@ -217,3 +217,92 @@ fn standalone_worker_only_delivers_agent_alarms() {
     assert_eq!(rt.ready_agents(135).unwrap(), [KEY]);
     assert_eq!(rt.tick(135).unwrap(), 1);
 }
+
+fn tree_import() -> Value {
+    json!({"op":"import_tree","inline_digest":regional_agent::workspace_digest(&Default::default()),"digest":"a".repeat(64)})
+}
+
+#[test]
+fn tree_publication_requires_the_current_generation_call_and_attempt() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("tree");
+    let rt = common::worker(&db);
+    let base = apply(&rt, "import", tree_import())["workspace"].clone();
+    assert_eq!(base, json!({"generation":0,"digest":"a".repeat(64)}));
+    assert_eq!(apply(&rt, "duplicate", tree_import())["accepted"], false);
+    apply(
+        &rt,
+        "start",
+        json!({"op":"run_tools","run_id":"r","tools":[
+        {"op":"exec","command":"touch x"},{"op":"read_file","path":"x"},
+        {"op":"write_file","path":"x","content":"new"}]}),
+    );
+    let mut first = claim(0);
+    assert_eq!(apply(&rt, "no-base", first.clone())["claimed"], false);
+    first["base"] = base.clone();
+    assert_eq!(apply(&rt, "pin", first)["offline"]["base"], base);
+    assert!(rt.send(KEY, "legacy", finish(1)).is_err());
+    let mut result = json!({"op":"tree_result","call_id":"r:1","attempt":1,"base":base,
+        "digest":"b".repeat(64),"result":{"exit_code":1,"text":"changed"}});
+    assert_eq!(rt.tick(135).unwrap(), 1);
+    let mut next = claim(1);
+    next["base"] = base;
+    assert_eq!(apply(&rt, "retry", next)["claimed"], true);
+    assert_eq!(apply(&rt, "late", result.clone())["accepted"], false);
+    result["attempt"] = json!(2);
+    let reply = apply(&rt, "publish", result.clone());
+    assert_eq!(reply["workspace"]["generation"], 1);
+    assert_eq!(
+        rt.wake_state(KEY).unwrap().unwrap()["next_alarm"],
+        Value::Null
+    );
+    drop(rt);
+    let rt = common::worker(&db);
+    assert_eq!(apply(&rt, "publish", result), reply);
+    let state = rt.inspect(KEY).unwrap().unwrap();
+    assert_eq!(state["files"], json!({}));
+    assert_eq!(state["workspace"], reply["workspace"]);
+    assert_eq!(state["calls"][0]["result"]["exit_code"], 1);
+    assert_eq!(
+        apply(&rt, "inline", json!({"op":"claim","call_id":"r:2"}))["claimed"],
+        false
+    );
+    let mut tool = json!({"op":"tree_result","call_id":"r:2","base":state["workspace"],
+        "digest":"c".repeat(64),"result":{"ok":true,"content":"old"}});
+    assert!(rt.send(KEY, "mutating-read", tool.clone()).is_err());
+    tool["digest"] = json!("b".repeat(64));
+    assert_eq!(
+        apply(&rt, "read", tool.clone())["workspace"]["generation"],
+        2
+    );
+    tool["call_id"] = json!("r:3");
+    assert_eq!(
+        apply(&rt, "same-root-stale-generation", tool.clone())["accepted"],
+        false
+    );
+    tool["base"]["generation"] = json!(2);
+    apply(&rt, "cancel", json!({"op":"cancel","run_id":"r"}));
+    assert_eq!(apply(&rt, "cancelled", tool)["accepted"], false);
+}
+
+#[test]
+fn import_requires_idle_and_matching_inline_files() {
+    let dir = tempdir().unwrap();
+    let rt = common::worker(&dir.path().join("tree"));
+    apply(
+        &rt,
+        "start",
+        json!({"op":"run_tools","run_id":"r","tools":[
+        {"op":"write_file","path":"x","content":"before"}]}),
+    );
+    assert_eq!(apply(&rt, "busy", tree_import())["accepted"], false);
+    apply(&rt, "write", json!({"op":"claim","call_id":"r:1"}));
+    assert_eq!(apply(&rt, "stale", tree_import())["accepted"], false);
+    assert_eq!(rt.inspect(KEY).unwrap().unwrap()["files"]["x"], "before");
+    let mut cmd = tree_import();
+    cmd["inline_digest"] = json!(regional_agent::workspace_digest(
+        &[("x".to_string(), "before".to_string())].into()
+    ));
+    assert_eq!(apply(&rt, "migrate", cmd)["accepted"], true);
+    assert_eq!(rt.inspect(KEY).unwrap().unwrap()["files"], json!({}));
+}

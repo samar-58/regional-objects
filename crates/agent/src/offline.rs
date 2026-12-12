@@ -8,7 +8,9 @@ const MAX_ATTEMPTS: u8 = 2;
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Attempt {
-    attempt: u8,
+    pub(super) attempt: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) base: Option<Root>,
     image_digest: String,
     base_digest: String,
     expires_at: i64,
@@ -21,7 +23,7 @@ fn alarm_name(id: &str, attempt: u8) -> String {
     format!("{hash:x}")
 }
 
-fn disarm(tx: &Transaction, call: &Call) -> Result<(), String> {
+pub(super) fn disarm(tx: &Transaction, call: &Call) -> Result<(), String> {
     if let Some(pin) = &call.offline {
         tx.execute(
             "DELETE FROM rt_alarms WHERE name=?1",
@@ -122,9 +124,15 @@ impl State {
         {
             return Ok(json!({"claimed":false}));
         }
-        let base_digest = workspace_digest(&self.files);
+        let base_digest = self
+            .workspace
+            .as_ref()
+            .map_or_else(|| workspace_digest(&self.files), |r| r.digest.clone());
         if let Some(pin) = &call.offline {
-            if image.as_ref() != Some(&pin.image_digest) || pin.base_digest != base_digest {
+            if image.as_ref() != Some(&pin.image_digest)
+                || pin.base_digest != base_digest
+                || pin.base != self.workspace
+            {
                 self.fail_recovery(
                     tx,
                     r,
@@ -144,6 +152,7 @@ impl State {
         let attempt = previous + 1;
         let expires_at = now + LEASE_SECONDS;
         let pin = Attempt {
+            base: self.workspace.clone(),
             attempt,
             image_digest,
             base_digest,
@@ -200,6 +209,9 @@ impl State {
         let call = &self.calls[c];
         if call.kind != "sandbox" || call.execution.is_some() {
             return Err("expected a local workspace execution".into());
+        }
+        if self.workspace.is_some() {
+            return Err("inline patches disabled on tree workspaces".into());
         }
         // Absence on both sides preserves the legacy, non-retryable protocol.
         if self.runs[r].status != Active
