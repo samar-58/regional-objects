@@ -1,12 +1,51 @@
 //! Append-only object-scoped artifacts. Only trusted workers open the database.
 use super::*;
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
-use std::{fs, io::Read, path::Path, time::Duration};
+use std::{
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+type CacheKey = (String, Kind, String);
+
+#[derive(Default)]
+struct Entries {
+    bytes: usize,
+    items: hashlink::LinkedHashMap<CacheKey, Arc<[u8]>>,
+}
+
+/// One bounded cache per worker deployment. Only verified, committed bytes
+/// enter it. Mutable inodes and authorization decisions stay outside it.
+#[derive(Clone)]
+pub struct ArtifactCache {
+    path: PathBuf,
+    entries: Arc<Mutex<Entries>>,
+}
+
+impl ArtifactCache {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            entries: Arc::default(),
+        }
+    }
+
+    pub fn open(&self, scope: &str) -> Result<Store> {
+        let mut store = Store::open(&self.path, scope)?;
+        store.cache = Some(self.entries.clone());
+        Ok(store)
+    }
+}
 
 pub struct Store {
     db: Connection,
     scope: String,
+    layers: Option<String>,
+    cache: Option<Arc<Mutex<Entries>>>,
 }
 
 fn digest(kind: Kind, data: &[u8]) -> String {
@@ -38,17 +77,64 @@ impl Store {
         Ok(Self {
             db,
             scope: scope.into(),
+            cache: None,
+            layers: scope
+                .strip_prefix("agent/")
+                .and_then(|key| key.split_once('/'))
+                .map(|(tenant, _)| format!("layer/{tenant}")),
         })
     }
 
-    pub(super) fn get(&self, kind: Kind, id: &str) -> Result<Vec<u8>> {
-        let data:Vec<u8> = self.db.query_row(
-            "SELECT body FROM workspace_artifacts WHERE scope=?1 AND digest=?2 AND length(body)<=?3",
-            params![self.scope,id,MAX_FILE as i64],|r|r.get(0)).map_err(io)?;
-        if digest(kind, &data) != id {
+    /// Only the operator can populate a tenant's immutable dependency pool.
+    pub fn open_layers(path: &Path, tenant: &str) -> Result<Self> {
+        check_name(tenant)?;
+        Self::open(path, &format!("layer/{tenant}"))
+    }
+
+    fn fetch(&self, scope: &str, kind: Kind, id: &str) -> Result<Option<Vec<u8>>> {
+        let data: Option<Vec<u8>> = self
+            .db
+            .query_row(
+                "SELECT CASE WHEN length(body)<=?3 THEN body END
+             FROM workspace_artifacts WHERE scope=?1 AND digest=?2",
+                params![scope, id, MAX_FILE as i64],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(io)?;
+        if data.as_ref().is_some_and(|bytes| digest(kind, bytes) != id) {
             return Err("EIO");
         }
         Ok(data)
+    }
+
+    pub(super) fn get(&self, kind: Kind, id: &str, stats: &mut Stats) -> Result<Vec<u8>> {
+        for scope in std::iter::once(&self.scope).chain(self.layers.iter()) {
+            let key = (scope.clone(), kind, id.to_owned());
+            if let Some(cache) = &self.cache {
+                let hit = cache.lock().map_err(io)?.items.to_back(&key).cloned();
+                if let Some(bytes) = hit {
+                    stats.cache_hits += 1;
+                    return Ok(bytes.to_vec());
+                }
+            }
+            if let Some(bytes) = self.fetch(scope, kind, id)? {
+                if let Some(cache) = &self.cache {
+                    let value: Arc<[u8]> = bytes.as_slice().into();
+                    let mut cache = cache.lock().map_err(io)?;
+                    if !cache.items.contains_key(&key) {
+                        cache.bytes += bytes.len();
+                        cache.items.insert(key, value);
+                        while cache.bytes > 16 << 20 || cache.items.len() > 4096 {
+                            let (_, old) = cache.items.pop_front().unwrap();
+                            cache.bytes -= old.len();
+                        }
+                    }
+                }
+                return Ok(bytes);
+            }
+        }
+        Err("EIO")
     }
 
     // Caller holds a short transaction during staging only. On a dedup hit,
@@ -67,7 +153,7 @@ impl Store {
             .map_err(io)?
             == 0
         {
-            if self.get(kind, &id)? != data {
+            if self.fetch(&self.scope, kind, &id)?.as_deref() != Some(data) {
                 return Err("EIO");
             }
         } else {
@@ -99,12 +185,42 @@ impl Store {
 
     /// Import a trusted, quiescent checkout. Never follow symlinks.
     pub fn import(&self, dir: &Path) -> Result<(String, Stats)> {
+        self.import_with_layers(dir, &[])
+    }
+
+    /// Attach verified tenant manifests directly to the new root. Every
+    /// subsequent write, including edits below a mount, uses the agent scope.
+    pub fn import_with_layers(
+        &self,
+        dir: &Path,
+        layers: &[(&str, &str)],
+    ) -> Result<(String, Stats)> {
         if !dir.symlink_metadata().map_err(io)?.is_dir() {
             return Err("ENOTDIR");
         }
         let mut stats = Stats::default();
         let mut count = 0;
-        let root = self.stage(|| self.walk(dir, 0, &mut count, &mut stats))?;
+        let mut mounts = BTreeMap::new();
+        for &(name, id) in layers {
+            check_name(name)?;
+            if mounts.contains_key(name) || mounts.len() >= MAX_CHILDREN {
+                return Err("EINVAL");
+            }
+            let scope = self.layers.as_deref().ok_or("EINVAL")?;
+            let bytes = self.fetch(scope, Kind::Dir, id)?.ok_or("EIO")?;
+            let entries = serde_json::from_slice(&bytes).map_err(io)?;
+            stats.manifests_read += 1;
+            mounts.insert(
+                name.to_owned(),
+                Entry {
+                    kind: Kind::Dir,
+                    id: id.to_owned(),
+                    mode: 0o755,
+                    size: span(&entries),
+                },
+            );
+        }
+        let root = self.stage(|| self.walk(dir, 0, &mut count, &mut stats, mounts))?;
         Ok((root.id, stats))
     }
 
@@ -114,12 +230,15 @@ impl Store {
         prefix: usize,
         count: &mut usize,
         stats: &mut Stats,
+        mut entries: BTreeMap<String, Entry>,
     ) -> Result<Entry> {
-        let mut entries = BTreeMap::new();
         for item in fs::read_dir(dir).map_err(io)? {
             let item = item.map_err(io)?;
             let name = item.file_name().into_string().map_err(io)?;
             check_name(&name)?;
+            if entries.contains_key(&name) {
+                return Err("EEXIST");
+            }
             *count += 1;
             if *count > MAX_NODES || entries.len() >= MAX_CHILDREN {
                 return Err("ENOSPC");
@@ -130,7 +249,13 @@ impl Store {
             let path = item.path();
             let meta = path.symlink_metadata().map_err(io)?;
             let entry = if meta.is_dir() {
-                let mut sub = self.walk(&path, prefix + name.len() + 1, count, stats)?;
+                let mut sub = self.walk(
+                    &path,
+                    prefix + name.len() + 1,
+                    count,
+                    stats,
+                    BTreeMap::new(),
+                )?;
                 sub.mode = mode(&meta);
                 sub
             } else if meta.is_file() {

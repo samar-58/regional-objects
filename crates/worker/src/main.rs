@@ -269,19 +269,23 @@ fn run() -> Result<()> {
     let runtime_config = RuntimeConfig::from_env()?;
     let db = PathBuf::from(env::var_os("REGIONAL_DB").unwrap_or_else(|| "authority.sqlite".into()));
     let args: Vec<_> = env::args().skip(1).collect();
-    if args.first().is_some_and(|op| op == "import-workspace") {
-        let [_, key, source @ ..] = args.as_slice() else {
-            return Err("expected agent/TENANT/NAME [DIR]".into());
-        };
-        if source.len() > 1 {
-            return Err("expected at most one source directory".into());
+    if let [op, tenant, source] = args.as_slice() {
+        if op == "import-layer" {
+            let cfg =
+                guest::Config::load(service()?.as_ref())?.ok_or("missing guest configuration")?;
+            return tree::import_layer(&cfg, tenant, std::path::Path::new(source));
         }
-        let cfg = guest::Config::load(service()?.as_ref())?.ok_or("missing guest configuration")?;
-        let mut object = Object {
-            runtime: runtime_config.open(&db)?,
-            key: key.clone(),
-        };
-        return tree::import(&mut object, &cfg, source.first().map(std::path::Path::new));
+    }
+    if let [op, key, rest @ ..] = args.as_slice() {
+        if op == "import-workspace" {
+            let cfg =
+                guest::Config::load(service()?.as_ref())?.ok_or("missing guest configuration")?;
+            let mut object = Object {
+                runtime: runtime_config.open(&db)?,
+                key: key.clone(),
+            };
+            return tree::import(&mut object, &cfg, rest);
+        }
     }
     if let [op, key, call] = args.as_slice() {
         if op != "recover-github-pr" {
@@ -313,7 +317,7 @@ fn run() -> Result<()> {
     }
     if !args.is_empty() {
         return Err(
-            "usage: regional-worker [import-workspace agent/TENANT/NAME [DIR] | mark-unknown agent/TENANT/NAME CALL_ID ACTOR REASON | recover-github-pr agent/TENANT/NAME CALL_ID]".into(),
+            "usage: regional-worker [import-layer TENANT DIR | import-workspace agent/TENANT/NAME [DIR [--layer NAME DIGEST]...] | mark-unknown agent/TENANT/NAME CALL_ID ACTOR REASON | recover-github-pr agent/TENANT/NAME CALL_ID]".into(),
         );
     }
     let stop = Arc::new(AtomicBool::new(false));

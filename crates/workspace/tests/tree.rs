@@ -89,3 +89,51 @@ fn handles_survive_rename_and_unlink_and_never_escape_the_tree() {
     assert!(rpc(json!({"op":"fsetattr","ino":ino,"attr":{"size":1000000000}})).is_err());
     assert!(tree.list_files(16).unwrap().is_empty());
 }
+
+#[test]
+fn shared_layers_are_tenant_scoped_and_edits_survive_cache_eviction() {
+    let temp = tempdir().unwrap();
+    let db = temp.path().join("artifacts");
+    let library = temp.path().join("library");
+    let project = temp.path().join("project");
+    std::fs::create_dir(&library).unwrap();
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(library.join("version"), b"shared").unwrap();
+    let (layer, _) = Store::open_layers(&db, "acme")
+        .unwrap()
+        .import(&library)
+        .unwrap();
+    let mounts = [("vendor", layer.as_str())];
+    let cache = regional_workspace::ArtifactCache::new(db.clone());
+    let issuer = cache.open("agent/acme/a").unwrap();
+    let other = cache.open("agent/other/a").unwrap();
+    let (root, stats) = issuer.import_with_layers(&project, &mounts).unwrap();
+    assert_eq!(stats.new_objects, 1);
+    let mut first = Tree::open(issuer, &root).unwrap();
+    assert_eq!(first.read_file("vendor/version").unwrap(), b"shared");
+    first.write_file("vendor/version", b"private").unwrap();
+    let (next, stats) = first.finish().unwrap();
+    assert_eq!(stats.new_objects, 3);
+
+    let peer = cache.open("agent/acme/b").unwrap();
+    assert!(Tree::open(cache.open("agent/acme/b").unwrap(), &next).is_err());
+    let (peer_root, _) = peer.import_with_layers(&project, &mounts).unwrap();
+    assert_eq!(root, peer_root);
+    let mut second = Tree::open(peer, &peer_root).unwrap();
+    assert_eq!(second.read_file("vendor/version").unwrap(), b"shared");
+    assert_eq!(second.stats().cache_hits, 2);
+    assert!(other.import_with_layers(&project, &mounts).is_err());
+    assert!(Tree::open(other, &layer).is_err());
+    std::fs::create_dir(project.join("vendor")).unwrap();
+    assert_eq!(
+        cache
+            .open("agent/acme/c")
+            .unwrap()
+            .import_with_layers(&project, &mounts)
+            .unwrap_err(),
+        "EEXIST"
+    );
+    drop(cache);
+    let mut cold = Tree::open(Store::open(&db, "agent/acme/a").unwrap(), &next).unwrap();
+    assert_eq!(cold.read_file("vendor/version").unwrap(), b"private");
+}

@@ -4,7 +4,7 @@ mod bridge;
 mod store;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-pub use store::Store;
+pub use store::{ArtifactCache, Store};
 
 pub type Result<T> = std::result::Result<T, &'static str>;
 const MAX_FILE: usize = 8 << 20;
@@ -19,6 +19,7 @@ fn io<T>(_: T) -> &'static str {
 
 #[derive(Default, Debug, Serialize, Clone)]
 pub struct Stats {
+    pub cache_hits: usize,
     pub manifests_read: usize,
     pub blobs_read: usize,
     pub bytes_read: usize,
@@ -26,7 +27,7 @@ pub struct Stats {
     pub new_objects: usize,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[serde(rename_all = "lowercase")]
 enum Kind {
     Dir,
@@ -159,7 +160,7 @@ impl Tree {
             return Err("ENOTDIR");
         }
         if node.children.is_none() {
-            let bytes = self.store.get(Kind::Dir, &node.entry.id)?;
+            let bytes = self.store.get(Kind::Dir, &node.entry.id, &mut self.stats)?;
             let entries: BTreeMap<String, Entry> = serde_json::from_slice(&bytes).map_err(io)?;
             if entries.len() > MAX_CHILDREN || (i != 0 && span(&entries) != node.entry.size) {
                 return Err("EIO");
@@ -268,7 +269,7 @@ impl Tree {
             if self.resident + n.entry.size > MAX_RESIDENT {
                 return Err("ENOSPC");
             }
-            let data = self.store.get(Kind::File, &n.entry.id)?;
+            let data = self.store.get(Kind::File, &n.entry.id, &mut self.stats)?;
             if data.len() != n.entry.size {
                 return Err("EIO");
             }
@@ -408,6 +409,10 @@ impl Tree {
         Ok((e, changed))
     }
     pub fn finish(self) -> Result<(String, Stats)> {
+        // A pure read needs neither a writer lock nor a manifest rebuild.
+        if !self.nodes.iter().any(|node| node.dirty) {
+            return Ok((self.nodes[0].entry.id.clone(), self.stats));
+        }
         let mut stats = self.stats.clone();
         let root = self.store.stage(|| self.flush(0, 0, &mut stats))?;
         Ok((root.0.id, stats))

@@ -1,7 +1,7 @@
 //! Tenant-scoped, offline workspace shells. Only the trusted runner sees this protocol.
 use agent_driver::{Result, ShellResult, TreeResult, WorkspaceShell};
 use regional_sandbox::Daytona;
-use regional_workspace::{Store, Tree};
+use regional_workspace::{ArtifactCache, Tree};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -41,6 +41,8 @@ pub struct Config {
     disable_jit: bool,
     #[serde(skip)]
     image_digest: String,
+    #[serde(skip)]
+    cache: Option<ArtifactCache>,
 }
 
 impl Config {
@@ -99,6 +101,9 @@ impl Config {
                 return Err("choose one exec backend per tenant".into());
             }
         }
+        config.cache = config
+            .database()
+            .map(|path| ArtifactCache::new(path.to_owned()));
         config.image_digest = config
             .fingerprint()
             .map_err(|e| format!("offline guest deployment: {e}"))?;
@@ -321,9 +326,10 @@ impl WorkspaceShell for Shell {
         digest: &str,
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<TreeResult> {
-        let path = self
+        let cache = self
             .config
-            .database()
+            .cache
+            .as_ref()
             .ok_or("tree workspace not configured")?;
         let tool: regional_agent::Tool =
             serde_json::from_value(tool.clone()).map_err(|_| "invalid workspace tool")?;
@@ -336,7 +342,7 @@ impl WorkspaceShell for Shell {
                 json!({"ok":false,"error":reason})
             },
         };
-        let mut tree = match Store::open(path, &self.key).and_then(|s| Tree::open(s, digest)) {
+        let mut tree = match cache.open(&self.key).and_then(|s| Tree::open(s, digest)) {
             Ok(tree) => tree,
             Err(_) => return Ok(failed("workspace unavailable or corrupt")),
         };
@@ -508,6 +514,7 @@ mod tests {
                 tenants: HashSet::new(),
                 disable_jit: false,
                 image_digest: String::new(),
+                cache: None,
             }
         };
         let a = tempfile::tempdir().unwrap();

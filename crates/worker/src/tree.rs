@@ -11,11 +11,37 @@ use std::{
     path::Path,
 };
 
-pub(super) fn import(
-    object: &mut Object,
-    config: &guest::Config,
-    source: Option<&Path>,
-) -> Result<()> {
+fn check_source(path: &Path, source: &Path) -> Result<()> {
+    let source = source.canonicalize().map_err(|e| e.to_string())?;
+    let database = if path.exists() {
+        path.canonicalize().map_err(|e| e.to_string())?
+    } else {
+        path.parent()
+            .ok_or("missing database directory")?
+            .canonicalize()
+            .map_err(|e| e.to_string())?
+            .join(path.file_name().ok_or("missing database name")?)
+    };
+    if database.starts_with(source) {
+        return Err("artifact database must be outside import directory".into());
+    }
+    Ok(())
+}
+
+pub(super) fn import_layer(config: &guest::Config, tenant: &str, source: &Path) -> Result<()> {
+    if !config.tenants.contains(tenant) {
+        return Err("layer import requires a guest grant for this tenant".into());
+    }
+    let path = config
+        .database()
+        .ok_or("embedded_v8 and workspace_db required")?;
+    check_source(path, source)?;
+    let (digest, stats) = Store::open_layers(path, tenant)?.import(source)?;
+    println!("{}", json!({"digest":digest,"artifacts":stats}));
+    Ok(())
+}
+
+pub(super) fn import(object: &mut Object, config: &guest::Config, args: &[String]) -> Result<()> {
     let key = ObjectKey::parse(&object.key).map_err(|e| e.to_string())?;
     if key.kind() != "agent" || !config.tenants.contains(key.tenant()) {
         return Err("workspace import requires a guest grant for this agent".into());
@@ -33,21 +59,24 @@ pub(super) fn import(
     let files: BTreeMap<String, String> =
         serde_json::from_value(state["files"].clone()).map_err(|_| "invalid inline workspace")?;
     let inline_digest = regional_agent::workspace_digest(&files);
-    let store = Store::open(path, &object.key)?;
-    let (digest, stats) = if let Some(source) = source {
+    let (digest, stats) = if let Some((source, flags)) = args.split_first() {
         if !files.is_empty() {
             return Err("directory import requires an empty inline workspace".into());
         }
-        if path
-            .canonicalize()
-            .map_err(|e| e.to_string())?
-            .starts_with(source.canonicalize().map_err(|e| e.to_string())?)
-        {
-            return Err("artifact database must be outside import directory".into());
+        let source = Path::new(source);
+        check_source(path, source)?;
+        let mut layers = Vec::new();
+        for flag in flags.chunks(3) {
+            match flag {
+                [op, name, digest] if op == "--layer" => {
+                    layers.push((name.as_str(), digest.as_str()))
+                }
+                _ => return Err("expected --layer NAME DIGEST after source directory".into()),
+            }
         }
-        store.import(source)?
+        Store::open(path, &object.key)?.import_with_layers(source, &layers)?
     } else {
-        let mut tree = Tree::empty(store);
+        let mut tree = Tree::empty(Store::open(path, &object.key)?);
         for (name, content) in files {
             tree.write_file(&name, content.as_bytes())?;
         }
