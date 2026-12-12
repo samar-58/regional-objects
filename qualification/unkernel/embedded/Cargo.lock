@@ -1285,6 +1285,7 @@ dependencies = [
  "deno_web",
  "deno_webidl",
  "getrandom 0.3.4",
+ "libc",
  "tokio",
 ]
 

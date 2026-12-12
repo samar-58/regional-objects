@@ -4,6 +4,8 @@ mod backend;
 mod effects;
 mod github;
 mod guest;
+#[cfg(target_os = "linux")]
+mod linux;
 mod runtime;
 mod schedule;
 #[cfg(test)]

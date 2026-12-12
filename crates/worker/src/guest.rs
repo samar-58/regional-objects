@@ -33,6 +33,8 @@ enum Engine {
         #[serde(default)]
         wasm_baseline_only: bool,
         macos_isolation: Option<MacIsolation>,
+        #[cfg(target_os = "linux")]
+        linux_isolation: Option<LinuxIsolation>,
     },
 }
 
@@ -40,6 +42,16 @@ enum Engine {
 #[serde(deny_unknown_fields)]
 struct MacIsolation {
     rss_limit_mib: NonZeroU32,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LinuxIsolation {
+    pub cgroup_root: PathBuf,
+    pub memory_mib: NonZeroU32,
+    pub pids_max: NonZeroU32,
+    pub cpu_percent: NonZeroU32,
 }
 
 #[derive(Clone, Deserialize)]
@@ -89,11 +101,17 @@ impl Config {
                 embedded_v8,
                 workspace_db,
                 macos_isolation,
+                #[cfg(target_os = "linux")]
+                linux_isolation,
                 ..
             } => {
                 absolute(embedded_v8)?;
                 if macos_isolation.is_some() && !cfg!(target_os = "macos") {
                     return Err("macos_isolation requires macOS".into());
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(policy) = linux_isolation {
+                    crate::linux::validate(policy).map_err(|e| format!("linux_isolation: {e}"))?;
                 }
                 if workspace_db
                     .as_ref()
@@ -149,6 +167,8 @@ impl Config {
                 embedded_v8,
                 wasm_baseline_only,
                 macos_isolation,
+                #[cfg(target_os = "linux")]
+                linux_isolation,
                 ..
             } => {
                 if *wasm_baseline_only {
@@ -157,6 +177,13 @@ impl Config {
                 if let Some(policy) = macos_isolation {
                     hash.update(b"macos-pure-computation-v1");
                     hash.update(policy.rss_limit_mib.get().to_le_bytes());
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(policy) = linux_isolation {
+                    hash.update(b"linux-seccomp-cgroup-v1");
+                    hash.update(policy.memory_mib.get().to_le_bytes());
+                    hash.update(policy.pids_max.get().to_le_bytes());
+                    hash.update(policy.cpu_percent.get().to_le_bytes());
                 }
                 // This executable embeds the SDK, Wasm and shared runner modules.
                 hash_file(&mut hash, "embedded_v8", embedded_v8)?;
@@ -299,15 +326,26 @@ impl Shell {
     ) -> std::result::Result<Output, GuestError> {
         // A maximum-size UTF-8 workspace may expand sixfold under JSON escaping.
         const MAX_WIRE: u64 = 2 * 1024 * 1024;
+        #[cfg(target_os = "linux")]
+        let mut group = None;
         let mut rss_limit = None;
         let mut cmd = match &self.config.engine {
             Engine::Embedded {
                 embedded_v8,
                 wasm_baseline_only,
                 macos_isolation,
+                #[cfg(target_os = "linux")]
+                linux_isolation,
                 ..
             } => {
                 let mut cmd = Command::new(embedded_v8);
+                #[cfg(target_os = "linux")]
+                if let Some(policy) = linux_isolation {
+                    group = Some(crate::linux::Group::reserve(policy, &mut cmd).map_err(|e| {
+                        eprintln!("guest isolation setup failed: {e}");
+                        GuestError::Invalid("Linux guest isolation unavailable")
+                    })?);
+                }
                 if let Some(policy) = macos_isolation {
                     cmd.arg("--macos-sandbox");
                     rss_limit = Some(u64::from(policy.rss_limit_mib.get()) << 20);
@@ -379,6 +417,15 @@ impl Shell {
                     let _ = child.kill();
                     let _ = child.wait();
                 })?;
+            #[cfg(target_os = "linux")]
+            if let Some(group) = group {
+                if let Some(reason) = group
+                    .check()
+                    .map_err(|_| "guest cgroup accounting unavailable")?
+                {
+                    return Err(reason.into());
+                }
+            }
             // Shell exit codes travel inside successful JSON replies. Only the
             // runner's documented rejections may finish an attempt without one.
             match status.code() {
@@ -561,6 +608,8 @@ mod tests {
             json!({"tenants":[],"node":"/node"}),
             json!({"tenants":[],"embedded_v8":"/bin","macos_isolation":{"rss_limit_mib":0}}),
             json!({"tenants":[],"node":"/node","package_dir":"/dir","macos_isolation":{"rss_limit_mib":128}}),
+            json!({"tenants":[],"embedded_v8":"/bin","linux_isolation":{"cgroup_root":"/cg","memory_mib":0,"pids_max":32,"cpu_percent":100}}),
+            json!({"tenants":[],"node":"/node","package_dir":"/dir","linux_isolation":{"cgroup_root":"/cg","memory_mib":128,"pids_max":32,"cpu_percent":100}}),
             json!({"tenants":[],"node":"/node","package_dir":"/dir","embedded_v8":"/bin"}),
             json!({"tenants":[],"embedded_v8":"/bin","network":true}),
             json!({"tenants":[],"node":"/node","package_dir":"/dir","network":true}),
@@ -590,6 +639,44 @@ mod tests {
         assert_ne!(isolated(128), isolated(160));
         fs::write(&path, "two").unwrap();
         assert_ne!(first, config.fingerprint().unwrap());
+    }
+
+    #[test]
+    fn linux_policy_requires_cgroup_v2_and_pins_limits() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("embedded");
+        fs::write(&path, "one").unwrap();
+        let settings = json!({
+            "tenants":["t"], "embedded_v8":path,
+            "linux_isolation":{"cgroup_root":temp.path(),"memory_mib":128,"pids_max":32,"cpu_percent":100}
+        });
+        #[cfg(not(target_os = "linux"))]
+        assert!(serde_json::from_value::<Config>(settings).is_err());
+        #[cfg(target_os = "linux")]
+        {
+            let config: Config = serde_json::from_value(settings.clone()).unwrap();
+            let Engine::Embedded {
+                linux_isolation: Some(policy),
+                ..
+            } = &config.engine
+            else {
+                panic!("policy was ignored")
+            };
+            assert!(crate::linux::validate(policy).is_err());
+            let pin = config.fingerprint().unwrap();
+            let fingerprint = |field: &str, value: Value| {
+                let mut changed = settings.clone();
+                changed["linux_isolation"][field] = value;
+                serde_json::from_value::<Config>(changed)
+                    .unwrap()
+                    .fingerprint()
+                    .unwrap()
+            };
+            assert_eq!(pin, fingerprint("cgroup_root", json!("/other")));
+            for key in ["memory_mib", "pids_max", "cpu_percent"] {
+                assert_ne!(pin, fingerprint(key, json!(64)));
+            }
+        }
     }
 
     #[test]

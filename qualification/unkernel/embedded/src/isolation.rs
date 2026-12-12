@@ -35,7 +35,23 @@ pub fn enter() -> std::io::Result<()> {
     ))
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub use crate::linux::enter as enter_linux;
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+)))]
+pub fn enter_linux() -> std::io::Result<()> {
+    Err(std::io::Error::other(
+        "Linux sandbox unavailable on this host",
+    ))
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use std::{
         fs::{self, OpenOptions},
@@ -78,7 +94,30 @@ mod tests {
         TcpStream::connect(endpoint).unwrap();
         assert!(Command::new("/usr/bin/true").status().unwrap().success());
 
+        // A worker thread created before activation must also be restricted.
+        #[cfg(target_os = "linux")]
+        let (trigger, other) = {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                rx.recv().unwrap();
+                denied(fs::File::open("/etc/hosts"));
+            });
+            (tx, thread)
+        };
+        #[cfg(target_os = "macos")]
         super::enter().unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            super::enter_linux().unwrap();
+            trigger.send(()).unwrap();
+            other.join().unwrap();
+            // Only anonymous VMA naming is allowed through prctl.
+            assert_eq!(
+                unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) },
+                -1
+            );
+            denied::<()>(Err(std::io::Error::last_os_error()));
+        }
         denied(fs::File::open("/etc/hosts"));
         denied(OpenOptions::new().write(true).create_new(true).open(&path));
         denied(TcpStream::connect(endpoint));

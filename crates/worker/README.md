@@ -88,6 +88,33 @@ The worker polls the child’s resident size about every 20 ms. A sample above b
 
 Apple has deprecated this sandbox API. Treat this as a local development option. See the [isolation drill](../../qualification/unkernel/embedded/README.md#macos-isolation-and-concurrency) for tested operations and deployment limits.
 
+### Linux guest isolation
+
+For an embedded worker on Linux, set `linux_isolation` in the file named by `REGIONAL_GUEST_CONFIG`. The following example budgets one CPU and 128 MiB per command.
+
+```json
+{
+  "embedded_v8": "/opt/regional/bin/regional-embedded-guest",
+  "workspace_db": "/var/lib/regional/artifacts.sqlite",
+  "tenants": ["demo"],
+  "wasm_baseline_only": true,
+  "linux_isolation": {
+    "cgroup_root": "/sys/fs/cgroup/regional",
+    "memory_mib": 128,
+    "pids_max": 32,
+    "cpu_percent": 100
+  }
+}
+```
+
+Use a dedicated [cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html) subtree delegated to the unprivileged worker account. Place the worker in a child such as `supervisor`, leave the root empty and enable `cpu`, `memory` and `pids` in the root’s `cgroup.subtree_control`. The worker needs permission to create children, write their controls and move its child processes into them. Keep that delegation private to trusted supervisors. The [Linux drill](../../qualification/unkernel/embedded/README.md#linux-isolation) demonstrates setup in a disposable systemd scope.
+
+Each command reserves one of 64 reusable guest cgroups before launch. The worker sets a hard memory budget, disables swap and counts threads toward the task limit. CPU quota uses a 100 ms period with 100 percent equal to one core. The kernel charges memory to cgroups, so these figures can differ from process RSS. Budget separately for the worker, cache, owner and concurrent guests.
+
+The child joins its group before exec, drops inherited worker descriptors and receives SIGKILL if its worker thread dies. After trusted V8 initialization the runner applies a [seccomp filter](https://docs.kernel.org/userspace-api/seccomp_filter.html) across all threads before reading input. The host denies opening files, creating sockets and starting processes. Workspace I/O continues over the existing pipes.
+
+Use an immutable, matching worker and runner. The policy and all three positive limits enter the execution fingerprint. The cgroup path can vary between machines. Drain active calls before changing limits. A missing controller or invalid root fails startup. A failed reservation, detected guest OOM kill or denied task creation returns exit 125 and discards private edits. Setup errors never trigger an unrestricted fallback. Omitting the setting retains the existing execution path.
+
 ### Durable workspaces
 
 Use the [embedded build](../../qualification/unkernel/embedded/README.md#build-and-exercise) and add an absolute `workspace_db` path to the guest configuration. All workers serving these agents need access to the same artifact database. Store it outside the checkout, separately from the owner database.

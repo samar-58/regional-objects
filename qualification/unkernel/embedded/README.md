@@ -98,4 +98,28 @@ The [density harness](../isolated_density.py) runs one low-memory worker with fo
 | 2 | 239.81 MiB | 164.69 MiB | 15.89 MiB |
 | 4 | 458.44 MiB | 322.61 MiB | 22.36 MiB |
 
-The largest individual guest sample was 106.47 MiB. The supervisor samples RSS and can miss transient peaks. The macOS API is deprecated. Linux isolation, kernel-enforced memory budgets, sustained pressure and production admission limits still require qualification on the deployment host.
+The largest individual guest sample was 106.47 MiB. The supervisor samples RSS and can miss transient peaks. The macOS API is deprecated. Repeat qualification on the deployment host before setting admission limits.
+
+
+## Linux isolation
+
+Run as an unprivileged user on a Linux host with a systemd user manager, delegated cgroup v2 CPU, memory and task controllers, swap accounting, `close_range` with `CLOSE_RANGE_CLOEXEC` and synchronized seccomp filters. Build the release guest as above. Run each drill from the repository root in its own fresh scope. The script moves only its own process into a supervisor subgroup before enabling the controllers.
+
+```sh
+cargo build --locked -p regional-worker -p regional-server -p regional-replica
+cargo +1.100.0 test --release --locked --manifest-path qualification/unkernel/embedded/Cargo.toml
+systemd-run --user --scope -p Delegate=yes python3 -B qualification/unkernel/linux_isolation.py
+systemd-run --user --scope -p Delegate=yes python3 -B qualification/unkernel/linux_isolation.py --recovery sqlite
+systemd-run --user --scope -p Delegate=yes python3 -B qualification/unkernel/linux_isolation.py --recovery log
+```
+
+The [native test](src/isolation.rs) checks host file access, TCP connections, listeners and subprocess creation before and after installing the [filter](src/linux.rs). It also checks an existing thread and an attempt to re-enable process dumps. The [worker drill](../linux_isolation.py) runs the [Linux policy](../../../crates/worker/README.md#linux-guest-isolation) against a real mounted workspace.
+
+On Ubuntu 24.04.5 LTS arm64, kernel 6.8.0-147-generic, the native test and all three drills passed in a four-vCPU VM.
+
+- A 128 MiB, 32-task guest wrote and reread a file. The drill observed the configured controls, seccomp filter mode and no-new-privileges flag on the running guest.
+- At 16 MiB the kernel killed the guest for memory pressure. A separate one-task limit blocked thread creation. Both returned exit 125 on the first attempt. A fresh worker read the original file.
+- Killing only the worker cleared the guest cgroup within two seconds and left the workspace unchanged.
+- SQLite and replicated-log owners recovered across lost claim replies, private edits and lost publication replies. Each append and model continuation appeared once.
+
+V8 can log a denied scheduling query on stderr. The tested workloads completed with the query blocked. The filter still permits executable memory for V8. These checks cover one arm64 development VM. Repeat them on the target host, including x86-64 if applicable, and qualify sustained multi-tenant pressure, aggregate resource budgets and the worker’s workspace protocol before accepting untrusted workloads.

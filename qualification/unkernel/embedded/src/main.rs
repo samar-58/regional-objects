@@ -1,5 +1,10 @@
 //! One request per process. No Deno CLI, Node runtime, filesystem loader or network ops.
 mod isolation;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+mod linux;
 use deno_core::{JsRuntime, ModuleSpecifier, OpState, RuntimeOptions, StaticModuleLoader, op2, v8};
 use std::{
     io::{BufRead, Read, Write},
@@ -132,6 +137,10 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     if args.iter().any(|arg| arg == "--macos-sandbox") {
         isolation::enter()?;
         args.retain(|arg| arg != "--macos-sandbox");
+    }
+    if args.iter().any(|arg| arg == "--linux-sandbox") {
+        isolation::enter_linux()?;
+        args.retain(|arg| arg != "--linux-sandbox");
     }
     let mut request = Vec::new();
     let tree = args.first().is_some_and(|arg| arg == "--tree");
