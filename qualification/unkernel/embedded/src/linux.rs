@@ -40,6 +40,10 @@ pub fn enter() -> io::Result<()> {
         SYS_munmap,
         SYS_mremap,
         SYS_mprotect,
+        // On x86 hosts with protection keys V8 uses this variant when it
+        // changes the permissions of its own Wasm code pages.
+        #[cfg(target_arch = "x86_64")]
+        SYS_pkey_mprotect,
         SYS_madvise,
         SYS_brk,
         SYS_futex,

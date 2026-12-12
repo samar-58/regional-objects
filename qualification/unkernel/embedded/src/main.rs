@@ -138,7 +138,8 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         isolation::enter()?;
         args.retain(|arg| arg != "--macos-sandbox");
     }
-    if args.iter().any(|arg| arg == "--linux-sandbox") {
+    // A hosted build must install the filter even without a delegated cgroup.
+    if cfg!(feature = "require-linux-sandbox") || args.iter().any(|arg| arg == "--linux-sandbox") {
         isolation::enter_linux()?;
         args.retain(|arg| arg != "--linux-sandbox");
     }

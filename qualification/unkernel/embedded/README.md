@@ -4,7 +4,7 @@
 
 ## Execution boundary
 
-The worker starts one disposable Rust process with an empty environment. [Rust](src/main.rs) starts a single-threaded Tokio event loop, embeds V8 through `deno_core` and compiles the bundled Wasm bytes with `v8::WasmModuleObject::compile`. The binary contains the kernel, the SDK core and a fixed list of JS modules. No Deno CLI, Node runtime, disk-backed module loader or network extension is installed in this host.
+The worker starts one disposable Rust process with an empty environment. [Rust](src/main.rs) starts a single-threaded Tokio event loop, embeds V8 through `deno_core` and compiles the bundled Wasm bytes with `v8::WasmModuleObject::compile`. The binary contains the kernel, the SDK core and a fixed list of JS modules. The pinned Deno web extensions also load JavaScript files from absolute Cargo paths during trusted initialization. When moving the binary, include those sources at the same paths. The [Railway image](../../../ops/railway/Dockerfile) copies them and runs a smoke test in the final image. No Deno CLI, Node runtime, disk-backed module loader or network extension is installed in this host.
 
 The [bootstrap](src/bootstrap.js) provides text decoding, clocks, timers, streams, entropy and event-loop yielding. The [SDK adapter](src/sdk.mjs) supplies the compiled module to the pinned SDK's internal `createKernelOn` entry point. The SDK handles Linux scheduling, devices, the command channel and the filesystem bridge. Both hosts use the same [runner](../../../guest-shell/src/runner.mjs), [bounded filesystem](../../../guest-shell/src/limited-fs.mjs) and [request validation](../../../guest-shell/src/protocol.mjs). Guest arm64 JIT can be disabled independently of Wasm compilation.
 

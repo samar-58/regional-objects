@@ -6,6 +6,9 @@ publish = false
 
 [workspace]
 
+[features]
+require-linux-sandbox = []
+
 [dependencies]
 deno_core = "=0.414.0"
 deno_web = "=0.292.0"
