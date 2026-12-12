@@ -139,6 +139,16 @@ regional-worker import-workspace agent/demo/two /srv/source --layer vendor DIGES
 
 Shell commands use the lazy mount at `/work`. Native tools use the same published tree with the existing text and path validation. Native reads and edits support 4 KiB UTF-8 files. Native listing returns at most 1,024 paths in a 32 KiB result. Use the shell for binary files and larger directories. Each attempt loads whole files on first read, up to 8 MiB per file and 64 MiB of resident file data. Directories hold at most 4,096 entries. Imports and attempts have a 65,536-node limit. Paths are bounded to 512 bytes with UTF-8 names. Symlinks must be relative and exclude empty, dot and parent components.
 
+#### Repository archives
+
+Three native tools let a trusted client move a whole repository through a tree workspace without a shell or VM.
+
+- `{"op":"import_archive","url":"https://codeload.github.com/...","sha":"<40 hex>"}` replaces the workspace with a GitHub source archive. The worker accepts only `https://codeload.github.com` URLs and follows no redirects, so a submitted URL cannot reach internal services. Pass the short-lived signed URL GitHub returns for `GET /repos/{owner}/{repo}/tarball/{sha}`. The URL is stored with the call, and its token expires within minutes. The archive must match `sha` when it records a commit. Archives are limited to 256 MiB compressed. Files over 8 MiB, special files and symlinks that leave the tree are skipped and listed. A repository over the 64 MiB resident limit fails without changing the workspace.
+- `{"op":"changes","base":"<tree digest>"}` lists paths that differ from an earlier root, such as the digest published by the import, with status, size, executable bit and symlink target. Unchanged subtrees are skipped without loading.
+- `{"op":"read_blob","path":"...","offset":0}` returns up to 20 KiB of one file as base64, with its size and an `eof` flag.
+
+`changes` and `read_blob` cannot mutate the tree. Inline workspaces return `tree_workspace_required`.
+
 The worker checks SHA-256 digests on storage reads and caches up to 16 MiB or 4,096 immutable artifacts per process. Set `REGIONAL_WORKSPACE_METRICS=1` for per-attempt logical reads, cache hits and newly stored bytes. Each agent and each tenant layer pool has a separate quota of 2 GiB and 250,000 artifacts, including old versions and unpublished stages. Collection is disabled. Allow space for history.
 
 The owner persists the digest and generation. The separate SQLite database holds the file data even with replicated-log ownership. For a cold move, stop writers, back up both stores, restore the matching artifact database and configure the replacement worker before resuming. An owner-only backup omits file contents. See the [workspace drill](../../ops/demo/README.md#durable-workspace-drill).

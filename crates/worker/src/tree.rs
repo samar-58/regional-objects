@@ -95,8 +95,45 @@ pub(super) fn import(object: &mut Object, config: &guest::Config, args: &[String
 
 // Native file tools operate on the same private view as /work. Preserve the
 // existing bounded text and unique-match semantics for reads and edits.
-pub(super) fn native(tree: &mut Tree, tool: &Tool) -> regional_workspace::Result<Value> {
+pub(super) fn native(
+    tree: &mut Tree,
+    tool: &Tool,
+    open: &mut dyn FnMut(&str) -> regional_workspace::Result<Tree>,
+) -> regional_workspace::Result<Value> {
     Ok(match tool {
+        Tool::ImportArchive { url, sha } => {
+            let archive = download(url)?;
+            let out = crate::archive::import(tree, &archive[..])?;
+            if out.commit.as_deref().is_some_and(|c| c != sha) {
+                return Err("archive_commit_mismatch");
+            }
+            json!({"ok":true,"files":out.files,"bytes":out.bytes,"skipped":out.skipped,
+                   "skipped_count":out.skipped_count,"commit":sha})
+        }
+        Tool::Changes { base } => {
+            let mut old = open(base)?;
+            let mut changes = match tree.diff(&mut old, 5000) {
+                Ok(changes) => changes,
+                Err("EFBIG") => return Ok(json!({"ok":false,"error":"too_many_changes"})),
+                Err(e) => return Err(e),
+            };
+            let total = changes.len();
+            loop {
+                let result = json!({"ok":true,"changes":changes,"total":total});
+                if result.to_string().len() <= 30 * 1024 {
+                    break result;
+                }
+                changes.truncate(changes.len() * 3 / 4);
+            }
+        }
+        Tool::ReadBlob { path, offset } => {
+            use base64::Engine;
+            let data = tree.read_file(path)?;
+            let start = (*offset as usize).min(data.len());
+            let end = (start + BLOB_CHUNK).min(data.len());
+            json!({"ok":true,"size":data.len(),"offset":start,"eof":end == data.len(),
+                   "data":base64::engine::general_purpose::STANDARD.encode(&data[start..end])})
+        }
         Tool::ListFiles {} => {
             let paths = tree.list_files(1024)?;
             let result = json!({"ok":true,"paths":paths});
@@ -137,6 +174,44 @@ pub(super) fn native(tree: &mut Tree, tool: &Tool) -> regional_workspace::Result
         }
         _ => return Err("EINVAL"),
     })
+}
+
+// A base64 chunk plus envelope stays under the owner's 32 KiB result bound.
+const BLOB_CHUNK: usize = 20 * 1024;
+
+// Only GitHub's signed archive host is reachable, with no redirects, so a
+// submitted URL cannot reach internal services.
+fn download(url: &str) -> regional_workspace::Result<Vec<u8>> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| "invalid_archive_url")?;
+    if parsed.scheme() != "https"
+        || parsed.host_str() != Some("codeload.github.com")
+        || parsed.port().is_some()
+        || !parsed.username().is_empty()
+    {
+        return Err("invalid_archive_url");
+    }
+    let client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(120))
+        .user_agent("regional-worker")
+        .build()
+        .map_err(|_| "archive_download_failed")?;
+    let response = client
+        .get(parsed)
+        .send()
+        .map_err(|_| "archive_download_failed")?;
+    if !response.status().is_success() {
+        return Err("archive_download_failed");
+    }
+    let mut body = Vec::new();
+    response
+        .take(crate::archive::MAX_COMPRESSED + 1)
+        .read_to_end(&mut body)
+        .map_err(|_| "archive_download_failed")?;
+    if body.len() as u64 > crate::archive::MAX_COMPRESSED {
+        return Err("archive_too_large");
+    }
+    Ok(body)
 }
 
 fn invalid() -> std::io::Error {

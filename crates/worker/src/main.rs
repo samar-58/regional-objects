@@ -1,6 +1,7 @@
 // Both deployable binaries use the same backend configuration.
 #[path = "../../server/src/backend.rs"]
 mod backend;
+mod archive;
 mod effects;
 mod github;
 mod guest;

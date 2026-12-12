@@ -172,6 +172,21 @@ pub enum Tool {
         title: String,
         body: String,
     },
+    // Tree workspaces only. The worker downloads a GitHub archive from a signed
+    // codeload URL and publishes it as the whole workspace.
+    ImportArchive {
+        url: String,
+        sha: String,
+    },
+    // Tree workspaces only. Paths that differ from an earlier root.
+    Changes {
+        base: String,
+    },
+    // Tree workspaces only. A base64 chunk of one file.
+    ReadBlob {
+        path: String,
+        offset: u64,
+    },
 }
 
 impl Tool {
@@ -188,7 +203,10 @@ impl Tool {
             | Self::ReadFile { .. }
             | Self::ListFiles {}
             | Self::EditFile { .. }
-            | Self::DeleteFile { .. } => "tool",
+            | Self::DeleteFile { .. }
+            | Self::ImportArchive { .. }
+            | Self::Changes { .. }
+            | Self::ReadBlob { .. } => "tool",
         }
     }
 
@@ -246,6 +264,48 @@ impl Tool {
                 github_label(title, 256)?;
                 return bounded(body, MAX_TEXT);
             }
+            Self::ImportArchive { url, sha } => {
+                let hex = |v: &str, n: usize| {
+                    v.len() == n
+                        && v.bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                };
+                return if url.len() <= 2048
+                    && url.starts_with("https://codeload.github.com/")
+                    && !url.contains(char::is_whitespace)
+                    && hex(sha, 40)
+                {
+                    Ok(())
+                } else {
+                    Err("archive imports need a codeload.github.com URL and a commit SHA".into())
+                };
+            }
+            Self::Changes { base } => {
+                return if base.len() == 64
+                    && base
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                {
+                    Ok(())
+                } else {
+                    Err("invalid tree digest".into())
+                };
+            }
+            Self::ReadBlob { path, offset } => {
+                return if *offset <= 8 << 20
+                    && path.len() <= 512
+                    && path.split('/').all(|p| {
+                        !p.is_empty()
+                            && p.len() <= 255
+                            && p != "."
+                            && p != ".."
+                            && !p.contains(char::is_control)
+                    }) {
+                    Ok(())
+                } else {
+                    Err("invalid workspace path".into())
+                };
+            }
         };
         validate_path(path)
     }
@@ -293,6 +353,9 @@ impl Tool {
             | Self::GithubCreateBranch { .. }
             | Self::GithubWriteFile { .. }
             | Self::GithubOpenPr { .. } => return Err("GitHub requires external dispatch".into()),
+            Self::ImportArchive { .. } | Self::Changes { .. } | Self::ReadBlob { .. } => {
+                json!({"ok":false,"error":"tree_workspace_required"})
+            }
         })
     }
 }

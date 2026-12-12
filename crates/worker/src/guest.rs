@@ -492,7 +492,9 @@ impl WorkspaceShell for Shell {
                 _ => return Ok(failed("tree guest failed, no changes committed")),
             }
         } else {
-            match crate::tree::native(&mut tree, &tool) {
+            let key = self.key.clone();
+            let mut open = |digest: &str| cache.open(&key).and_then(|s| Tree::open(s, digest));
+            match crate::tree::native(&mut tree, &tool, &mut open) {
                 Ok(value) => value,
                 Err("ENOENT") => return Ok(failed("missing_file")),
                 Err(code) => return Ok(failed(code)),

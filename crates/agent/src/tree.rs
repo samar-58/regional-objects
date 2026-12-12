@@ -87,7 +87,13 @@ impl State {
                 }
                 if digest != base.digest
                     && (result["ok"] != true
-                        || matches!(tool, Tool::ReadFile { .. } | Tool::ListFiles {}))
+                        || matches!(
+                            tool,
+                            Tool::ReadFile { .. }
+                                | Tool::ListFiles {}
+                                | Tool::Changes { .. }
+                                | Tool::ReadBlob { .. }
+                        ))
                 {
                     return Err("non-mutating result changed the tree".into());
                 }
