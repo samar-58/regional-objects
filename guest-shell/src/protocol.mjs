@@ -44,8 +44,10 @@ export function validPath(path) {
   return path.split("/").every((s) => SEGMENT.test(s) && s !== "." && s !== "..");
 }
 
+const encoder = new TextEncoder();
+
 export function utf8Bytes(s) {
-  return Buffer.byteLength(s, "utf8");
+  return encoder.encode(s).length;
 }
 
 /**
@@ -127,11 +129,11 @@ export function parseRequest(bytes) {
  */
 export function boundedText(bytes, max = LIMITS.maxTextBytes) {
   const text = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true }).decode(bytes);
-  const buf = Buffer.from(text, "utf8");
+  const buf = encoder.encode(text);
   if (buf.length <= max) return text;
   let end = max;
   while (end > 0 && (buf[end] & 0xc0) === 0x80) end--; // back off continuation bytes
-  return buf.subarray(0, end).toString("utf8");
+  return new TextDecoder("utf-8", { ignoreBOM: true }).decode(buf.subarray(0, end));
 }
 
 /** Strict UTF-8 decode of a guest file; BOMs are kept as content. */

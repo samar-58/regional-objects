@@ -1,0 +1,36 @@
+{
+  "wasmtime": "51.0.0",
+  "banner": "Linux version 7.3.4+ (unkernel@unkernel) (Ubuntu clang version 22.1.8 (++20260714014902+ca7933e47d3a-1~exp1~20260714135019.80), LLD 22.1.8 (https://github.com/llvm/llvm-project.git 7e959b5dadcfdde3162f33655eb8ee05d0817873)) #603f80190af8 Mon Nov 30 11:42:45 UTC 2026",
+  "imports": {
+    "env": 1,
+    "unkernel": 70,
+    "wasi_snapshot_preview1": 13
+  },
+  "exports": [
+    "__indirect_function_table",
+    "linux_banner",
+    "kw_resume",
+    "ret_from_fork",
+    "_start",
+    "wasm_host_irqs",
+    "kw_prof",
+    "_end",
+    "kw_abi_version"
+  ],
+  "guestMiB": 64,
+  "initrdBytesRead": 1607040,
+  "callsBeforeStop": {
+    "args_sizes_get": 1,
+    "args_get": 1,
+    "fd_prestat_get": 1,
+    "path_open": 1,
+    "fd_filestat_get": 1,
+    "fd_read": 1,
+    "fd_close": 1,
+    "random_get": 1,
+    "clock_time_get": 16,
+    "fd_write": 136,
+    "wasm_switch_to": 1
+  },
+  "stop": "intentional trap at first wasm_switch_to"
+}

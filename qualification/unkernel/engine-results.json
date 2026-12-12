@@ -1,0 +1,314 @@
+{
+  "machine": "arm64",
+  "node": "v25.9.0",
+  "embeddedSha256": "b05209304827b12adbc55d8342fdc79a19c9d25568ca0ac39ff056666ee562ae",
+  "sdk": "0.3.0-261130-3ef745b",
+  "guestMiB": 64,
+  "samplesPerMode": 7,
+  "workloads": [
+    {
+      "command": "edit",
+      "jit": true,
+      "median": {
+        "node": {
+          "wallMs": 277.9,
+          "peakRssMiB": 183.3
+        },
+        "embedded": {
+          "wallMs": 212.2,
+          "peakRssMiB": 164.9
+        }
+      },
+      "samples": {
+        "node": [
+          {
+            "wallMs": 276.3,
+            "peakRssMiB": 186.7
+          },
+          {
+            "wallMs": 272.7,
+            "peakRssMiB": 174.7
+          },
+          {
+            "wallMs": 277.1,
+            "peakRssMiB": 183.3
+          },
+          {
+            "wallMs": 277.9,
+            "peakRssMiB": 186.8
+          },
+          {
+            "wallMs": 278.4,
+            "peakRssMiB": 184.2
+          },
+          {
+            "wallMs": 283.5,
+            "peakRssMiB": 179.9
+          },
+          {
+            "wallMs": 537.3,
+            "peakRssMiB": 168.2
+          }
+        ],
+        "embedded": [
+          {
+            "wallMs": 215.3,
+            "peakRssMiB": 167.4
+          },
+          {
+            "wallMs": 210.3,
+            "peakRssMiB": 164.9
+          },
+          {
+            "wallMs": 212.4,
+            "peakRssMiB": 166.7
+          },
+          {
+            "wallMs": 212.2,
+            "peakRssMiB": 164.7
+          },
+          {
+            "wallMs": 211.6,
+            "peakRssMiB": 164.2
+          },
+          {
+            "wallMs": 210.5,
+            "peakRssMiB": 163.8
+          },
+          {
+            "wallMs": 259.5,
+            "peakRssMiB": 166.0
+          }
+        ]
+      }
+    },
+    {
+      "command": "edit",
+      "jit": false,
+      "median": {
+        "node": {
+          "wallMs": 278.7,
+          "peakRssMiB": 150.5
+        },
+        "embedded": {
+          "wallMs": 215.1,
+          "peakRssMiB": 131.6
+        }
+      },
+      "samples": {
+        "node": [
+          {
+            "wallMs": 302.7,
+            "peakRssMiB": 152.7
+          },
+          {
+            "wallMs": 278.6,
+            "peakRssMiB": 150.5
+          },
+          {
+            "wallMs": 288.2,
+            "peakRssMiB": 150.2
+          },
+          {
+            "wallMs": 281.3,
+            "peakRssMiB": 150.5
+          },
+          {
+            "wallMs": 275.6,
+            "peakRssMiB": 150.5
+          },
+          {
+            "wallMs": 275.5,
+            "peakRssMiB": 150.3
+          },
+          {
+            "wallMs": 278.7,
+            "peakRssMiB": 151.4
+          }
+        ],
+        "embedded": [
+          {
+            "wallMs": 221.5,
+            "peakRssMiB": 131.6
+          },
+          {
+            "wallMs": 216.5,
+            "peakRssMiB": 131.7
+          },
+          {
+            "wallMs": 215.2,
+            "peakRssMiB": 131.8
+          },
+          {
+            "wallMs": 215.1,
+            "peakRssMiB": 132.2
+          },
+          {
+            "wallMs": 213.1,
+            "peakRssMiB": 131.4
+          },
+          {
+            "wallMs": 213.3,
+            "peakRssMiB": 130.7
+          },
+          {
+            "wallMs": 212.9,
+            "peakRssMiB": 130.8
+          }
+        ]
+      }
+    },
+    {
+      "command": "loop",
+      "jit": true,
+      "median": {
+        "node": {
+          "wallMs": 679.3,
+          "peakRssMiB": 196.0
+        },
+        "embedded": {
+          "wallMs": 697.8,
+          "peakRssMiB": 170.7
+        }
+      },
+      "samples": {
+        "node": [
+          {
+            "wallMs": 687.4,
+            "peakRssMiB": 202.9
+          },
+          {
+            "wallMs": 672.6,
+            "peakRssMiB": 191.4
+          },
+          {
+            "wallMs": 677.9,
+            "peakRssMiB": 200.2
+          },
+          {
+            "wallMs": 679.4,
+            "peakRssMiB": 196.0
+          },
+          {
+            "wallMs": 675.2,
+            "peakRssMiB": 195.1
+          },
+          {
+            "wallMs": 679.3,
+            "peakRssMiB": 197.1
+          },
+          {
+            "wallMs": 681.3,
+            "peakRssMiB": 193.3
+          }
+        ],
+        "embedded": [
+          {
+            "wallMs": 697.8,
+            "peakRssMiB": 164.2
+          },
+          {
+            "wallMs": 689.8,
+            "peakRssMiB": 165.8
+          },
+          {
+            "wallMs": 711.7,
+            "peakRssMiB": 167.3
+          },
+          {
+            "wallMs": 694.4,
+            "peakRssMiB": 170.7
+          },
+          {
+            "wallMs": 693.4,
+            "peakRssMiB": 171.0
+          },
+          {
+            "wallMs": 698.0,
+            "peakRssMiB": 171.7
+          },
+          {
+            "wallMs": 700.3,
+            "peakRssMiB": 171.5
+          }
+        ]
+      }
+    },
+    {
+      "command": "loop",
+      "jit": false,
+      "median": {
+        "node": {
+          "wallMs": 1259.4,
+          "peakRssMiB": 150.2
+        },
+        "embedded": {
+          "wallMs": 1299.8,
+          "peakRssMiB": 130.9
+        }
+      },
+      "samples": {
+        "node": [
+          {
+            "wallMs": 1274.6,
+            "peakRssMiB": 150.0
+          },
+          {
+            "wallMs": 1257.7,
+            "peakRssMiB": 150.3
+          },
+          {
+            "wallMs": 1276.7,
+            "peakRssMiB": 149.9
+          },
+          {
+            "wallMs": 1257.3,
+            "peakRssMiB": 150.3
+          },
+          {
+            "wallMs": 1280.9,
+            "peakRssMiB": 150.1
+          },
+          {
+            "wallMs": 1251.4,
+            "peakRssMiB": 150.2
+          },
+          {
+            "wallMs": 1259.4,
+            "peakRssMiB": 150.6
+          }
+        ],
+        "embedded": [
+          {
+            "wallMs": 1288.8,
+            "peakRssMiB": 130.8
+          },
+          {
+            "wallMs": 1316.8,
+            "peakRssMiB": 131.0
+          },
+          {
+            "wallMs": 1328.9,
+            "peakRssMiB": 130.6
+          },
+          {
+            "wallMs": 1288.7,
+            "peakRssMiB": 130.9
+          },
+          {
+            "wallMs": 1338.9,
+            "peakRssMiB": 130.7
+          },
+          {
+            "wallMs": 1299.8,
+            "peakRssMiB": 130.9
+          },
+          {
+            "wallMs": 1288.1,
+            "peakRssMiB": 130.9
+          }
+        ]
+      }
+    }
+  ]
+}

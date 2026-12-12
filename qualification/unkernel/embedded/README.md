@@ -1,0 +1,55 @@
+# Running Unkernel in Rust
+
+**Decision, 12 December 2026.** Use embedded V8 for the next offline backend. Keep Node available as the default. The supervised Rust executable boots the pinned Linux guest and runs the shared BusyBox shell protocol without Node on the execution host. Wasmtime remains a research path if a native host becomes worth maintaining.
+
+## Execution boundary
+
+The worker starts one disposable Rust process with an empty environment. [Rust](src/main.rs) starts a single-threaded Tokio event loop, embeds V8 through `deno_core` and compiles the bundled Wasm bytes with `v8::WasmModuleObject::compile`. The binary contains the kernel, the SDK core and a fixed list of JS modules. No Deno CLI, Node runtime, disk-backed module loader or network extension is installed in this host.
+
+The [bootstrap](src/bootstrap.js) provides text decoding, clocks, timers, streams, entropy and event-loop yielding. The [SDK adapter](src/sdk.mjs) supplies the compiled module to the pinned SDK's internal `createKernelOn` entry point. The SDK handles Linux scheduling, devices, the command channel and the filesystem bridge. Both hosts use the same [runner](../../../guest-shell/src/runner.mjs), [bounded filesystem](../../../guest-shell/src/limited-fs.mjs) and [request validation](../../../guest-shell/src/protocol.mjs). Guest arm64 JIT can be disabled independently of Wasm compilation.
+
+The worker retains the JSON pipe, cancellation checks, parent deadline, Unix CPU limit and attempt fencing. SQLite holds no guest or V8 state. A fatal V8 error or runaway computation can be handled by terminating the child. The V8 heap limit is 128 MiB. Total resident memory also includes Wasm, generated code, mapped files and other native allocations. Production deployments need independent OS-level memory, filesystem, network and process controls before running untrusted tenants.
+
+## Build and exercise
+
+From the repository root, use the npm lockfile to populate build inputs. The separate Cargo workspace keeps V8 out of ordinary builds. Tested on Apple silicon with Rust 1.100.0. The V8 crate downloads its platform-specific static library during the build.
+
+```sh
+npm ci --ignore-scripts --prefix guest-shell
+cargo +1.100.0 build --release --locked --manifest-path qualification/unkernel/embedded/Cargo.toml
+guest="$PWD/qualification/unkernel/embedded/target/release/regional-embedded-guest"
+printf '%s' '{"command":"sort input > output && cat output","files":{"input":"b\na\n"}}' | "$guest"
+REGIONAL_TEST_GUEST_BIN="$guest" npm test --prefix guest-shell
+cargo build --locked -p regional-server -p regional-worker -p regional-replica
+python3 -B ops/demo/guest_recovery.py --embedded-v8 "$guest"
+python3 -B ops/demo/guest_recovery.py --embedded-v8 "$guest" --backend log
+npm ci --ignore-scripts --prefix integrations/mcp
+python3 -B ops/demo/external_agent.py --embedded-v8 "$guest"
+```
+
+The MCP client and JS test harness use Node. Run the MCP demo separately from `cargo test --workspace --all-features`. The demo rebuilds the default worker at the same path used by the process tests, which need the HTTP model feature.
+
+The worker needs only the built executable for the embedded guest. Point [the worker config](../../../crates/worker/README.md#offline-guest-and-external-agents) at a trusted read-only copy. The deployment digest covers the whole executable and the JIT setting. Drain outstanding claims before a rebuild or engine change. Requalify after SDK updates because the bundled chunk and its exports are private implementation details. Review the bundled Linux, SDK and V8 distribution obligations before shipping the binary.
+
+## Wasmtime compatibility
+
+Run the [probe](../wasmtime_probe.py) from the repository root with `uv run --no-project --with wasmtime==51.0.0 python qualification/unkernel/wasmtime_probe.py`. It uses the Python binding to the native Wasmtime engine as a small test host. It never grants a host directory or invokes a system shell.
+
+The [trace](../wasmtime-results.json) records one memory import, 13 WASI Preview 1 calls and 70 Unkernel-specific imports. The probe implements just the early boot calls, supplies a 64 MiB memory and exposes the bundled initrd via a synthetic descriptor. Unimplemented imports trap on use. The kernel enters `_start`, reads its initrd, writes the console and reaches `wasm_switch_to`. The probe deliberately traps there. This demonstrates kernel startup, leaving userspace and shell execution unverified on Wasmtime.
+
+The SDK wraps `wasm_switch_to`, `wasm_snapshot_point`, `poll_oneoff`, `sched_yield` and `proc_exit` in `WebAssembly.Suspending`. It enters `_start` or `kw_resume` and `ret_from_fork` via `WebAssembly.promising`. When switching tasks it parks one continuation by task ID and starts or resumes the next on the same kernel instance. An ordinary synchronous import returning an integer would resume the wrong task. A native port needs equivalent independently resumable kernel stacks sharing memory, wakeups, the vsock command transport and the filesystem bridge. A useful first gate is to alternate two real Linux tasks on one instance, then run a timer-driven shell command and edit a mounted file. Turning off the guest JIT only removes the need to translate arm64 blocks dynamically.
+
+## Local validation and cold starts
+
+The release host passed the same 23 shell tests as Node. The [recovery drill](../../../ops/demo/guest_recovery.py) passed all four crash windows on both SQLite and the three-replica log. The [external MCP demo](../../../ops/demo/external_agent.py) passed with both hosts. The worker treats a signal or unexpected runner exit as an interruption eligible for recovery. Runner exits 2 and 3 report a rejection. A shell's own nonzero exit travels inside a normal JSON reply and may include valid file edits.
+
+Run `python3 -B qualification/unkernel/engines.py --count 7` from the repository root on macOS with Python 3.11+ and Node on PATH. The [harness](../engines.py) alternates host order, validates each response and captures process wall time and peak RSS with macOS `/usr/bin/time -l`. The [56 samples](../engine-results.json) used an 8 GiB Apple M2, Node v25.9.0, Unkernel 0.3.0-261130-3ef745b and a 64 MiB guest. Each cell is the median of seven fresh processes. JIT here refers to the guest arm64 translator.
+
+| BusyBox workload | JIT | Node time | Rust/V8 time | Node peak RSS | Rust/V8 peak RSS |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Sort two lines and write a file | On | 277.9 ms | 212.2 ms | 183.3 MiB | 164.9 MiB |
+| Sort two lines and write a file | Off | 278.7 ms | 215.1 ms | 150.5 MiB | 131.6 MiB |
+| 12,000 shell increments | On | 679.3 ms | 697.8 ms | 196.0 MiB | 170.7 MiB |
+| 12,000 shell increments | Off | 1,259.4 ms | 1,299.8 ms | 150.2 MiB | 130.9 MiB |
+
+With JIT enabled, the embedded host cut median cold file-edit time by 24% and peak RSS by 10%. The arithmetic loop took about 3% longer. Keep JIT enabled for mixed workloads. Even with JIT disabled the embedded medians exceeded 128 MiB RSS. These small, single-process tests exclude worker discovery and durable publication. Measure concurrent workloads and repository-scale commands on the deployment OS before setting admission limits.
