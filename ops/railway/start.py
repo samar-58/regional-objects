@@ -1,4 +1,4 @@
-"""One trusted test agent. Keep both databases on one persistent volume."""
+"""One trusted test tenant. Keep both databases on one persistent volume."""
 import json
 import os
 from pathlib import Path
@@ -52,13 +52,19 @@ def prepare():
                                       tenants=[TENANT], wasm_baseline_only=True)))
     worker = dict(REGIONAL_DB=str(AUTHORITY), REGIONAL_MODEL="external",
                   REGIONAL_WORKERS="1", REGIONAL_GUEST_CONFIG=str(config))
-    setup = subprocess.run([WORKER, "import-workspace", f"agent/{TENANT}/{AGENT}"],
-                           env=worker, capture_output=True, text=True, timeout=30)
-    if setup.returncode and setup.stderr.strip() != "agent already has a tree":
-        raise SystemExit(f"Workspace setup failed: {setup.stderr.strip()}")
+    count = int(os.environ.get("REGIONAL_WORKSPACE_COUNT", "0"))
+    if not 0 <= count <= 32:
+        raise SystemExit("REGIONAL_WORKSPACE_COUNT must be between 0 and 32")
+    names = [AGENT] + [f"workspace_{i}" for i in range(1, count + 1)]
+    for name in names:
+        setup = subprocess.run([WORKER, "import-workspace", f"agent/{TENANT}/{name}"],
+                               env=worker, capture_output=True, text=True, timeout=30)
+        if setup.returncode and setup.stderr.strip() != "agent already has a tree":
+            raise SystemExit(f"Workspace setup failed for {name}: {setup.stderr.strip()}")
+    grants = [dict(kind="agent", name=name) for name in names]
     server = dict(REGIONAL_DB=str(AUTHORITY), REGIONAL_BIND=f"0.0.0.0:{port}",
                   REGIONAL_CREDENTIALS=json.dumps([dict(tenant=TENANT, token=token, external_tools=True)]),
-                  REGIONAL_OBJECT_GRANTS=json.dumps([dict(tenant=TENANT, objects=[dict(kind="agent", name=AGENT)])]))
+                  REGIONAL_OBJECT_GRANTS=json.dumps([dict(tenant=TENANT, objects=grants)]))
     return worker, server
 
 

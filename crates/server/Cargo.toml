@@ -4,7 +4,6 @@ version = "0.1.0"
 edition = "2021"
 
 [features]
-personal-dashboard = []
 log = ["regional-runtime/replicated-log", "dep:regional-replica", "dep:url"]
 default = ["s3", "log"]
 s3 = ["regional-runtime/regional-store", "dep:regional-store"]
