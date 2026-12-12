@@ -146,6 +146,7 @@ Three native tools let a trusted client move a whole repository through a tree w
 - `{"op":"import_archive","url":"https://codeload.github.com/...","sha":"<40 hex>"}` replaces the workspace with a GitHub source archive. The worker accepts only `https://codeload.github.com` URLs and follows no redirects, so a submitted URL cannot reach internal services. Pass the short-lived signed URL GitHub returns for `GET /repos/{owner}/{repo}/tarball/{sha}`. The URL is stored with the call, and its token expires within minutes. The archive must match `sha` when it records a commit. Archives are limited to 256 MiB compressed. Files over 8 MiB, special files and symlinks that leave the tree are skipped and listed. A repository over the 64 MiB resident limit fails without changing the workspace.
 - `{"op":"changes","base":"<tree digest>"}` lists paths that differ from an earlier root, such as the digest published by the import, with status, size, executable bit and symlink target. Unchanged subtrees are skipped without loading.
 - `{"op":"read_blob","path":"...","offset":0}` returns up to 20 KiB of one file as base64, with its size and an `eof` flag.
+- `{"op":"write_blob","path":"...","offset":0,"data":"<base64>","truncate":true}` writes up to 28 KiB of base64 at an offset, creating the file and parents. `truncate` empties the file first, so consecutive chunks in one batch replace a file of up to 8 MiB.
 
 `changes` and `read_blob` cannot mutate the tree. Inline workspaces return `tree_workspace_required`.
 

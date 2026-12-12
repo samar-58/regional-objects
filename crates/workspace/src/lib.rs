@@ -377,6 +377,25 @@ impl Tree {
         self.resize(i, 0)?;
         self.write(i, 0, bytes)
     }
+    /// Write `bytes` at `offset`, creating the file and its parents. With
+    /// `truncate`, the file is emptied first so chunks can replace it.
+    pub fn write_at(
+        &mut self,
+        path: &str,
+        offset: usize,
+        bytes: &[u8],
+        truncate: bool,
+    ) -> Result<usize> {
+        if self.lookup(path) == Err("ENOENT") {
+            self.write_file(path, b"")?;
+        }
+        let i = self.lookup(path)?;
+        if truncate {
+            self.resize(i, 0)?;
+        }
+        self.write(i, offset, bytes)?;
+        Ok(self.nodes[i].entry.size)
+    }
     pub fn delete_file(&mut self, path: &str) -> Result<bool> {
         match self.remove(path, false) {
             Ok(()) => Ok(true),

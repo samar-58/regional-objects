@@ -187,6 +187,14 @@ pub enum Tool {
         path: String,
         offset: u64,
     },
+    // Tree workspaces only. Writes base64 bytes at an offset; `truncate` first
+    // empties the file, so a sequence of chunks can replace a large file.
+    WriteBlob {
+        path: String,
+        offset: u64,
+        data: String,
+        truncate: bool,
+    },
 }
 
 impl Tool {
@@ -206,7 +214,8 @@ impl Tool {
             | Self::DeleteFile { .. }
             | Self::ImportArchive { .. }
             | Self::Changes { .. }
-            | Self::ReadBlob { .. } => "tool",
+            | Self::ReadBlob { .. }
+            | Self::WriteBlob { .. } => "tool",
         }
     }
 
@@ -291,6 +300,24 @@ impl Tool {
                     Err("invalid tree digest".into())
                 };
             }
+            Self::WriteBlob {
+                path, offset, data, ..
+            } => {
+                return if data.len() <= 28 * 1024
+                    && *offset <= 8 << 20
+                    && path.len() <= 512
+                    && path.split('/').all(|p| {
+                        !p.is_empty()
+                            && p.len() <= 255
+                            && p != "."
+                            && p != ".."
+                            && !p.contains(char::is_control)
+                    }) {
+                    Ok(())
+                } else {
+                    Err("invalid blob write".into())
+                };
+            }
             Self::ReadBlob { path, offset } => {
                 return if *offset <= 8 << 20
                     && path.len() <= 512
@@ -353,7 +380,10 @@ impl Tool {
             | Self::GithubCreateBranch { .. }
             | Self::GithubWriteFile { .. }
             | Self::GithubOpenPr { .. } => return Err("GitHub requires external dispatch".into()),
-            Self::ImportArchive { .. } | Self::Changes { .. } | Self::ReadBlob { .. } => {
+            Self::ImportArchive { .. }
+            | Self::Changes { .. }
+            | Self::ReadBlob { .. }
+            | Self::WriteBlob { .. } => {
                 json!({"ok":false,"error":"tree_workspace_required"})
             }
         })

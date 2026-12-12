@@ -126,6 +126,19 @@ pub(super) fn native(
                 changes.truncate(changes.len() * 3 / 4);
             }
         }
+        Tool::WriteBlob {
+            path,
+            offset,
+            data,
+            truncate,
+        } => {
+            use base64::Engine;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .map_err(|_| "EINVAL")?;
+            let size = tree.write_at(path, *offset as usize, &bytes, *truncate)?;
+            json!({"ok":true,"size":size})
+        }
         Tool::ReadBlob { path, offset } => {
             use base64::Engine;
             let data = tree.read_file(path)?;

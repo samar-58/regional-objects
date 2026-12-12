@@ -327,5 +327,17 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(read, big);
+        let write = |offset: u64, data: &[u8], truncate: bool| Tool::WriteBlob {
+            path: "notes/new.md".into(),
+            offset,
+            data: base64::engine::general_purpose::STANDARD.encode(data),
+            truncate,
+        };
+        crate::tree::native(&mut tree, &write(0, b"hello ", true), &mut open).unwrap();
+        let done = crate::tree::native(&mut tree, &write(6, b"world", false), &mut open).unwrap();
+        assert_eq!(done["size"], 11);
+        assert_eq!(tree.read_file("notes/new.md").unwrap(), b"hello world");
+        crate::tree::native(&mut tree, &write(0, b"hi", true), &mut open).unwrap();
+        assert_eq!(tree.read_file("notes/new.md").unwrap(), b"hi");
     }
 }
