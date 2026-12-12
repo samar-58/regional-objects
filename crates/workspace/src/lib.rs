@@ -4,10 +4,10 @@ mod bridge;
 mod store;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
-pub use store::{ArtifactCache, Store};
+pub use store::{ArtifactCache, Store, CHUNK};
 
 pub type Result<T> = std::result::Result<T, &'static str>;
-const MAX_FILE: usize = 8 << 20;
+pub const MAX_FILE: usize = 8 << 20;
 const MAX_RESIDENT: usize = 64 << 20;
 const MAX_NODES: usize = 65536;
 const MAX_CHILDREN: usize = 4096;
@@ -300,7 +300,9 @@ impl Tree {
             if self.resident + n.entry.size > MAX_RESIDENT {
                 return Err("ENOSPC");
             }
-            let data = self.store.get(Kind::File, &n.entry.id, &mut self.stats)?;
+            let data =
+                self.store
+                    .file(&n.entry.id, n.entry.size, 0, n.entry.size, &mut self.stats)?;
             if data.len() != n.entry.size {
                 return Err("EIO");
             }
@@ -354,6 +356,26 @@ impl Tree {
         self.load_file(i)?;
         Ok(self.nodes[i].data.as_ref().unwrap())
     }
+    /// Load only intersecting chunks of a persisted file. End is exclusive.
+    pub fn read_range(&mut self, path: &str, start: usize, end: usize) -> Result<Vec<u8>> {
+        let i = self.lookup(path)?;
+        let e = &self.nodes[i].entry;
+        if e.kind != Kind::File {
+            return Err("EISDIR");
+        }
+        if start > end || start > e.size {
+            return Err("ERANGE");
+        }
+        let end = end.min(e.size);
+        if let Some(bytes) = &self.nodes[i].data {
+            return Ok(bytes[start..end].to_vec());
+        }
+        let bytes = self
+            .store
+            .file(&e.id, e.size, start, end, &mut self.stats)?;
+        Ok(Arc::unwrap_or_clone(bytes))
+    }
+
     pub fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<()> {
         check_path(path)?;
         if bytes.len() > MAX_FILE {
@@ -577,9 +599,7 @@ impl Tree {
                 e = self.store.manifest(entries, e.mode, stats)?;
             }
         } else if n.dirty && e.kind == Kind::File && n.data.is_some() {
-            e.id = self
-                .store
-                .put(Kind::File, n.data.as_ref().unwrap(), stats)?;
+            e.id = self.store.put_file(n.data.as_ref().unwrap(), stats)?;
         }
         Ok((e, changed))
     }

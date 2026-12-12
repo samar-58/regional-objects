@@ -265,7 +265,7 @@ impl Store {
                     .take(MAX_FILE as u64 + 1)
                     .read_to_end(&mut bytes)
                     .map_err(io)?;
-                let id = self.put(Kind::File, &bytes, stats)?;
+                let id = self.put_file(&bytes, stats)?;
                 Entry {
                     kind: Kind::File,
                     mode: mode(&meta),
@@ -319,5 +319,70 @@ fn mode(meta: &fs::Metadata) -> u32 {
         0o755
     } else {
         0o644
+    }
+}
+
+pub const CHUNK: usize = 256 * 1024;
+impl Store {
+    // The marker distinguishes multi-part files from legacy whole-file hashes.
+    pub(super) fn put_file(&self, bytes: &[u8], stats: &mut Stats) -> Result<String> {
+        if bytes.len() > MAX_FILE {
+            return Err("EFBIG");
+        }
+        if bytes.len() <= CHUNK {
+            return self.put(Kind::File, bytes, stats);
+        }
+        let parts = bytes
+            .chunks(CHUNK)
+            .map(|part| self.put(Kind::File, part, stats))
+            .collect::<Result<Vec<_>>>()?;
+        let manifest = serde_json::to_vec(&parts).map_err(io)?;
+        Ok(format!(
+            "chunks:{}",
+            self.put(Kind::File, &manifest, stats)?
+        ))
+    }
+    pub(super) fn file(
+        &self,
+        id: &str,
+        size: usize,
+        start: usize,
+        end: usize,
+        stats: &mut Stats,
+    ) -> Result<Arc<Vec<u8>>> {
+        if size > MAX_FILE || start > end || end > size {
+            return Err("EIO");
+        }
+        let Some(hash) = id.strip_prefix("chunks:") else {
+            let data = self.get(Kind::File, id, stats)?;
+            if data.len() != size {
+                return Err("EIO");
+            }
+            return Ok(if start == 0 && end == size {
+                data
+            } else {
+                Arc::new(data[start..end].to_vec())
+            });
+        };
+        let bytes = self.get(Kind::File, hash, stats)?;
+        let parts: Vec<String> = serde_json::from_slice(&bytes).map_err(io)?;
+        if parts.len() != size.div_ceil(CHUNK) {
+            return Err("EIO");
+        }
+        let mut data = Vec::with_capacity(end - start);
+        for (i, hash) in parts
+            .iter()
+            .enumerate()
+            .take(end.div_ceil(CHUNK))
+            .skip(start / CHUNK)
+        {
+            let part = self.get(Kind::File, hash, stats)?;
+            let offset = i * CHUNK;
+            if part.len() != (size - offset).min(CHUNK) {
+                return Err("EIO");
+            }
+            data.extend_from_slice(&part[start.saturating_sub(offset)..(end - offset).min(CHUNK)]);
+        }
+        Ok(Arc::new(data))
     }
 }

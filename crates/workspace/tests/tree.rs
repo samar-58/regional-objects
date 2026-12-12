@@ -11,7 +11,7 @@ fn cold_reads_dedup_and_private_branches() {
     tree.write_file("src/a", b"hello").unwrap();
     tree.write_file("vendor/b", &vec![255; 1 << 20]).unwrap();
     let (root, stats) = tree.finish().unwrap();
-    assert_eq!(stats.new_objects, 5);
+    assert_eq!(stats.new_objects, 6); // repeated chunks share a single artifact
     assert!(Tree::open(Store::open(&db, "agent/other/a").unwrap(), &root).is_err());
     assert!(Tree::open(Store::open(&db, "agent/acme/b").unwrap(), &root).is_err());
     let mut tree = Tree::open(store(), &root).unwrap();
@@ -201,4 +201,38 @@ fn diff_reports_changes_against_an_imported_base_and_clear_replaces_contents() {
     let mut fresh = Tree::open(store(), &root).unwrap();
     assert_eq!(fresh.list_files(10).unwrap(), ["only.txt"]);
     assert!(fresh.symlink("bad", "../escape").is_err());
+}
+
+#[test]
+fn ranges_verify_only_intersecting_chunks_and_reuse_unmodified_parts() {
+    use regional_workspace::CHUNK;
+    let temp = tempdir().unwrap();
+    let db = temp.path().join("store");
+    let store = || Store::open(&db, "agent/t/w").unwrap();
+    let mut tree = Tree::empty(store());
+    let bytes = [vec![1; CHUNK], vec![2; CHUNK], vec![3; CHUNK]].concat();
+    tree.write_file("large", &bytes).unwrap();
+    let (root, _) = tree.finish().unwrap();
+    let mut tree = Tree::open(store(), &root).unwrap();
+    assert_eq!(
+        tree.read_range("large", CHUNK - 1, CHUNK + 1).unwrap(),
+        [1, 2]
+    );
+    tree.write_at("large", 0, b"hello", false).unwrap();
+    let (head, stats) = tree.finish().unwrap();
+    assert_eq!(stats.new_objects, 3);
+    assert!(stats.bytes_stored < CHUNK + 1000);
+    let mut tree = Tree::open(store(), &head).unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE workspace_artifacts SET body=x'00' WHERE body=?1",
+        [vec![3u8; CHUNK]],
+    )
+    .unwrap();
+    assert_eq!(tree.read_range("large", 0, 5).unwrap(), b"hello");
+    assert_eq!(
+        tree.read_range("large", CHUNK * 2, usize::MAX).unwrap_err(),
+        "EIO"
+    );
+    assert_eq!(tree.read_file("large").unwrap_err(), "EIO");
 }
