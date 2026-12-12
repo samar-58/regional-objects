@@ -5,7 +5,7 @@ mod bridge;
 mod store;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
-pub use store::{ArtifactCache, Store, CHUNK};
+pub use store::{ArtifactCache, Store, Upload, CHUNK};
 
 pub type Result<T> = std::result::Result<T, &'static str>;
 pub const MAX_FILE: usize = 8 << 20;

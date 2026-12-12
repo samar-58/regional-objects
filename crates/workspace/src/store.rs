@@ -1,4 +1,4 @@
-//! Append-only object-scoped artifacts. Only trusted workers open the database.
+//! Append-only object-scoped artifacts. Only the owner and trusted workers access this database.
 use super::*;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
@@ -69,6 +69,20 @@ impl Store {
                 scope TEXT NOT NULL, digest TEXT NOT NULL, body BLOB NOT NULL,
                 PRIMARY KEY(scope,digest)
             ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS workspace_links (
+                scope TEXT NOT NULL, digest TEXT NOT NULL, owner TEXT NOT NULL,
+                PRIMARY KEY(scope,digest)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS workspace_uploads (
+                scope TEXT NOT NULL, id TEXT NOT NULL, spec TEXT NOT NULL, expires INTEGER NOT NULL,
+                PRIMARY KEY(scope,id)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS workspace_parts (
+                scope TEXT NOT NULL, id TEXT NOT NULL, offset INTEGER NOT NULL, data BLOB NOT NULL,
+                PRIMARY KEY(scope,id,offset),
+                FOREIGN KEY(scope,id) REFERENCES workspace_uploads(scope,id) ON DELETE CASCADE
+            ) WITHOUT ROWID;
+            PRAGMA foreign_keys=ON;
             CREATE TABLE IF NOT EXISTS workspace_usage (
                 scope TEXT PRIMARY KEY, bytes INTEGER NOT NULL, objects INTEGER NOT NULL
             ) WITHOUT ROWID;",
@@ -96,7 +110,10 @@ impl Store {
             .db
             .query_row(
                 "SELECT CASE WHEN length(body)<=?3 THEN body END
-             FROM workspace_artifacts WHERE scope=?1 AND digest=?2",
+             FROM workspace_artifacts WHERE scope=?1 AND digest=?2
+             UNION ALL SELECT CASE WHEN length(body)<=?3 THEN body END
+             FROM workspace_links l JOIN workspace_artifacts a ON a.scope=l.owner AND a.digest=l.digest
+             WHERE l.scope=?1 AND l.digest=?2 LIMIT 1",
                 params![scope, id, MAX_FILE as i64],
                 |r| r.get(0),
             )
@@ -384,5 +401,206 @@ impl Store {
             data.extend_from_slice(&part[start.saturating_sub(offset)..(end - offset).min(CHUNK)]);
         }
         Ok(Arc::new(data))
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Upload {
+    pub path: String,
+    pub size: usize,
+    pub sha256: String,
+    pub digest: String,
+    pub generation: u64,
+}
+
+impl Store {
+    pub fn begin(&self, id: &str, spec: &Upload) -> Result<()> {
+        check_path(&spec.path)?;
+        if spec.size > MAX_FILE
+            || spec.sha256.len() != 64
+            || !spec
+                .sha256
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err("EINVAL");
+        }
+        self.stage(|| {
+            self.db
+                .execute(
+                    "DELETE FROM workspace_uploads WHERE scope=?1 AND expires<=unixepoch()",
+                    [&self.scope],
+                )
+                .map_err(io)?;
+            let count: i64 = self
+                .db
+                .query_row(
+                    "SELECT count(*) FROM workspace_uploads WHERE scope=?1",
+                    [&self.scope],
+                    |r| r.get(0),
+                )
+                .map_err(io)?;
+            if let Ok(old) = self.upload(id) {
+                return if &old == spec {
+                    Ok(())
+                } else {
+                    Err("ECONFLICT")
+                };
+            }
+            if count >= 8 {
+                return Err("ENOSPC");
+            }
+            self.db
+                .execute(
+                    "INSERT INTO workspace_uploads VALUES(?1,?2,?3,unixepoch()+3600)",
+                    params![self.scope, id, serde_json::to_string(spec).map_err(io)?],
+                )
+                .map_err(io)?;
+            Ok(())
+        })
+    }
+    fn upload(&self, id: &str) -> Result<Upload> {
+        const SPEC: &str = "SELECT spec FROM workspace_uploads
+            WHERE scope=?1 AND id=?2 AND expires>unixepoch()";
+        let raw: String = self
+            .db
+            .query_row(SPEC, params![self.scope, id], |r| r.get(0))
+            .optional()
+            .map_err(io)?
+            .ok_or("ENOENT")?;
+        serde_json::from_str(&raw).map_err(io)
+    }
+    pub fn part(&self, id: &str, offset: usize, data: &[u8]) -> Result<()> {
+        const INSERT: &str = "INSERT OR IGNORE INTO workspace_parts VALUES (?1,?2,?3,?4)";
+        const SAME: &str = "SELECT data=?4 FROM workspace_parts
+            WHERE scope=?1 AND id=?2 AND offset=?3";
+        self.stage(|| {
+            let spec = self.upload(id)?;
+            if !offset.is_multiple_of(CHUNK)
+                || offset >= spec.size
+                || data.len() != (spec.size - offset).min(CHUNK)
+            {
+                return Err("EINVAL");
+            }
+            let values = params![self.scope, id, offset as i64, data];
+            if self.db.execute(INSERT, values).map_err(io)? == 0 {
+                let same: bool = self.db.query_row(SAME, values, |r| r.get(0)).map_err(io)?;
+                if !same {
+                    return Err("ECONFLICT");
+                }
+            }
+            Ok(())
+        })
+    }
+    pub fn parts(&self, id: &str) -> Result<Vec<i64>> {
+        self.upload(id)?;
+        let mut stmt = self
+            .db
+            .prepare("SELECT offset FROM workspace_parts WHERE scope=?1 AND id=?2 ORDER BY offset")
+            .map_err(io)?;
+        let rows = stmt
+            .query_map(params![self.scope, id], |r| r.get(0))
+            .map_err(io)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(io)
+    }
+    pub fn assemble(&self, id: &str) -> Result<(Upload, Vec<u8>)> {
+        let spec = self.upload(id)?;
+        let mut bytes = Vec::with_capacity(spec.size);
+        let mut stmt = self
+            .db
+            .prepare(
+                "SELECT offset,data FROM workspace_parts WHERE scope=?1 AND id=?2 ORDER BY offset",
+            )
+            .map_err(io)?;
+        let mut rows = stmt.query(params![self.scope, id]).map_err(io)?;
+        while let Some(row) = rows.next().map_err(io)? {
+            let part: Vec<u8> = row.get(1).map_err(io)?;
+            if row.get::<_, i64>(0).map_err(io)? != bytes.len() as i64
+                || bytes.len() + part.len() > spec.size
+            {
+                return Err("incomplete_upload");
+            }
+            bytes.extend(part);
+        }
+        if bytes.len() != spec.size {
+            return Err("incomplete_upload");
+        }
+        if format!("{:x}", Sha256::digest(&bytes)) != spec.sha256 {
+            return Err("checksum_mismatch");
+        }
+        Ok((spec, bytes))
+    }
+    pub fn discard(&self, id: &str) -> Result<()> {
+        self.db
+            .execute(
+                "DELETE FROM workspace_uploads WHERE scope=?1 AND id=?2",
+                params![self.scope, id],
+            )
+            .map_err(io)?;
+        Ok(())
+    }
+
+    /// Resolve each reachable hash to a physical owner, flattening fork chains.
+    /// Only metadata is copied. An unrelated or unpublished root is never linked.
+    pub fn fork_into(&self, root: &str, dest: &str) -> Result<()> {
+        let tenant = self
+            .scope
+            .strip_prefix("agent/")
+            .and_then(|s| s.split_once('/'))
+            .ok_or("EINVAL")?
+            .0;
+        if !dest.starts_with(&format!("agent/{tenant}/")) || dest == self.scope {
+            return Err("EINVAL");
+        }
+        const OWNER: &str = "SELECT scope FROM workspace_artifacts WHERE scope=?1 AND digest=?2
+            UNION ALL SELECT owner FROM workspace_links WHERE scope=?1 AND digest=?2
+            UNION ALL SELECT scope FROM workspace_artifacts WHERE scope=?3 AND digest=?2 LIMIT 1";
+        const LINK: &str = "INSERT OR IGNORE INTO workspace_links VALUES(?1,?2,?3)";
+        const COUNT: &str = "SELECT count(*) FROM workspace_links WHERE scope=?1";
+        self.stage(|| {
+            let mut linked: i64 = self.db.query_row(COUNT, [dest], |r| r.get(0)).map_err(io)?;
+            let mut queue = vec![(Kind::Dir, root.to_string())];
+            let mut seen = std::collections::HashSet::new();
+            while let Some((kind, id)) = queue.pop() {
+                if !seen.insert((kind, id.clone())) {
+                    continue;
+                }
+                if seen.len() > 250000 {
+                    return Err("ENOSPC");
+                }
+                let part = id.strip_prefix("chunks:");
+                let hash = part.unwrap_or(&id);
+                let owner: String = self
+                    .db
+                    .query_row(OWNER, params![self.scope, hash, self.layers], |r| r.get(0))
+                    .map_err(io)?;
+                if owner != dest {
+                    linked += self
+                        .db
+                        .execute(LINK, params![dest, hash, owner])
+                        .map_err(io)? as i64;
+                    if linked > 250000 {
+                        return Err("ENOSPC");
+                    }
+                }
+                if kind == Kind::Dir {
+                    let bytes = self.fetch(&owner, kind, hash)?.ok_or("EIO")?;
+                    let entries: BTreeMap<String, Entry> =
+                        serde_json::from_slice(&bytes).map_err(io)?;
+                    queue.extend(
+                        entries
+                            .into_values()
+                            .filter(|e| e.kind != Kind::Symlink)
+                            .map(|e| (e.kind, e.id)),
+                    );
+                } else if part.is_some() {
+                    let bytes = self.fetch(&owner, kind, hash)?.ok_or("EIO")?;
+                    let chunks: Vec<String> = serde_json::from_slice(&bytes).map_err(io)?;
+                    queue.extend(chunks.into_iter().map(|id| (Kind::File, id)));
+                }
+            }
+            Ok(())
+        })
     }
 }

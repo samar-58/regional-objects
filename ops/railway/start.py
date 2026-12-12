@@ -62,7 +62,7 @@ def prepare():
         if setup.returncode and setup.stderr.strip() != "agent already has a tree":
             raise SystemExit(f"Workspace setup failed for {name}: {setup.stderr.strip()}")
     grants = [dict(kind="agent", name=name) for name in names]
-    server = dict(REGIONAL_DB=str(AUTHORITY), REGIONAL_BIND=f"0.0.0.0:{port}",
+    server = dict(REGIONAL_DB=str(AUTHORITY), REGIONAL_WORKSPACE_DB=str(ARTIFACTS), REGIONAL_BIND=f"0.0.0.0:{port}",
                   REGIONAL_CREDENTIALS=json.dumps([dict(tenant=TENANT, token=token, external_tools=True)]),
                   REGIONAL_OBJECT_GRANTS=json.dumps([dict(tenant=TENANT, objects=grants)]))
     return worker, server

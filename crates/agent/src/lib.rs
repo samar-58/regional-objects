@@ -34,6 +34,10 @@ pub enum Command {
     Claim {
         call_id: String,
     },
+    PublishWorkspace {
+        base: Root,
+        action: tree::Action,
+    },
     ImportTree {
         inline_digest: String,
         digest: String,
@@ -273,52 +277,11 @@ impl Tool {
                 github_label(title, 256)?;
                 return bounded(body, MAX_TEXT);
             }
-            // Retain deserialization for old records. Never persist new signed URLs.
-            Self::ImportArchive { .. } => return Err("use the workspace import endpoint".into()),
-            Self::Changes { base } => {
-                return if base.len() == 64
-                    && base
-                        .bytes()
-                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-                {
-                    Ok(())
-                } else {
-                    Err("invalid tree digest".into())
-                };
-            }
-            Self::WriteBlob {
-                path, offset, data, ..
-            } => {
-                return if data.len() <= 28 * 1024
-                    && *offset <= 8 << 20
-                    && path.len() <= 512
-                    && path.split('/').all(|p| {
-                        !p.is_empty()
-                            && p.len() <= 255
-                            && p != "."
-                            && p != ".."
-                            && !p.contains(char::is_control)
-                    }) {
-                    Ok(())
-                } else {
-                    Err("invalid blob write".into())
-                };
-            }
-            Self::ReadBlob { path, offset } => {
-                return if *offset <= 8 << 20
-                    && path.len() <= 512
-                    && path.split('/').all(|p| {
-                        !p.is_empty()
-                            && p.len() <= 255
-                            && p != "."
-                            && p != ".."
-                            && !p.contains(char::is_control)
-                    }) {
-                    Ok(())
-                } else {
-                    Err("invalid workspace path".into())
-                };
-            }
+            // Keep decoding old calls. Bulk transfers never enter new run histories.
+            Self::ImportArchive { .. }
+            | Self::Changes { .. }
+            | Self::WriteBlob { .. }
+            | Self::ReadBlob { .. } => return Err("use the workspace API".into()),
         };
         validate_path(path)
     }
@@ -563,6 +526,8 @@ struct State {
     files: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace: Option<Root>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    versions: Option<tree::Versions>,
 }
 
 fn is_zero(count: &usize) -> bool {
@@ -979,6 +944,7 @@ impl State {
                 Ok(json!({"run_id":run_id,"status":self.runs[r].status}))
             }
             Command::Claim { call_id } => self.claim(call_id),
+            Command::PublishWorkspace { base, action } => self.publish_workspace(base, action),
             Command::ImportTree {
                 inline_digest,
                 digest,
@@ -1238,6 +1204,7 @@ const GITHUB_STORAGE_VERSION: i64 = 6;
 const WORKSPACE_TOOLS_STORAGE_VERSION: i64 = 7;
 const OFFLINE_STORAGE_VERSION: i64 = 8;
 const TREE_STORAGE_VERSION: i64 = 9;
+const VERSIONS_STORAGE_VERSION: i64 = 10;
 const INSPECT_VERSION: i64 = 1;
 
 fn load(tx: &Transaction) -> Result<State, String> {
@@ -1263,11 +1230,13 @@ fn load(tx: &Transaction) -> Result<State, String> {
             | GITHUB_STORAGE_VERSION
             | WORKSPACE_TOOLS_STORAGE_VERSION
             | OFFLINE_STORAGE_VERSION
-            | TREE_STORAGE_VERSION),
+            | TREE_STORAGE_VERSION
+            | VERSIONS_STORAGE_VERSION),
             body,
         )) => {
             let mut state: State = serde_json::from_str(&body).map_err(error)?;
-            if (version == TREE_STORAGE_VERSION) != state.workspace.is_some()
+            if (version >= TREE_STORAGE_VERSION) != state.workspace.is_some()
+                || (version == VERSIONS_STORAGE_VERSION) != state.versions.is_some()
                 || state.workspace.is_some() && !state.files.is_empty()
             {
                 return Err("invalid workspace format".into());

@@ -1275,10 +1275,12 @@ name = "regional-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "futures-util",
  "regional-log",
  "regional-replica",
  "regional-runtime",
  "regional-store",
+ "regional-workspace",
  "rusqlite",
  "serde",
  "serde_json",
