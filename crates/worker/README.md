@@ -62,9 +62,37 @@ An experimental alternative bundles V8, Unkernel and the runner in a single Rust
 
 Use a trusted, immutable absolute executable path. The [build and qualification guide](../../qualification/unkernel/embedded/README.md) describes the tested host and limitations. The worker still starts one killable process per command and clears its environment. The embedded option fingerprints the binary and JIT setting. Switching hosts changes the execution identity. Existing Node configurations continue to select Node.
 
-For Node, the worker fingerprints the installed Node executable, guest modules, bundled kernel and JIT setting once at startup. Install the locked npm package and keep those paths immutable while the worker runs. Keep grants and package contents consistent across workers. A changed image, lost grant or exhausted budget stops a pending retry. Drain in-flight work before changing the guest deployment. Upgrade all object readers before starting these workers. An offline claim permanently upgrades that object to storage format 8.
+For Node, the worker fingerprints the installed Node executable, guest modules, bundled kernel and JIT setting once at startup. Install the locked npm package and keep those paths immutable while the worker runs. Keep grants and package contents consistent across workers. A changed image, lost grant or exhausted budget stops a pending retry. Drain in-flight work before changing the guest deployment. Upgrade all object readers before starting these workers. An offline claim raises the object’s storage format to at least 8.
 
 The first interrupted attempt becomes eligible for one retry when its 35-second alarm fires. A local worker delivers agent alarms during discovery. In remote mode the server runs the scheduler. Synchronize worker and server clocks within four seconds. The [recovery drill](../../ops/demo/README.md#offline-guest-recovery) tests both SQLite and replicated-log ownership.
+
+### Durable workspaces
+
+Use the [embedded build](../../qualification/unkernel/embedded/README.md#build-and-exercise) and add an absolute `workspace_db` path to the guest configuration. All workers serving these agents need access to the same artifact database. Store it outside the checkout, separately from the owner database.
+
+```json
+{"embedded_v8":"/opt/regional/bin/regional-embedded-guest","workspace_db":"/var/lib/regional/artifacts.sqlite","tenants":["demo"]}
+```
+
+With the same owner settings and `REGIONAL_GUEST_CONFIG` as the worker, choose one import per agent. The first example migrates the existing inline files. The second imports a trusted, quiescent directory into an empty agent. Both require an idle agent and permanently upgrade it to storage format 9. Other agents keep their inline files.
+
+```sh
+regional-worker import-workspace agent/demo/existing
+regional-worker import-workspace agent/demo/new /srv/checkout
+```
+
+To share a dependency directory within a tenant, run `regional-worker import-layer demo /srv/dependencies`. Use the returned `digest` in place of `DIGEST` below. Each `--layer` adds one top-level directory. The checkout must leave that name free. A write under the mounted directory creates private artifacts for that agent.
+
+```sh
+regional-worker import-workspace agent/demo/one /srv/source --layer vendor DIGEST
+regional-worker import-workspace agent/demo/two /srv/source --layer vendor DIGEST
+```
+
+Shell commands use the lazy mount at `/work`. Native tools use the same published tree with the existing text and path validation. Native reads and edits support 4 KiB UTF-8 files. Native listing returns at most 1,024 paths in a 32 KiB result. Use the shell for binary files and larger directories. Each attempt loads whole files on first read, up to 8 MiB per file and 64 MiB of resident file data. Directories hold at most 4,096 entries. Imports and attempts have a 65,536-node limit. Paths are bounded to 512 bytes with UTF-8 names. Symlinks must be relative and exclude empty, dot and parent components.
+
+The worker checks SHA-256 digests on storage reads and caches up to 16 MiB or 4,096 immutable artifacts per process. Set `REGIONAL_WORKSPACE_METRICS=1` for per-attempt logical reads, cache hits and newly stored bytes. Each agent and each tenant layer pool has a separate quota of 2 GiB and 250,000 artifacts, including old versions and unpublished stages. Collection is disabled. Allow space for history.
+
+The owner persists the digest and generation. The separate SQLite database holds the file data even with replicated-log ownership. For a cold move, stop writers, back up both stores, restore the matching artifact database and configure the replacement worker before resuming. An owner-only backup omits file contents. See the [workspace drill](../../ops/demo/README.md#durable-workspace-drill).
 
 ## Daytona
 

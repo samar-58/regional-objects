@@ -25,6 +25,7 @@ from pathlib import Path
 import secrets
 import shutil
 import signal
+import subprocess
 import tempfile
 from threading import Event, Thread
 import time
@@ -89,7 +90,7 @@ def relay(stack, owner, token, held):
             op = command.get("op")
             targeted = command.get("call_id") == "line:2"
             # A patch exists in private output only. Never forward it before the kill.
-            if targeted and case in ("append", "agent") and op == "workspace_result":
+            if targeted and case in ("append", "agent") and op in ("workspace_result", "tree_result"):
                 held[case] = (self.path, body, None)
                 release.wait(32)
                 return
@@ -105,7 +106,7 @@ def relay(stack, owner, token, held):
             # The owner has committed. The worker never sees this response.
             if targeted and response.status == 200 and (
                 (case == "claim" and op == "offline_claim") or
-                (case == "publish" and op == "workspace_result")
+                (case == "publish" and op in ("workspace_result", "tree_result"))
             ):
                 held[case] = (self.path, body, json.loads(data))
                 release.wait(32)
@@ -127,7 +128,7 @@ def relay(stack, owner, token, held):
     return server.server_port
 
 
-def verify(state, case):
+def verify(state, case, tree):
     if case == "agent":
         calls = state["calls"]
         require([c["kind"] for c in calls] == ["model", "sandbox", "model"] and
@@ -137,7 +138,11 @@ def verify(state, case):
         require([m["role"] for m in state["runs"][0]["transcript"]] ==
                 ["user", "assistant", "tool", "assistant"], "duplicate model continuation")
         return
-    require(state["files"] == {"note": LINE}, f"{case}: expected exactly one line")
+    if tree:
+        require(not state["files"] and state["workspace"]["generation"] == 3,
+                f"{case}: duplicate tree publication")
+    else:
+        require(state["files"] == {"note": LINE}, f"{case}: expected exactly one line")
     calls = state["calls"]
     require([c["kind"] for c in calls] == ["tool", "sandbox", "tool"] and
             all(c["status"] == "completed" for c in calls), f"{case}: unexpected ledger")
@@ -174,18 +179,26 @@ def drill(work, binaries, backend, engine):
                  [("owner", owner)])
         return port, owner
 
-    def start_worker(stack, port):
-        return stack.enter_context(child([binaries / "regional-worker"], work, env={
+    def worker_env(port):
+        return {
             "REGIONAL_RUNTIME_URL": f"http://127.0.0.1:{port}",
             "REGIONAL_WORKER_TOKEN": worker_token,
             "REGIONAL_GUEST_CONFIG": str(config),
             "REGIONAL_MODEL": "scripted",
-        }))
+        }
 
+    def start_worker(stack, port):
+        return stack.enter_context(child([binaries / "regional-worker"], work, env=worker_env(port)))
+
+    tree = "workspace_db" in engine
     with ExitStack() as storage, ExitStack() as stack:
         if backend == "log":
             env.update(replicas(storage, work, binaries))
         port, owner = start_owner(stack, "original")
+        if tree:
+            for case in CASES:
+                subprocess.run([binaries / "regional-worker", "import-workspace", f"agent/{case}/demo"],
+                               cwd=work, env=worker_env(port), check=True, stdout=subprocess.DEVNULL)
         admitted = {case: send(port, token, AGENT, "submit", admission(case))
                     for case, token in tokens.items()}
         held = {}
@@ -197,8 +210,12 @@ def drill(work, binaries, backend, engine):
         for case, (_, body, reply) in held.items():
             if case in ("append", "publish"):
                 cmd = json.loads(body)["command"]
-                require(cmd["exit_code"] == 0 and cmd["changes"] == {"note": LINE},
-                        f"{case}: missing private guest append")
+                if tree:
+                    require(cmd["result"]["exit_code"] == 0 and cmd["digest"] != cmd["base"]["digest"],
+                            f"{case}: missing private tree edit")
+                else:
+                    require(cmd["exit_code"] == 0 and cmd["changes"] == {"note": LINE},
+                            f"{case}: missing private guest append")
             if reply is not None:
                 field = "claimed" if case == "claim" else "accepted"
                 require(reply["fresh"] and reply["receipt"]["reply"][field],
@@ -212,8 +229,13 @@ def drill(work, binaries, backend, engine):
                 require([c["status"] for c in state["calls"]] == ["completed", "started"],
                         "model result did not survive the crash")
                 continue
-            require(state["files"] == {"note": LINE if published else ""},
-                    f"{case}: wrong files after crash")
+            if tree:
+                pin = state["calls"][1]["offline"]["base"]
+                expected = {"generation": 2, "digest": json.loads(held[case][1])["command"]["digest"]} if published else pin
+                require(state["workspace"] == expected and not state["files"], f"{case}: wrong crash root")
+            else:
+                require(state["files"] == {"note": LINE if published else ""},
+                        f"{case}: wrong files after crash")
             statuses = ["completed", "completed" if published else "started", "pending"]
             require([c["status"] for c in state["calls"]] == statuses,
                     f"{case}: wrong ledger after crash")
@@ -230,7 +252,7 @@ def drill(work, binaries, backend, engine):
                 if state["runs"][0]["status"] == "active":
                     continue
                 require(state["runs"][0]["status"] == "completed", f"{case}: failed run")
-                verify(state, case)
+                verify(state, case, tree)
                 require(send(port, token, AGENT, "submit", admission(case)) == admitted[case],
                         f"{case}: changed admission receipt")
                 path, body, reply = held[case]
@@ -257,9 +279,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--backend", choices=["sqlite", "log"], default="sqlite")
     parser.add_argument("--embedded-v8", type=Path, help="use the standalone Rust/V8 guest binary")
+    parser.add_argument("--tree", action="store_true", help="exercise durable mounts with --embedded-v8")
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/debug")
     args = parser.parse_args()
     os.umask(0o077)
+    if args.tree and not args.embedded_v8:
+        parser.error("--tree requires --embedded-v8")
     if args.embedded_v8:
         engine = {"embedded_v8": str(args.embedded_v8.resolve(strict=True))}
     else:
@@ -269,4 +294,6 @@ if __name__ == "__main__":
             raise SystemExit("Install Node 24.6+ and run npm ci --prefix guest-shell")
         engine = {"node": node, "package_dir": str(guest)}
     with tempfile.TemporaryDirectory(prefix="ro-guest-recovery-") as directory:
+        if args.tree:
+            engine["workspace_db"] = str(Path(directory) / "artifacts.sqlite")
         drill(Path(directory), args.bin_dir.resolve(), args.backend, engine)
