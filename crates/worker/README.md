@@ -141,16 +141,11 @@ Shell commands use the lazy mount at `/work`. Native tools use the same publishe
 
 #### Repository archives
 
-Three native tools let a trusted client move a whole repository through a tree workspace without a shell or VM.
+Use the [authenticated workspace API](../../docs/workspace-api.md) for repository archives, file transfers, diffs, checkpoints and forks. Configure the owner with the same artifact database as the workers. The trusted client streams the archive to the owner. New bulk tools in agent runs are rejected. The worker still understands previously recorded calls and never fetches signed archive URLs.
 
-- `{"op":"import_archive","url":"https://codeload.github.com/...","sha":"<40 hex>"}` replaces the workspace with a GitHub source archive. The worker accepts only `https://codeload.github.com` URLs and follows no redirects, so a submitted URL cannot reach internal services. Pass the short-lived signed URL GitHub returns for `GET /repos/{owner}/{repo}/tarball/{sha}`. The URL is stored with the call, and its token expires within minutes. The archive must match `sha` when it records a commit. Archives are limited to 256 MiB compressed. Files over 8 MiB, special files and symlinks that leave the tree are skipped and listed. A repository over the 64 MiB resident limit fails without changing the workspace.
-- `{"op":"changes","base":"<tree digest>"}` lists paths that differ from an earlier root, such as the digest published by the import, with status, size, executable bit and symlink target. Unchanged subtrees are skipped without loading.
-- `{"op":"read_blob","path":"...","offset":0}` returns up to 20 KiB of one file as base64, with its size and an `eof` flag.
-- `{"op":"write_blob","path":"...","offset":0,"data":"<base64>","truncate":true}` writes up to 28 KiB of base64 at an offset, creating the file and parents. `truncate` empties the file first, so consecutive chunks in one batch replace a file of up to 8 MiB.
+Files larger than 256 KiB have an immutable chunk manifest. Range reads in the HTTP service verify only the chunks they touch. A guest still materializes a file when first accessed. Archive staging periodically releases file bodies, so the 64 MiB resident limit applies to a guest attempt and does not cap total repository size.
 
-`changes` and `read_blob` cannot mutate the tree. Inline workspaces return `tree_workspace_required`.
-
-The worker checks SHA-256 digests on storage reads and caches up to 16 MiB or 4,096 immutable artifacts per process. Set `REGIONAL_WORKSPACE_METRICS=1` for per-attempt logical reads, cache hits and newly stored bytes. Each agent and each tenant layer pool has a separate quota of 2 GiB and 250,000 artifacts, including old versions and unpublished stages. Collection is disabled. Allow space for history.
+The worker checks SHA-256 digests on storage reads and caches up to 16 MiB or 4,096 immutable artifacts per process. Set `REGIONAL_WORKSPACE_METRICS=1` for per-attempt logical reads, cache hits and newly stored bytes. Each agent and each tenant layer pool has a separate quota of 2 GiB and 250,000 artifacts, including old versions and unpublished stages. Allow space for history. [Offline compaction](../../ops/README.md#tree-workspaces) can reclaim unreachable artifacts in a new SQLite backup pair.
 
 The owner persists the digest and generation. The separate SQLite database holds the file data even with replicated-log ownership. For a cold move, stop writers, back up both stores, restore the matching artifact database and configure the replacement worker before resuming. An owner-only backup omits file contents. See the [workspace drill](../../ops/demo/README.md#durable-workspace-drill).
 

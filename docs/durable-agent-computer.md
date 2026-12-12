@@ -88,7 +88,9 @@ The [worker import commands](../crates/worker/README.md#durable-workspaces) opt 
 
 The [Rust filesystem](../crates/workspace/src/lib.rs) fetches a directory manifest when a command enters that directory and verifies a whole file on its first read. The worker caches verified immutable bytes across commands. A tenant can import a shared dependency tree once. Writes under that tree create private blobs and manifests. The embedded Linux mount receives filesystem replies over pipes. Host paths, database credentials and artifact identifiers stay in the worker.
 
-The worker stages changed files and ancestor manifests before proposing a new root. The [owner](../crates/agent/src/tree.rs) checks the run, ordered call, generation, digest and shell attempt, then publishes the result and advances the generation in one turn. A failed integrity check discards the overlay even when the command masks the error. Unpublished stages remain unreachable from the agent. Quotas include these bytes until collection is implemented.
+The [workspace API](workspace-api.md) lets a trusted client stream a commit-pinned archive, upload files, read byte ranges and page through changes outside the run transcript. The owner accepts a staged root only while idle and only against the expected digest and generation. Import origins and named checkpoints keep roots available across edits. Forks grant the destination access to the reachable immutable hashes and keep future writes private. Large files use 256 KiB chunks. A range read verifies the manifest and intersecting pieces. A guest still loads the whole file on first access.
+
+The worker stages changed files and ancestor manifests before proposing a new root. The [owner](../crates/agent/src/tree.rs) checks the run, ordered call, generation, digest and shell attempt, then publishes the result and advances the generation in one turn. A failed integrity check discards the overlay even when the command masks the error. Unpublished stages remain unreachable from the agent. Quotas include these bytes until an operator restores a compacted backup pair.
 
 ## Delivery order
 
@@ -103,7 +105,7 @@ The worker stages changed files and ancestor manifests before proposing a new ro
 
 **Crash drill.** The [recovery harness](../ops/demo/guest_recovery.py) kills both processes at three publication boundaries. Each external batch ends with one appended line and one read. A fourth run uses a scripted model, loses the private guest output and resumes with one assistant continuation. The [runtime tests](../crates/runtime/tests/offline.rs) cover late writes during replacement, cancellation, revoked grants, invalid trees, retry exhaustion and external effects. Run the [local instructions](../ops/demo/README.md#offline-guest-recovery) after changes to the worker, runtime or guest.
 
-**Remaining durability work.** The artifact database is local even with replicated-log ownership. A replacement machine needs the matching artifacts. Qualify a second-machine restore and test publication and backup races before enabling garbage collection.
+**Remaining durability work.** The artifact database is local even with replicated-log ownership. A replacement machine needs the matching artifacts. The [offline SQLite snapshot tool](../ops/README.md#tree-workspaces) compacts a new backup pair using all retained roots and fork links. Cross-machine artifact replication and live garbage collection remain open.
 
 ## Why a memory snapshot alone is insufficient
 

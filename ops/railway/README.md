@@ -2,6 +2,8 @@
 
 This service runs one trusted user's offline commands in the embedded Unkernel guest. It provides an authenticated HTTP API for `agent/owner/personal`. There is no model account, GitHub grant, interactive terminal or web dashboard in this image. A bearer token grants full access to that workspace. Keep it private.
 
+The launcher sets `REGIONAL_WORKSPACE_DB` to the worker artifact database after preparing all configured agents. The same token can import archives, replace files and fork between those workspaces. Review the [workspace API upgrade steps](../../docs/workspace-api.md) before updating existing installations. Client and reverse proxy limits may be lower than the runtime limits.
+
 ## Use the linked deployment
 
 From this repository on a computer signed into the linked Railway project, run
