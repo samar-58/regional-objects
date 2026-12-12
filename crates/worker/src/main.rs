@@ -4,10 +4,13 @@ mod backend;
 mod effects;
 mod github;
 mod guest;
+#[cfg(target_os = "linux")]
+mod linux;
 mod runtime;
 mod schedule;
 #[cfg(test)]
 mod tests;
+mod tree;
 
 use agent_driver::{Driver, Receipt, Result, Runtime as DriverRuntime};
 use effects::{Mode, Remote};
@@ -62,8 +65,10 @@ impl DriverRuntime for Object {
             && serde_json::to_vec(&cmd).map_err(|e| e.to_string())?.len()
                 > self.runtime.max_command_bytes()
         {
-            cmd = serde_json::json!({"op":"sandbox_result", "call_id":cmd["call_id"],
-                "exit_code":125, "text":"Workspace changes exceed the atomic result limit; no files were committed."});
+            cmd["changes"] = serde_json::json!({});
+            cmd["exit_code"] = 125.into();
+            cmd["text"] =
+                "Workspace changes exceed the atomic result limit. No files were committed.".into();
         }
         let (fresh, result) = self.runtime.send_fresh(&self.key, id, cmd)?;
         Ok(if fresh {
@@ -221,7 +226,7 @@ fn turn(
         driver = driver.with_sandbox_budget(limit);
     }
     if let Some(config) = guest {
-        driver = driver.with_workspace_shell(guest::Shell::new(config, shutdown.clone()));
+        driver = driver.with_workspace_shell(guest::Shell::new(config, key, shutdown.clone()));
     } else if authorized {
         driver = driver.with_sandbox(remote);
     }
@@ -266,6 +271,24 @@ fn run() -> Result<()> {
     let runtime_config = RuntimeConfig::from_env()?;
     let db = PathBuf::from(env::var_os("REGIONAL_DB").unwrap_or_else(|| "authority.sqlite".into()));
     let args: Vec<_> = env::args().skip(1).collect();
+    if let [op, tenant, source] = args.as_slice() {
+        if op == "import-layer" {
+            let cfg =
+                guest::Config::load(service()?.as_ref())?.ok_or("missing guest configuration")?;
+            return tree::import_layer(&cfg, tenant, std::path::Path::new(source));
+        }
+    }
+    if let [op, key, rest @ ..] = args.as_slice() {
+        if op == "import-workspace" {
+            let cfg =
+                guest::Config::load(service()?.as_ref())?.ok_or("missing guest configuration")?;
+            let mut object = Object {
+                runtime: runtime_config.open(&db)?,
+                key: key.clone(),
+            };
+            return tree::import(&mut object, &cfg, rest);
+        }
+    }
     if let [op, key, call] = args.as_slice() {
         if op != "recover-github-pr" {
             return Err("unknown subcommand".into());
@@ -296,7 +319,7 @@ fn run() -> Result<()> {
     }
     if !args.is_empty() {
         return Err(
-            "usage: regional-worker [mark-unknown agent/TENANT/NAME CALL_ID ACTOR REASON | recover-github-pr agent/TENANT/NAME CALL_ID]".into(),
+            "usage: regional-worker [import-layer TENANT DIR | import-workspace agent/TENANT/NAME [DIR [--layer NAME DIGEST]...] | mark-unknown agent/TENANT/NAME CALL_ID ACTOR REASON | recover-github-pr agent/TENANT/NAME CALL_ID]".into(),
         );
     }
     let stop = Arc::new(AtomicBool::new(false));

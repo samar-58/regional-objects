@@ -36,11 +36,22 @@ pub trait Handler: Send + Sync + 'static {
     fn admit_external(&self, _command: &Value) -> Result<(), String> {
         Ok(())
     }
+    /// Gate for commands arriving on public tenant ingress (such as the HTTP
+    /// `/v1/{kind}/{name}/events` route).
+    ///
+    /// Fails closed by default so custom types cannot accidentally expose
+    /// internal, operator or alarm commands over HTTP. Override this to
+    /// allowlist public commands explicitly. Every public command also passes
+    /// [`Handler::admit_external`].
+    fn admit_public(&self, _command: &Value) -> Result<(), String> {
+        Err("public ingress is not enabled for this object kind".into())
+    }
 }
 
 pub type ApplyFn = fn(&Transaction<'_>, &Value) -> Result<Value, String>;
 pub type InspectFn = fn(&Transaction<'_>) -> Result<Value, String>;
 pub type PendingFn = fn(&Transaction<'_>) -> Result<Option<Value>, String>;
+pub type AdmitFn = fn(&Value) -> Result<(), String>;
 
 /// Adapts free functions such as `regional_agent::apply` / `inspect`.
 #[derive(Clone, Copy)]
@@ -48,6 +59,8 @@ pub struct FnHandler {
     pub apply: ApplyFn,
     pub inspect: InspectFn,
     pub pending: Option<PendingFn>,
+    pub admit_external: Option<AdmitFn>,
+    pub admit_public: Option<AdmitFn>,
 }
 
 impl FnHandler {
@@ -56,10 +69,20 @@ impl FnHandler {
             apply,
             inspect,
             pending: None,
+            admit_external: None,
+            admit_public: None,
         }
     }
     pub fn with_pending(mut self, pending: PendingFn) -> Self {
         self.pending = Some(pending);
+        self
+    }
+    pub fn with_admit_external(mut self, admit_external: AdmitFn) -> Self {
+        self.admit_external = Some(admit_external);
+        self
+    }
+    pub fn with_admit_public(mut self, admit_public: AdmitFn) -> Self {
+        self.admit_public = Some(admit_public);
         self
     }
 }
@@ -75,6 +98,21 @@ impl Handler for FnHandler {
         match self.pending {
             Some(f) => f(tx),
             None => Ok(None),
+        }
+    }
+    fn admit_external(&self, command: &Value) -> Result<(), String> {
+        match self.admit_external {
+            Some(f) => f(command),
+            None => Ok(()),
+        }
+    }
+    fn admit_public(&self, command: &Value) -> Result<(), String> {
+        match self.admit_public {
+            Some(f) => {
+                f(command)?;
+                self.admit_external(command)
+            }
+            None => Err("public ingress is not enabled for this object kind".into()),
         }
     }
 }
@@ -142,6 +180,15 @@ pub struct AgentHandler {
     pub apply: ApplyFn,
     pub inspect: InspectFn,
     pub cleanup: Option<CleanupFn>,
+    pub admit_public: Option<AdmitFn>,
+}
+
+#[cfg(feature = "agent")]
+fn admit_regional_agent_public(command: &Value) -> Result<(), String> {
+    if regional_agent::is_internal(command) {
+        return Err("internal command is not allowed on public ingress".into());
+    }
+    Ok(())
 }
 
 impl AgentHandler {
@@ -150,7 +197,13 @@ impl AgentHandler {
             apply,
             inspect,
             cleanup,
+            admit_public: None,
         }
+    }
+
+    pub fn with_admit_public(mut self, admit_public: AdmitFn) -> Self {
+        self.admit_public = Some(admit_public);
+        self
     }
 
     #[cfg(feature = "agent")]
@@ -160,6 +213,7 @@ impl AgentHandler {
             regional_agent::inspect,
             Some(regional_agent::has_pending_cleanup),
         )
+        .with_admit_public(admit_regional_agent_public)
     }
 }
 
@@ -199,6 +253,13 @@ pub fn agent_readiness(view: &Value, cleanup: bool) -> Option<Value> {
 }
 
 impl Handler for AgentHandler {
+    fn admit_external(&self, command: &Value) -> Result<(), String> {
+        if command["op"] == "offline_expire" {
+            return Err("only the scheduler can expire an offline attempt".into());
+        }
+        Ok(())
+    }
+
     fn apply(&self, tx: &Transaction<'_>, command: &Value) -> Result<Value, String> {
         (self.apply)(tx, command)
     }
@@ -212,6 +273,12 @@ impl Handler for AgentHandler {
         };
         let view = (self.inspect)(tx)?;
         Ok(agent_readiness(&view, cleanup))
+    }
+    fn admit_public(&self, command: &Value) -> Result<(), String> {
+        match self.admit_public {
+            Some(f) => f(command),
+            None => Err("public ingress is not enabled for this agent handler".into()),
+        }
     }
 }
 

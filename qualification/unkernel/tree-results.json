@@ -1,0 +1,86 @@
+[
+  {
+    "backend": "sqlite",
+    "sdk": "0.3.0-261211-8c60aa6",
+    "initialRoot": "5a8f0dcc68c6375f8cf63b724583428a1a059c60b6cb087c61d4784df9249c79",
+    "initialBytes": 11782,
+    "stages": [
+      {
+        "stage": "break",
+        "passed": 6,
+        "root": "5948fe827c0e7f6b690fdb2483afe4448c42aaadf03a37a2804e1c5e77f86dcd",
+        "projectBytesRead": 11782,
+        "dedupCheckBytesRead": 4699,
+        "dependencyBytesRead": 1668283,
+        "newArtifacts": 3,
+        "artifactBytesWritten": 7083,
+        "resultCommandBytes": 268
+      },
+      {
+        "stage": "repair",
+        "passed": 5,
+        "root": "5a8f0dcc68c6375f8cf63b724583428a1a059c60b6cb087c61d4784df9249c79",
+        "projectBytesRead": 11782,
+        "dedupCheckBytesRead": 11782,
+        "dependencyBytesRead": 1668283,
+        "newArtifacts": 0,
+        "artifactBytesWritten": 0,
+        "resultCommandBytes": 268
+      },
+      {
+        "stage": "verify",
+        "passed": 6,
+        "root": "5a8f0dcc68c6375f8cf63b724583428a1a059c60b6cb087c61d4784df9249c79",
+        "projectBytesRead": 11782,
+        "dedupCheckBytesRead": 11782,
+        "dependencyBytesRead": 1668283,
+        "newArtifacts": 0,
+        "artifactBytesWritten": 0,
+        "resultCommandBytes": 193
+      }
+    ],
+    "corruptionRejected": true
+  },
+  {
+    "backend": "log",
+    "sdk": "0.3.0-261211-8c60aa6",
+    "initialRoot": "5a8f0dcc68c6375f8cf63b724583428a1a059c60b6cb087c61d4784df9249c79",
+    "initialBytes": 11782,
+    "stages": [
+      {
+        "stage": "break",
+        "passed": 6,
+        "root": "5948fe827c0e7f6b690fdb2483afe4448c42aaadf03a37a2804e1c5e77f86dcd",
+        "projectBytesRead": 11782,
+        "dedupCheckBytesRead": 4699,
+        "dependencyBytesRead": 1668283,
+        "newArtifacts": 3,
+        "artifactBytesWritten": 7083,
+        "resultCommandBytes": 268
+      },
+      {
+        "stage": "repair",
+        "passed": 5,
+        "root": "5a8f0dcc68c6375f8cf63b724583428a1a059c60b6cb087c61d4784df9249c79",
+        "projectBytesRead": 11782,
+        "dedupCheckBytesRead": 11782,
+        "dependencyBytesRead": 1668283,
+        "newArtifacts": 0,
+        "artifactBytesWritten": 0,
+        "resultCommandBytes": 268
+      },
+      {
+        "stage": "verify",
+        "passed": 6,
+        "root": "5a8f0dcc68c6375f8cf63b724583428a1a059c60b6cb087c61d4784df9249c79",
+        "projectBytesRead": 11782,
+        "dedupCheckBytesRead": 11782,
+        "dependencyBytesRead": 1668283,
+        "newArtifacts": 0,
+        "artifactBytesWritten": 0,
+        "resultCommandBytes": 193
+      }
+    ],
+    "corruptionRejected": true
+  }
+]

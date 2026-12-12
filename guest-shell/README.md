@@ -1,6 +1,6 @@
 # Guest shell runner
 
-An opt-in, offline shell for the agent worker. Each invocation is one disposable Node process. It boots an [unkernel](https://github.com/pithings/unkernel) Linux guest from the bundled kernel and initramfs, which provide busybox. Nothing is downloaded. The guest runs `sh -c <command>` in an in-memory `/work` holding the request's files. The runner prints the result and exits.
+An opt-in, offline shell for the agent worker. The default host uses one disposable Node process per invocation. The [experimental Rust/V8 host](../qualification/unkernel/embedded/README.md) embeds the same [runner](src/runner.mjs) and protocol. It boots an [unkernel](https://github.com/pithings/unkernel) Linux guest from the bundled kernel and initramfs, which provide busybox. Nothing is downloaded. The guest runs `sh -c <command>` in an in-memory `/work` holding the request's files. The runner prints the result and exits.
 
 ## Invoke
 
@@ -16,10 +16,12 @@ printf '%s' '{"command":"sort names.txt","files":{"names.txt":"b\na\n"}}' | ./bi
 node --experimental-wasm-jspi --disable-warning=ExperimentalWarning \
      --permission --allow-fs-read=<this directory> \
      --max-old-space-size=128 --max-semi-space-size=16 \
-     <this directory>/src/main.mjs [--timeout-ms=N] [--memory-mib=N]
+     <this directory>/src/main.mjs [--timeout-ms=N] [--memory-mib=N] [--no-jit]
 ```
 
-Node 24.6 or later is required. `--timeout-ms` sets the internal command limit: the default is 20000, and values from 100 to 600000 are accepted. `--memory-mib` sets the guest RAM: the default is 64, and values from 32 to 512 are accepted. Any other argument is rejected. The caller should still kill the process on its own deadline and pass a minimal environment. The runner clears its environment before reading the request.
+The Node entry point requires Node 24.6 or later. `--timeout-ms` sets the internal command limit: the default is 20000, and values from 100 to 600000 are accepted. `--memory-mib` sets the guest RAM: the default is 64, and values from 32 to 512 are accepted. Any other argument is rejected. The caller should still kill the process on its own deadline and pass a minimal environment. The runner clears its environment before reading the request.
+
+`--no-jit` tells Unkernel to interpret arm64 guest programs. This reduces host memory use for short commands and can slow CPU-heavy commands enough to hit the same deadline. The Linux kernel still runs as WebAssembly. The default enables Unkernel's JIT. The [worker configuration](../crates/worker/README.md#offline-guest-and-external-agents) selects this setting for a deployment.
 
 ## Contract
 

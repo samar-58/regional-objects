@@ -1,0 +1,44 @@
+{
+  "host": "Apple M2, 8 GiB, macOS arm64, Node v25.9.0",
+  "guestMiB": 64,
+  "projectSdk": "0.3.0-261211-8c60aa6",
+  "project": [
+    {"jit": true, "compiledBlocks": 422, "firstPeakRssMiB": 342, "firstGuestMs": 4027},
+    {"jit": false, "compiledBlocks": 0, "firstPeakRssMiB": 235, "firstGuestMs": 5041},
+    {"jit": false, "compiledBlocks": 0, "firstPeakRssMiB": 244, "firstGuestMs": 4714},
+    {"jit": true, "compiledBlocks": 467, "firstPeakRssMiB": 362, "firstGuestMs": 4714},
+    {"jit": true, "compiledBlocks": 423, "firstPeakRssMiB": 367, "firstGuestMs": 4273},
+    {"jit": false, "compiledBlocks": 0, "firstPeakRssMiB": 240, "firstGuestMs": 4834},
+    {"jit": false, "compiledBlocks": 0, "firstPeakRssMiB": 245, "firstGuestMs": 7033},
+    {"jit": true, "compiledBlocks": 405, "firstPeakRssMiB": 362, "firstGuestMs": 4143},
+    {"jit": true, "compiledBlocks": 416, "firstPeakRssMiB": 370, "firstGuestMs": 4074},
+    {"jit": false, "compiledBlocks": 0, "firstPeakRssMiB": 243, "firstGuestMs": 4796}
+  ],
+  "twoProcesses": [
+    {"jit": true, "sampledCombinedRssMiB": 617, "firstGuestMs": [5531, 5397]},
+    {"jit": false, "sampledCombinedRssMiB": 457, "firstGuestMs": [5148, 5031]}
+  ],
+  "shellSdk": "0.3.0-261130-3ef745b",
+  "shell": [
+    {"command": "edit", "jit": true, "peakRssMiB": 184.9, "wallMs": 470},
+    {"command": "edit", "jit": false, "peakRssMiB": 151.1, "wallMs": 306},
+    {"command": "edit", "jit": false, "peakRssMiB": 151.6, "wallMs": 301},
+    {"command": "edit", "jit": true, "peakRssMiB": 184.7, "wallMs": 313},
+    {"command": "edit", "jit": true, "peakRssMiB": 181.3, "wallMs": 338},
+    {"command": "edit", "jit": false, "peakRssMiB": 151.7, "wallMs": 330},
+    {"command": "edit", "jit": false, "peakRssMiB": 152.5, "wallMs": 299},
+    {"command": "edit", "jit": true, "peakRssMiB": 183.9, "wallMs": 296},
+    {"command": "edit", "jit": true, "peakRssMiB": 184.1, "wallMs": 400},
+    {"command": "edit", "jit": false, "peakRssMiB": 151.2, "wallMs": 300},
+    {"command": "loop", "jit": true, "peakRssMiB": 195.7, "wallMs": 771},
+    {"command": "loop", "jit": false, "peakRssMiB": 149.9, "wallMs": 1368},
+    {"command": "loop", "jit": false, "peakRssMiB": 149.9, "wallMs": 1371},
+    {"command": "loop", "jit": true, "peakRssMiB": 194.3, "wallMs": 745},
+    {"command": "loop", "jit": true, "peakRssMiB": 190.3, "wallMs": 742},
+    {"command": "loop", "jit": false, "peakRssMiB": 150.4, "wallMs": 1375},
+    {"command": "loop", "jit": false, "peakRssMiB": 150.5, "wallMs": 1340},
+    {"command": "loop", "jit": true, "peakRssMiB": 196.3, "wallMs": 727},
+    {"command": "loop", "jit": true, "peakRssMiB": 195.4, "wallMs": 718},
+    {"command": "loop", "jit": false, "peakRssMiB": 151.1, "wallMs": 1333}
+  ]
+}

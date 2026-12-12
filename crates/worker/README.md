@@ -52,6 +52,97 @@ A local-mode worker can open a log backend directly with `--features log` for SQ
 
 Set `REGIONAL_GUEST_CONFIG` to a JSON file containing an absolute Node executable path (`node`), the deployed `guest-shell` directory (`package_dir`) and the authorized `tenants` array. This selects the offline workspace executor for those tenants. Overlapping Daytona and Unkernel grants fail at startup. `REGIONAL_MODEL=external` lets external clients drive the tools with their own model. The [external agent guide](../../integrations/mcp/README.md) includes the deployment commands and MCP configuration.
 
+Set `"disable_jit": true` in that file to pass `--no-jit` to the guest runner for all configured tenants. Deploy the updated runner before enabling this option. It reduces host memory for short commands at the cost of slower CPU-intensive guest programs. Omit the field or set it to `false` to keep the default JIT. [Memory measurements](../../qualification/unkernel/README.md#host-memory-per-guest)
+
+An experimental alternative bundles V8, Unkernel and the runner in a single Rust executable. Supply `embedded_v8` instead of both `node` and `package_dir`. The worker rejects mixed or unknown settings. Both hosts support `disable_jit`.
+
+```json
+{"embedded_v8":"/opt/regional/bin/regional-embedded-guest","tenants":["demo"]}
+```
+
+Use a trusted, immutable absolute executable path. The [build and qualification guide](../../qualification/unkernel/embedded/README.md) describes the tested host and limitations. The worker still starts one killable process per command and clears its environment. The embedded option fingerprints the binary and JIT setting. Switching hosts changes the execution identity. Existing Node configurations continue to select Node.
+
+For memory-sensitive embedded deployments, set `"wasm_baseline_only": true`. The worker passes `--wasm-baseline-only` to the embedded binary. This selects V8’s Liftoff compiler, favors smaller allocations and limits the young generation’s semi-space to 1 MiB. Linux still receives 64 MiB of RAM. Leave `disable_jit` off to keep the guest arm64 translator enabled. The default tiered compiler is faster on sustained CPU work. Both settings participate in the offline execution fingerprint, so drain active attempts before switching. See the [mounted measurements](../../qualification/unkernel/embedded/README.md#mounted-workspace-memory).
+
+For Node, the worker fingerprints the installed Node executable, guest modules, bundled kernel and JIT setting once at startup. Install the locked npm package and keep those paths immutable while the worker runs. Keep grants and package contents consistent across workers. A changed image, lost grant or exhausted budget stops a pending retry. Drain in-flight work before changing the guest deployment. Upgrade all object readers before starting these workers. An offline claim raises the object’s storage format to at least 8.
+
+The first interrupted attempt becomes eligible for one retry when its 35-second alarm fires. A local worker delivers agent alarms during discovery. In remote mode the server runs the scheduler. Synchronize worker and server clocks within four seconds. The [recovery drill](../../ops/demo/README.md#offline-guest-recovery) tests both SQLite and replicated-log ownership.
+
+### macOS guest isolation
+
+For local qualification, use the embedded runner with a macOS sandbox and a per-child resident memory budget. Example guest configuration for the low-memory profile
+
+```json
+{
+  "embedded_v8": "/opt/regional/bin/regional-embedded-guest",
+  "workspace_db": "/var/lib/regional/artifacts.sqlite",
+  "tenants": ["demo"],
+  "wasm_baseline_only": true,
+  "macos_isolation": {"rss_limit_mib": 128}
+}
+```
+
+The runner initializes its trusted runtime, enters the macOS `pure-computation` profile, then reads its first command. It exits on sandbox setup failure. The worker rejects this setting on other platforms. Node configurations reject the setting as well. Both the profile and its positive integer budget participate in the execution fingerprint. Drain active attempts before changing them.
+
+The worker polls the child’s resident size about every 20 ms. A sample above budget terminates the child, discards the overlay and returns exit 125. A missing sample for a live child also fails closed. Scheduling and owner calls can delay checks, and brief spikes can escape observation. Budget separately for the worker, cache, owner and other children. The existing CPU and wall deadlines still apply.
+
+Apple has deprecated this sandbox API. Treat this as a local development option. See the [isolation drill](../../qualification/unkernel/embedded/README.md#macos-isolation-and-concurrency) for tested operations and deployment limits.
+
+### Linux guest isolation
+
+For an embedded worker on Linux, set `linux_isolation` in the file named by `REGIONAL_GUEST_CONFIG`. The following example budgets one CPU and 128 MiB per command.
+
+```json
+{
+  "embedded_v8": "/opt/regional/bin/regional-embedded-guest",
+  "workspace_db": "/var/lib/regional/artifacts.sqlite",
+  "tenants": ["demo"],
+  "wasm_baseline_only": true,
+  "linux_isolation": {
+    "cgroup_root": "/sys/fs/cgroup/regional",
+    "memory_mib": 128,
+    "pids_max": 32,
+    "cpu_percent": 100
+  }
+}
+```
+
+Use a dedicated [cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html) subtree delegated to the unprivileged worker account. Place the worker in a child such as `supervisor`, leave the root empty and enable `cpu`, `memory` and `pids` in the root’s `cgroup.subtree_control`. The worker needs permission to create children, write their controls and move its child processes into them. Keep that delegation private to trusted supervisors. The [Linux drill](../../qualification/unkernel/embedded/README.md#linux-isolation) demonstrates setup in a disposable systemd scope.
+
+Each command reserves one of 64 reusable guest cgroups before launch. The worker sets a hard memory budget, disables swap and counts threads toward the task limit. CPU quota uses a 100 ms period with 100 percent equal to one core. The kernel charges memory to cgroups, so these figures can differ from process RSS. Budget separately for the worker, cache, owner and concurrent guests.
+
+The child joins its group before exec, drops inherited worker descriptors and receives SIGKILL if its worker thread dies. After trusted V8 initialization the runner applies a [seccomp filter](https://docs.kernel.org/userspace-api/seccomp_filter.html) across all threads before reading input. The host denies opening files, creating sockets and starting processes. Workspace I/O continues over the existing pipes.
+
+Use an immutable, matching worker and runner. The policy and all three positive limits enter the execution fingerprint. The cgroup path can vary between machines. Drain active calls before changing limits. A missing controller or invalid root fails startup. A failed reservation, detected guest OOM kill or denied task creation returns exit 125 and discards private edits. Setup errors never trigger an unrestricted fallback. Omitting the setting retains the existing execution path.
+
+### Durable workspaces
+
+Use the [embedded build](../../qualification/unkernel/embedded/README.md#build-and-exercise) and add an absolute `workspace_db` path to the guest configuration. All workers serving these agents need access to the same artifact database. Store it outside the checkout, separately from the owner database.
+
+```json
+{"embedded_v8":"/opt/regional/bin/regional-embedded-guest","workspace_db":"/var/lib/regional/artifacts.sqlite","tenants":["demo"]}
+```
+
+With the same owner settings and `REGIONAL_GUEST_CONFIG` as the worker, choose one import per agent. The first example migrates the existing inline files. The second imports a trusted, quiescent directory into an empty agent. Both require an idle agent and permanently upgrade it to storage format 9. Other agents keep their inline files.
+
+```sh
+regional-worker import-workspace agent/demo/existing
+regional-worker import-workspace agent/demo/new /srv/checkout
+```
+
+To share a dependency directory within a tenant, run `regional-worker import-layer demo /srv/dependencies`. Use the returned `digest` in place of `DIGEST` below. Each `--layer` adds one top-level directory. The checkout must leave that name free. A write under the mounted directory creates private artifacts for that agent.
+
+```sh
+regional-worker import-workspace agent/demo/one /srv/source --layer vendor DIGEST
+regional-worker import-workspace agent/demo/two /srv/source --layer vendor DIGEST
+```
+
+Shell commands use the lazy mount at `/work`. Native tools use the same published tree with the existing text and path validation. Native reads and edits support 4 KiB UTF-8 files. Native listing returns at most 1,024 paths in a 32 KiB result. Use the shell for binary files and larger directories. Each attempt loads whole files on first read, up to 8 MiB per file and 64 MiB of resident file data. Directories hold at most 4,096 entries. Imports and attempts have a 65,536-node limit. Paths are bounded to 512 bytes with UTF-8 names. Symlinks must be relative and exclude empty, dot and parent components.
+
+The worker checks SHA-256 digests on storage reads and caches up to 16 MiB or 4,096 immutable artifacts per process. Set `REGIONAL_WORKSPACE_METRICS=1` for per-attempt logical reads, cache hits and newly stored bytes. Each agent and each tenant layer pool has a separate quota of 2 GiB and 250,000 artifacts, including old versions and unpublished stages. Collection is disabled. Allow space for history.
+
+The owner persists the digest and generation. The separate SQLite database holds the file data even with replicated-log ownership. For a cold move, stop writers, back up both stores, restore the matching artifact database and configure the replacement worker before resuming. An owner-only backup omits file contents. See the [workspace drill](../../ops/demo/README.md#durable-workspace-drill).
+
 ## Daytona
 
 Set `REGIONAL_DAYTONA_CONFIG` to a deployment-owned JSON file. Each entry binds the authenticated object tenant to a trusted snapshot, target, two HTTPS URL prefixes and an environment variable holding the deployment token.
@@ -66,7 +157,7 @@ Each exec captures the published agent inspection’s logical UTF-8 `files` map 
 
 ## Abandoned calls
 
-Inspect the call ledger and establish that its dispatcher has stopped. Coordinate all workers before intervening. For a stranded started call, run the following command with the same runtime configuration as the worker. This example uses a local authority. The operator and reason are recorded on the call.
+For an offline call with an `offline` record, check alarm delivery and allow automatic recovery. For other calls, inspect the call ledger and establish that its dispatcher has stopped. Coordinate all workers before intervening. For a stranded started call, run the following command with the same runtime configuration as the worker. This example uses a local authority. The operator and reason are recorded on the call.
 
 ```sh
 REGIONAL_DB=/absolute/path/regional.sqlite regional-worker mark-unknown agent/acme/example run:1 ops 'Dispatcher stopped; provider outcome unconfirmed'

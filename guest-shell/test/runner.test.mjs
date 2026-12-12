@@ -3,6 +3,19 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { invoke } from "./helpers.mjs";
 
+test("the interpreter accepts the usual limits and returns workspace edits", async () => {
+  const result = await invoke(
+    { command: "sort input > output && cat output", files: { input: "b\na\n" } },
+    { args: ["--memory-mib=64", "--no-jit", "--timeout-ms=10000"] },
+  );
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(result.result, {
+    text: "a\nb\n",
+    exit_code: 0,
+    files: { input: "b\na\n", output: "a\nb\n" },
+  });
+});
+
 test("sorts a workspace file in the guest and returns the complete final file map", async () => {
   const r = await invoke({
     command: "sort -u names.txt > out/sorted.txt && rm stale.txt && cat out/sorted.txt && echo note >&2",

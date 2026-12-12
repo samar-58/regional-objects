@@ -1229,7 +1229,6 @@ name = "regional-server"
 version = "0.1.0"
 dependencies = [
  "axum",
- "regional-agent",
  "regional-log",
  "regional-replica",
  "regional-runtime",
@@ -1275,13 +1274,28 @@ dependencies = [
  "regional-sandbox",
  "regional-server",
  "regional-store",
+ "regional-workspace",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "signal-hook",
  "tempfile",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "regional-workspace"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "hashlink",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]
@@ -1452,6 +1466,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9cb23c424d8ee841bb4d813677ca237e2a610067d594fec130f87d6093495ab5"
 dependencies = [
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "scheduled-job"
+version = "0.1.0"
+dependencies = [
+ "regional-replica",
+ "regional-runtime",
+ "regional-server",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

@@ -746,10 +746,21 @@ impl Runtime {
     /// authority scan fails, or nothing was delivered and a key hit a storage
     /// failure; a failing handler never blocks other keys.
     pub fn tick_report(&self, now: i64) -> Result<TickReport> {
+        self.tick_matching(now, |_| true)
+    }
+
+    /// Standalone agent workers can recover expired claims without taking
+    /// over alarm delivery for other object types on the same authority.
+    pub fn tick_agent_alarms(&self, now: i64) -> Result<TickReport> {
+        self.tick_matching(now, |key| key.starts_with("agent/"))
+    }
+
+    fn tick_matching(&self, now: i64, matches: impl Fn(&str) -> bool) -> Result<TickReport> {
         if !(0..=hint::MAX_TIME).contains(&now) {
             return Err(Error::InvalidCommand(format!("now {now} out of range")));
         }
-        let all = self.call(|b| b.due_keys(now))?;
+        let mut all = self.call(|b| b.due_keys(now))?;
+        all.retain(|key| matches(key));
         let mut candidates: Vec<String> = Vec::new();
         if !all.is_empty() {
             let pending: HashSet<String> = self.call(|b| b.due_keys(-1))?.into_iter().collect();

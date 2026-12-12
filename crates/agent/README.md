@@ -10,7 +10,7 @@ pub fn inspect(tx: &rusqlite::Transaction) -> Result<serde_json::Value, String>;
 pub fn is_internal(cmd: &serde_json::Value) -> bool;
 ```
 
-Use rusqlite 0.43. The caller supplies a write transaction (prefer BEGIN IMMEDIATE), commits the runtime receipt with the effect record, and publishes the object before acting on the response. Roll back on Err. Inspect is read-only and returns response schema version 1, including for an empty object. The persisted format has its own version. The current agent reads storage versions 1 through 7. It writes the body on every successful apply, including a declined claim. Admitting a `list_files` or `edit_file` intent sets the storage version to 7. The fence persists across later GitHub calls and archiving. For objects that have never admitted either intent, the agent uses version 6 once it admits a GitHub intent, version 5 when it first archives a run, version 4 while it retains an external run, and version 3 while it retains an approval call. Other objects use version 2. Both entry points reject unknown stored versions, so older agents reject an upgraded record before rewriting it.
+Use rusqlite 0.43. The caller supplies a write transaction (prefer BEGIN IMMEDIATE), commits the runtime receipt with the effect record, and publishes the object before acting on the response. Roll back on Err. Inspect is read-only and returns response schema version 1, including for an empty object. The persisted format has its own version. The current agent reads storage versions 1 through 9. The first successful offline claim raises the minimum to 8. A successful [workspace import](../worker/README.md#durable-workspaces) raises it to 9 and replaces inline files with a generation and root digest. Only internal workers can issue `import_tree` and `tree_result`. The latter atomically publishes the next generation and tool result against the exact base root and, for exec, the current offline attempt. It writes the body on every successful apply, including a declined claim. Admitting a `list_files` or `edit_file` intent raises the storage version to at least 7. The fence persists across later GitHub calls and archiving. For objects without either intent or an offline claim, the agent uses version 6 once it admits a GitHub intent, version 5 when it first archives a run, version 4 while it retains an external run, and version 3 while it retains an approval call. Other objects use version 2. Both entry points reject unknown stored versions, so older agents reject an upgraded record before rewriting it.
 
 ## Commands and receipts
 
@@ -28,11 +28,17 @@ Each JSON line below is a complete command. All listed fields are required. Unex
 {"op":"resolve_sandbox","call_id":"r:5","actor":"ops","reason":"provider receipt 456","text":"finished","exit_code":0}
 ```
 
-Start admits one active run per object and enqueues the first model request. Start and cancel return `{"run_id":"r","status":"active"}` with the actual run status (active, completed or cancelled). Repeating start with an existing ID and identical prompt reports its current status. A changed prompt conflicts. Cancel changes pending calls to cancelled and started calls to unknown. The cancelled run stays terminal even after operator reconciliation.
+Start admits one active run per object and enqueues the first model request. Start and cancel return `{"run_id":"r","status":"active"}` with the actual run status (active, completed or cancelled). Repeating start with an existing ID and identical prompt reports its current status. A changed prompt conflicts. Cancel changes pending and started offline calls to cancelled. Started calls with possible external effects become unknown. The cancelled run stays terminal even after operator reconciliation.
 
 ## Externally driven runs
 
 `run_tools` takes a run_id and one to eight ordered tool intents. The batch owns its calls and finishes after its final tool or approval decision. An identical repeated batch with the same run ID returns its current status. A changed batch conflicts. External runs use the same grants, per-object concurrency, ledger, cancellation and input validation as built-in runs. An internal `workspace_result` conditionally applies a shell patch and its result in one transaction. See the [external agent contract](../../integrations/mcp/README.md).
+
+## Offline claims
+
+The worker uses `offline_claim` for a guest with private writes and no external effects. Supply `call_id`, `previous_attempt` (initially 0), `image_digest` (SHA-256 hex) and trusted Unix seconds in `now`. The receipt and the call carry `offline` with `attempt`, `image_digest`, `base_digest` and `expires_at`. The runtime must provide its [alarm table](../runtime/src/alarms.rs) and restrict `offline_expire` to scheduler delivery. A failed or replayed claim never authorizes execution.
+
+Submit `workspace_result` with `call_id`, `attempt`, `base_digest`, `text`, `exit_code` and `changes` mapping each changed path to text or null for deletion. The old form without an attempt works only for legacy claims. The first expiry requeues the same command. The retry requires the original image, workspace and authorization. If the worker cannot honor a pending retry, it sends the observed previous attempt and a null image. That conditional turn or a second expiry records exit 125, cancels the run and prevents dependent tools from running. See [recovery and upgrades](../../docs/durable-agent-computer.md#implemented-recovery-protocol).
 
 ## Human approval
 

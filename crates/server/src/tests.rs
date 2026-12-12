@@ -372,6 +372,7 @@ async fn scheduler_dispatches_due_approval_without_user_commands() {
 
 #[test]
 fn object_policy_requires_exact_tenant_coverage_and_valid_unique_grants() {
+    let builtin = Registry::builtin();
     for json in [
         "",
         "null",
@@ -380,7 +381,7 @@ fn object_policy_requires_exact_tenant_coverage_and_valid_unique_grants() {
         r#"[{"tenant":"a","objects":[]},{"tenant":"c","objects":[]}]"#,
         r#"[{"tenant":"a","objects":[]},{"tenant":"b","objects":[]},{"tenant":"a","objects":[]}]"#,
     ] {
-        assert!(grants::parse(json, &entries()).is_err());
+        assert!(grants::parse(json, &entries(), &builtin).is_err());
     }
     for objects in [
         serde_json::json!([{"kind":"agent","name":"*"}]),
@@ -389,13 +390,13 @@ fn object_policy_requires_exact_tenant_coverage_and_valid_unique_grants() {
     ] {
         let json =
             serde_json::json!([{"tenant":"a","objects":objects},{"tenant":"b","objects":[]}]);
-        assert!(grants::parse(&json.to_string(), &entries()).is_err());
+        assert!(grants::parse(&json.to_string(), &entries(), &builtin).is_err());
     }
     let objects: Vec<_> = (0..1025)
         .map(|i| serde_json::json!({"kind":"agent","name":i.to_string()}))
         .collect();
     let json = serde_json::json!([{"tenant":"a","objects":objects},{"tenant":"b","objects":[]}]);
-    assert!(grants::parse(&json.to_string(), &entries()).is_err());
+    assert!(grants::parse(&json.to_string(), &entries(), &builtin).is_err());
 }
 
 #[tokio::test]
@@ -1711,4 +1712,276 @@ fn unconfirmed_send_error_preserves_wire_retry_contract() {
     assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(err.body["error"], "unconfirmed");
     assert_eq!(err.body["retryable"], true);
+}
+
+#[tokio::test]
+async fn custom_registry_fails_closed_by_default_and_enforces_grants_and_boundaries() {
+    use regional_runtime::{FnHandler, Handler};
+    use rusqlite::Transaction;
+
+    const WORKER: &str = "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww";
+
+    struct PrivateOnly;
+    impl Handler for PrivateOnly {
+        fn apply(&self, _tx: &Transaction<'_>, cmd: &Value) -> Result<Value, String> {
+            Ok(json!({"echo": cmd["op"]}))
+        }
+        fn inspect(&self, _tx: &Transaction<'_>) -> Result<Value, String> {
+            Ok(json!({"ok": true}))
+        }
+    }
+
+    fn custom_apply(_tx: &Transaction<'_>, cmd: &Value) -> Result<Value, String> {
+        Ok(json!({"op": cmd["op"]}))
+    }
+    fn custom_inspect(_tx: &Transaction<'_>) -> Result<Value, String> {
+        Ok(json!({"kind": "custom"}))
+    }
+    fn custom_external(cmd: &Value) -> Result<(), String> {
+        if cmd.get("op").and_then(Value::as_str) == Some("alarm_only") {
+            return Err("alarm only".into());
+        }
+        Ok(())
+    }
+    fn custom_public(cmd: &Value) -> Result<(), String> {
+        match cmd.get("op").and_then(Value::as_str) {
+            Some("ping") => Ok(()),
+            _ => Err("internal command".into()),
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("custom.sqlite");
+
+    // Empty registry and non-HTTP-safe kind names are rejected at startup.
+    assert!(App::with_registry(
+        &db,
+        Registry::empty(),
+        entries(),
+        Limits::default(),
+        None,
+        None
+    )
+    .is_err());
+    let mut dotted = Registry::empty();
+    dotted.register("bad.kind", PrivateOnly).unwrap();
+    assert!(App::with_registry(&db, dotted, entries(), Limits::default(), None, None).is_err());
+
+    let mut registry = Registry::empty();
+    registry.register("private_only", PrivateOnly).unwrap();
+    registry
+        .register(
+            "custom",
+            FnHandler::new(custom_apply, custom_inspect)
+                .with_admit_external(custom_external)
+                .with_admit_public(custom_public),
+        )
+        .unwrap();
+
+    // Grants referencing an unregistered kind ("approval") are rejected.
+    let bad_grants = r#"[{"tenant":"a","objects":[{"kind":"approval","name":"job"}]},{"tenant":"b","objects":[]}]"#;
+    assert!(App::with_registry(
+        &db,
+        registry.clone(),
+        entries(),
+        Limits::default(),
+        Some(bad_grants),
+        Some(WORKER),
+    )
+    .is_err());
+
+    let grants = r#"[
+        {"tenant":"a","objects":[{"kind":"custom","name":"ok"},{"kind":"private_only","name":"p1"}]},
+        {"tenant":"b","objects":[]}
+    ]"#;
+    let app = App::with_registry(
+        &db,
+        registry,
+        entries(),
+        Limits::default(),
+        Some(grants),
+        Some(WORKER),
+    )
+    .unwrap();
+    let api = router(app.clone());
+
+    // Handler without admit_public fails closed on public HTTP ingress.
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/private_only/p1/events",
+            A,
+            r#"{"event_id":"e1","command":{"op":"anything"}}"#,
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    // Internal worker ingress can still invoke a handler whose admit_external allows it.
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/internal/v1/objects/private_only/a/p1/send",
+            WORKER,
+            r#"{"event_id":"w1","command":{"op":"worker_step"}}"#,
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    // Public command succeeds on granted object, while unauthorized name is denied (403).
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/custom/ok/events",
+            A,
+            r#"{"event_id":"pub1","command":{"op":"ping"}}"#,
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/custom/denied/events",
+            A,
+            r#"{"event_id":"pub2","command":{"op":"ping"}}"#,
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Internal-only and alarm-only commands are denied on public ingress (403).
+    for cmd in [
+        r#"{"event_id":"int1","command":{"op":"internal_only"}}"#,
+        r#"{"event_id":"alm1","command":{"op":"alarm_only"}}"#,
+    ] {
+        assert_eq!(
+            call(&api, Method::POST, "/v1/custom/ok/events", A, cmd)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    // Internal-only succeeds on worker ingress, while alarm-only is rejected as invalid_command (400).
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/internal/v1/objects/custom/a/ok/send",
+            WORKER,
+            r#"{"event_id":"w2","command":{"op":"internal_only"}}"#,
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/internal/v1/objects/custom/a/ok/send",
+            WORKER,
+            r#"{"event_id":"w3","command":{"op":"alarm_only"}}"#,
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // Unregistered built-in kind ("approval") is rejected with 400 when not in registry.
+    assert_eq!(
+        call(&api, Method::GET, "/v1/approval/job", A, "")
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    // Run inspection remains 404 on non-agent custom kinds.
+    assert_eq!(
+        call(&api, Method::GET, "/v1/custom/ok/runs/r1", A, "")
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    // Denied name never created storage.
+    assert!(app.runtime().inspect("custom/a/denied").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn offline_expiry_is_scheduler_only_and_operator_sees_automatic_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = configured_app(dir.path(), None, Some(WORKER)).unwrap();
+    let api = router(app.clone());
+    app.runtime
+        .send(
+            "agent/a/job",
+            "start",
+            json!({"op":"run_tools","run_id":"r",
+        "tools":[{"op":"exec","command":"echo private"}]}),
+        )
+        .unwrap();
+    let route = format!("{OBJECT_ROUTE}/send");
+    let post = |id: &str, cmd: Value| json!({"event_id":id,"command":cmd}).to_string();
+    let claim = |now| {
+        json!({"op":"offline_claim","call_id":"r:1",
+        "now":now,"previous_attempt":0,"image_digest":"a".repeat(64)})
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    for (url, token, body) in [
+        ("/v1/agent/job/events", A2, post("bad", claim(now))),
+        (route.as_str(), WORKER, post("skew", claim(now + 300))),
+        (
+            route.as_str(),
+            WORKER,
+            post(
+                "expire",
+                json!({"op":"offline_expire","call_id":"r:1","attempt":1}),
+            ),
+        ),
+    ] {
+        assert!(call(&api, Method::POST, url, token, &body)
+            .await
+            .status()
+            .is_client_error());
+    }
+    response_json(
+        call(
+            &api,
+            Method::POST,
+            &route,
+            WORKER,
+            &post("first", claim(now)),
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    let evidence = response_json(
+        call(
+            &api,
+            Method::GET,
+            "/operator/v1/agent/job/evidence?call_id=r:1",
+            O,
+            "",
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    let c = &evidence["call"];
+    assert_eq!(c["offline"], json!({"attempt":1,"expires_at":now+35}));
+    assert_eq!(c["allowed_actions"], json!([]));
+    assert_eq!(c["last_confirmed_stage"], "offline_claimed");
+    assert!(!evidence.to_string().contains("echo private"));
 }

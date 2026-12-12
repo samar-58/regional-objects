@@ -32,6 +32,16 @@ impl WorkerRuntime for Local {
             .map_err(|e| e.to_string())
     }
     fn ready_agents(&self, now: i64) -> Result<Vec<String>> {
+        // Standalone deployments can recover even while the HTTP server is
+        // absent. Competing schedulers consume the same durable alarm once.
+        match self.0.tick_agent_alarms(now) {
+            Err(error) => eprintln!("worker alarm scan: {error}"),
+            Ok(report) => {
+                for (key, error) in report.failures {
+                    eprintln!("worker alarm {key}: {error}");
+                }
+            }
+        }
         self.0.ready_agents(now).map_err(|e| e.to_string())
     }
 }

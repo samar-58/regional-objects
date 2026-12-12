@@ -5,6 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+regional-workspace = { path = "../workspace" }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 regional-replica = { path = "../replica", optional = true }
 url = { version = "2", optional = true }
@@ -17,6 +18,7 @@ regional-sandbox = { path = "../sandbox" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 regional-store = { path = "../regional-store", optional = true, features = ["s3"] }
+sha2 = "0.10"
 signal-hook = "0.3"
 getrandom = "0.3"
 

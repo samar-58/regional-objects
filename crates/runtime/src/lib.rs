@@ -34,8 +34,8 @@ pub use backend::{DeltaBackend, TurnDelta};
 pub use commit_metrics::{CommitMetricsSnapshot, CommitStageMetrics, COMMIT_STAGE_BOUNDS_NS};
 pub use error::{Error, Result};
 pub use handler::{
-    agent_readiness, AgentHandler, ApplyFn, CleanupFn, FnHandler, Handler, InspectFn, PendingFn,
-    Registry,
+    agent_readiness, AdmitFn, AgentHandler, ApplyFn, CleanupFn, FnHandler, Handler, InspectFn,
+    PendingFn, Registry,
 };
 pub use key::{validate_event_id, ObjectKey, MAX_EVENT_ID, RESERVED_EVENT_PREFIX};
 #[cfg(feature = "replicated-log")]

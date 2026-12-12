@@ -4,6 +4,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+mod offline;
+mod tree;
+pub use tree::Root;
+
 const MAX_RUNS: usize = 32;
 const MAX_ARCHIVED_RUNS: usize = 4096;
 const MAX_CALLS: usize = 64; // Per run, including model requests.
@@ -30,6 +34,28 @@ pub enum Command {
     Claim {
         call_id: String,
     },
+    ImportTree {
+        inline_digest: String,
+        digest: String,
+    },
+    TreeResult {
+        call_id: String,
+        base: Root,
+        attempt: Option<u8>,
+        digest: String,
+        result: Value,
+    },
+    OfflineClaim {
+        base: Option<Root>,
+        call_id: String,
+        previous_attempt: u8,
+        image_digest: Option<String>,
+        now: i64,
+    },
+    OfflineExpire {
+        call_id: String,
+        attempt: u8,
+    },
     ModelResult {
         call_id: String,
         text: String,
@@ -51,6 +77,7 @@ pub enum Command {
         call_id: String,
     },
     WorkspaceResult {
+        attempt: Option<u8>,
         call_id: String,
         text: String,
         exit_code: u8,
@@ -417,6 +444,8 @@ fn provider_id(value: &str) -> bool {
 #[derive(Serialize, Deserialize)]
 struct Call {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    offline: Option<offline::Attempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     github_target: Option<String>,
     call_id: String,
     run_id: String,
@@ -453,6 +482,8 @@ struct State {
     runs: Vec<Run>,
     calls: Vec<Call>,
     files: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace: Option<Root>,
 }
 
 fn is_zero(count: &usize) -> bool {
@@ -466,11 +497,12 @@ impl State {
         let approval = matches!(tool, Some(Tool::RequestApproval { .. }));
         let kind = tool.as_ref().map_or("model", Tool::kind);
         if matches!(tool, Some(Tool::ListFiles {} | Tool::EditFile { .. })) {
-            self.format_floor = WORKSPACE_TOOLS_STORAGE_VERSION;
+            self.format_floor = self.format_floor.max(WORKSPACE_TOOLS_STORAGE_VERSION);
         } else if kind == "github" {
             self.format_floor = self.format_floor.max(GITHUB_STORAGE_VERSION);
         }
         self.calls.push(Call {
+            offline: None,
             call_id: format!("{id}:{ordinal}"),
             run_id: id.clone(),
             kind: kind.into(),
@@ -651,6 +683,9 @@ impl State {
         let (r, c) = self.call(&id)?;
         let run_id = self.runs[r].run_id.clone();
         if self.runs[r].status != Active
+            || self.calls[c].offline.is_some()
+            || (self.workspace.is_some()
+                && matches!(self.calls[c].kind.as_str(), "tool" | "sandbox"))
             || self.calls[c].status != Pending
             || !self.prior_calls_completed(c)
         {
@@ -708,7 +743,7 @@ impl State {
         audit: Option<Value>,
     ) -> Result<Value, String> {
         let (r, c) = self.call(&id)?;
-        if self.calls[c].kind != "sandbox" {
+        if self.calls[c].offline.is_some() || self.calls[c].kind != "sandbox" {
             return Err("expected sandbox call".into());
         }
         let expected = if audit.is_some() { Unknown } else { Started };
@@ -860,19 +895,37 @@ impl State {
                 }
                 let r = self.run(&run_id)?;
                 if self.runs[r].status == Active {
-                    self.runs[r].status = Cancelled;
-                    for c in self.calls.iter_mut().filter(|c| c.run_id == run_id) {
-                        if matches!(c.status, Pending | Awaiting) {
-                            c.status = Cancelled
-                        }
-                        if c.status == Started {
-                            c.status = Unknown
-                        }
-                    }
+                    self.cancel_run(tx, r)?;
                 }
                 Ok(json!({"run_id":run_id,"status":self.runs[r].status}))
             }
             Command::Claim { call_id } => self.claim(call_id),
+            Command::ImportTree {
+                inline_digest,
+                digest,
+            } => self.import_tree(&inline_digest, digest),
+            Command::TreeResult {
+                call_id,
+                base,
+                attempt,
+                digest,
+                result,
+            } => self.finish_tree(tx, &call_id, base, attempt, digest, result),
+            Command::OfflineClaim {
+                base,
+                call_id,
+                previous_attempt,
+                image_digest,
+                now,
+            } => {
+                if base != self.workspace {
+                    return Ok(json!({"claimed":false}));
+                }
+                self.claim_offline(tx, call_id, previous_attempt, image_digest, now)
+            }
+            Command::OfflineExpire { call_id, attempt } => {
+                self.expire_offline(tx, &call_id, attempt)
+            }
             Command::DecideApproval { call_id, approved } => self.decide(call_id, approved),
             Command::ModelResult {
                 call_id,
@@ -888,7 +941,10 @@ impl State {
                 if let Some(old) = &call.execution {
                     return replay(old == &execution);
                 }
-                if call.kind != "sandbox" || call.status != Started || self.runs[r].status != Active
+                if call.offline.is_some()
+                    || call.kind != "sandbox"
+                    || call.status != Started
+                    || self.runs[r].status != Active
                 {
                     return Ok(json!({"accepted":false}));
                 }
@@ -962,41 +1018,22 @@ impl State {
             }
             Command::WorkspaceResult {
                 call_id,
+                attempt,
                 text,
                 exit_code,
                 base_digest,
                 changes,
-            } => {
-                let (r, c) = self.call(&call_id)?;
-                let call = &self.calls[c];
-                if call.kind != "sandbox" || call.execution.is_some() {
-                    return Err("expected a local workspace execution".into());
-                }
-                if self.runs[r].status != Active || call.status != Started {
-                    return Ok(json!({"accepted":false,"status":call.status}));
-                }
-                if workspace_digest(&self.files) != base_digest {
-                    return Err("workspace changed during execution".into());
-                }
-                for (path, value) in changes {
-                    validate_path(&path)?;
-                    if let Some(content) = value {
-                        bounded(&content, MAX_TEXT)?;
-                        self.files.insert(path, content);
-                    } else {
-                        self.files.remove(&path);
-                    }
-                }
-                if self.files.len() > MAX_FILES
-                    || self.files.keys().any(|p| {
-                        p.match_indices('/')
-                            .any(|(i, _)| self.files.contains_key(&p[..i]))
-                    })
-                {
-                    return Err("invalid workspace tree".into());
-                }
-                self.finish_sandbox(call_id, text, exit_code, None)
-            }
+            } => self.finish_workspace(
+                tx,
+                &call_id,
+                attempt,
+                &base_digest,
+                offline::Patch {
+                    text,
+                    exit_code,
+                    changes,
+                },
+            ),
             Command::SandboxResult {
                 call_id,
                 text,
@@ -1050,7 +1087,7 @@ impl State {
                 let evidence = audit(actor, reason)?;
                 let (_, c) = self.call(&call_id)?;
                 let call = &mut self.calls[c];
-                if call.status != Started {
+                if call.offline.is_some() || call.status != Started {
                     return Ok(json!({"accepted":false,"status":call.status}));
                 }
                 call.status = Unknown;
@@ -1059,7 +1096,7 @@ impl State {
             }
             Command::MarkUnknown { call_id } => {
                 let (_, c) = self.call(&call_id)?;
-                if self.calls[c].status == Started {
+                if self.calls[c].offline.is_none() && self.calls[c].status == Started {
                     self.calls[c].status = Unknown
                 }
                 Ok(json!({"status":self.calls[c].status}))
@@ -1120,6 +1157,8 @@ const EXTERNAL_STORAGE_VERSION: i64 = 4;
 const ARCHIVE_STORAGE_VERSION: i64 = 5;
 const GITHUB_STORAGE_VERSION: i64 = 6;
 const WORKSPACE_TOOLS_STORAGE_VERSION: i64 = 7;
+const OFFLINE_STORAGE_VERSION: i64 = 8;
+const TREE_STORAGE_VERSION: i64 = 9;
 const INSPECT_VERSION: i64 = 1;
 
 fn load(tx: &Transaction) -> Result<State, String> {
@@ -1143,10 +1182,17 @@ fn load(tx: &Transaction) -> Result<State, String> {
             | EXTERNAL_STORAGE_VERSION
             | ARCHIVE_STORAGE_VERSION
             | GITHUB_STORAGE_VERSION
-            | WORKSPACE_TOOLS_STORAGE_VERSION),
+            | WORKSPACE_TOOLS_STORAGE_VERSION
+            | OFFLINE_STORAGE_VERSION
+            | TREE_STORAGE_VERSION),
             body,
         )) => {
             let mut state: State = serde_json::from_str(&body).map_err(error)?;
+            if (version == TREE_STORAGE_VERSION) != state.workspace.is_some()
+                || state.workspace.is_some() && !state.files.is_empty()
+            {
+                return Err("invalid workspace format".into());
+            }
             if version >= GITHUB_STORAGE_VERSION {
                 state.format_floor = version;
             }

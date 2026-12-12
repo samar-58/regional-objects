@@ -1,0 +1,244 @@
+//! The only retryable executor has no external effects. Its private filesystem
+//! becomes visible solely through a fenced workspace_result turn.
+use super::*;
+use sha2::{Digest, Sha256};
+
+const LEASE_SECONDS: i64 = 35; // The worker kills a guest after 30 seconds.
+const MAX_ATTEMPTS: u8 = 2;
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Attempt {
+    pub(super) attempt: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) base: Option<Root>,
+    image_digest: String,
+    base_digest: String,
+    expires_at: i64,
+}
+
+fn alarm_name(id: &str, attempt: u8) -> String {
+    // Call IDs are never reused, including after archival. Alarm names must
+    // fit in 64 bytes even for a maximum-length run ID.
+    let hash = Sha256::digest(format!("offline:{id}:{attempt}"));
+    format!("{hash:x}")
+}
+
+pub(super) fn disarm(tx: &Transaction, call: &Call) -> Result<(), String> {
+    if let Some(pin) = &call.offline {
+        tx.execute(
+            "DELETE FROM rt_alarms WHERE name=?1",
+            [alarm_name(&call.call_id, pin.attempt)],
+        )
+        .map_err(error)?;
+    }
+    Ok(())
+}
+
+pub(super) struct Patch {
+    pub text: String,
+    pub exit_code: u8,
+    pub changes: BTreeMap<String, Option<String>>,
+}
+
+type Files = BTreeMap<String, String>;
+
+impl Patch {
+    fn apply(self, mut files: Files) -> Result<(Files, Value), String> {
+        bounded(&self.text, MAX_TEXT)?;
+        for (path, value) in self.changes {
+            validate_path(&path)?;
+            if let Some(content) = value {
+                bounded(&content, MAX_TEXT)?;
+                files.insert(path, content);
+            } else {
+                files.remove(&path);
+            }
+        }
+        if files.len() > MAX_FILES
+            || files.keys().any(|p| {
+                p.match_indices('/')
+                    .any(|(i, _)| files.contains_key(&p[..i]))
+            })
+        {
+            return Err("invalid workspace tree".into());
+        }
+        Ok((
+            files,
+            json!({"ok":self.exit_code==0,"text":self.text,"exit_code":self.exit_code}),
+        ))
+    }
+}
+
+impl State {
+    pub(super) fn cancel_run(&mut self, tx: &Transaction, r: usize) -> Result<(), String> {
+        self.runs[r].status = Cancelled;
+        for call in self
+            .calls
+            .iter_mut()
+            .filter(|c| c.run_id == self.runs[r].run_id)
+        {
+            match call.status {
+                Pending | Awaiting => call.status = Cancelled,
+                Started if call.offline.is_some() => {
+                    disarm(tx, call)?;
+                    call.status = Cancelled;
+                }
+                Started => call.status = Unknown,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    // A failed recovery cannot authorize later tools or a model continuation.
+    fn fail_recovery(
+        &mut self,
+        tx: &Transaction,
+        r: usize,
+        c: usize,
+        reason: &str,
+    ) -> Result<(), String> {
+        self.cancel_run(tx, r)?;
+        self.complete_tool(r, c, &json!({"ok":false,"text":reason,"exit_code":125}));
+        Ok(())
+    }
+
+    pub(super) fn claim_offline(
+        &mut self,
+        tx: &Transaction,
+        id: String,
+        previous: u8,
+        image: Option<String>,
+        now: i64,
+    ) -> Result<Value, String> {
+        let (r, c) = self.call(&id)?;
+        let call = &self.calls[c];
+        let Some(Tool::Exec { command }) = &call.tool else {
+            return Err("expected an exec call".into());
+        };
+        if self.runs[r].status != Active
+            || call.status != Pending
+            || !self.prior_calls_completed(c)
+            || call.execution.is_some()
+            || call.offline.as_ref().map_or(0, |p| p.attempt) != previous
+        {
+            return Ok(json!({"claimed":false}));
+        }
+        let base_digest = self
+            .workspace
+            .as_ref()
+            .map_or_else(|| workspace_digest(&self.files), |r| r.digest.clone());
+        if let Some(pin) = &call.offline {
+            if image.as_ref() != Some(&pin.image_digest)
+                || pin.base_digest != base_digest
+                || pin.base != self.workspace
+            {
+                self.fail_recovery(
+                    tx,
+                    r,
+                    c,
+                    "Offline grant, image or workspace unavailable for retry.",
+                )?;
+                return Ok(json!({"claimed":false,"status":"cancelled"}));
+            }
+        }
+        let image_digest = image.ok_or("missing offline image")?;
+        if image_digest.len() != 64 || !image_digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid offline image digest".into());
+        }
+        if !(0..=i64::MAX / 4 - LEASE_SECONDS).contains(&now) || previous >= MAX_ATTEMPTS {
+            return Err("invalid offline attempt or time".into());
+        }
+        let attempt = previous + 1;
+        let expires_at = now + LEASE_SECONDS;
+        let pin = Attempt {
+            base: self.workspace.clone(),
+            attempt,
+            image_digest,
+            base_digest,
+            expires_at,
+        };
+        let receipt = json!({"claimed":true,"kind":"sandbox","call_id":id,
+            "run_id":call.run_id,"command":command,"offline":pin});
+        let expiry = json!({"op":"offline_expire","call_id":id,"attempt":attempt});
+        // The runtime's documented alarm ABI keeps this crate independent of the host.
+        tx.execute(
+            "INSERT INTO rt_alarms(name, due, command) VALUES (?1, ?2, ?3)",
+            rusqlite::params![alarm_name(&id, attempt), expires_at, expiry.to_string()],
+        )
+        .map_err(error)?;
+        self.format_floor = self.format_floor.max(OFFLINE_STORAGE_VERSION);
+        self.calls[c].offline = Some(pin);
+        self.calls[c].status = Started;
+        Ok(receipt)
+    }
+
+    pub(super) fn expire_offline(
+        &mut self,
+        tx: &Transaction,
+        id: &str,
+        attempt: u8,
+    ) -> Result<Value, String> {
+        let Ok((r, c)) = self.call(id) else {
+            return Ok(json!({"expired":false}));
+        };
+        let call = &self.calls[c];
+        if self.runs[r].status != Active
+            || call.status != Started
+            || call.offline.as_ref().map(|p| p.attempt) != Some(attempt)
+        {
+            return Ok(json!({"expired":false}));
+        }
+        if attempt < MAX_ATTEMPTS {
+            self.calls[c].status = Pending;
+        } else {
+            self.fail_recovery(tx, r, c, "Offline worker lost twice. No changes committed.")?;
+        }
+        Ok(json!({"expired":true,"status":self.calls[c].status}))
+    }
+
+    pub(super) fn finish_workspace(
+        &mut self,
+        tx: &Transaction,
+        id: &str,
+        attempt: Option<u8>,
+        base_digest: &str,
+        patch: Patch,
+    ) -> Result<Value, String> {
+        let (r, c) = self.call(id)?;
+        let call = &self.calls[c];
+        if call.kind != "sandbox" || call.execution.is_some() {
+            return Err("expected a local workspace execution".into());
+        }
+        if self.workspace.is_some() {
+            return Err("inline patches disabled on tree workspaces".into());
+        }
+        // Absence on both sides preserves the legacy, non-retryable protocol.
+        if self.runs[r].status != Active
+            || call.status != Started
+            || call.offline.as_ref().map(|p| p.attempt) != attempt
+        {
+            return Ok(json!({"accepted":false,"status":call.status}));
+        }
+        if call
+            .offline
+            .as_ref()
+            .is_some_and(|p| p.base_digest != base_digest)
+            || workspace_digest(&self.files) != base_digest
+        {
+            return Err("workspace changed during execution".into());
+        }
+        let result = match patch.apply(self.files.clone()) {
+            Ok((files, result)) => {
+                self.files = files;
+                result
+            }
+            Err(_) if attempt.is_some() => json!({"ok":false,"exit_code":125,
+                "text":"Invalid offline result. No changes committed."}),
+            Err(e) => return Err(e),
+        };
+        disarm(tx, call)?;
+        self.complete_tool(r, c, &result);
+        Ok(json!({"accepted":true,"status":"completed"}))
+    }
+}

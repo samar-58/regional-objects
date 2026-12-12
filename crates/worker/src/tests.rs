@@ -507,3 +507,75 @@ fn host_continuation_observes_cancellation_and_leaves_other_runs_and_effects_pen
     assert_eq!(state["calls"][1]["status"], "cancelled");
     assert_eq!(state["calls"][3]["status"], "pending");
 }
+
+#[test]
+fn oversized_offline_patch_cannot_complete_a_replacement_attempt() {
+    let dir = tempdir().unwrap();
+    let mut object = Object::open(&dir.path().join("worker"), "agent/t/demo").unwrap();
+    object
+        .send(
+            "start",
+            json!({"op":"run_tools","run_id":"r","tools":[{"op":"exec","command":"echo hi"}]}),
+        )
+        .unwrap();
+    let claim = |previous| {
+        json!({"op":"offline_claim","call_id":"r:1","previous_attempt":previous,
+        "image_digest":"a".repeat(64),"now":100+previous*35})
+    };
+    object.send("first", claim(0)).unwrap();
+    assert_eq!(object.runtime.ready_agents(135).unwrap(), ["agent/t/demo"]);
+    object.send("second", claim(1)).unwrap();
+    let patch = |attempt| {
+        json!({"op":"workspace_result","call_id":"r:1","attempt":attempt,
+        "exit_code":0,"text":"","base_digest":regional_agent::workspace_digest(&Default::default()),
+        "changes":{"file":"x".repeat(70000)}})
+    };
+    assert!(
+        matches!(object.send("late",patch(1)).unwrap(), Receipt::Fresh(v) if v["accepted"]==false)
+    );
+    assert_eq!(object.inspect().unwrap()["calls"][0]["status"], "started");
+    assert!(
+        matches!(object.send("done",patch(2)).unwrap(), Receipt::Fresh(v) if v["accepted"]==true)
+    );
+    let state = object.inspect().unwrap();
+    assert_eq!(state["calls"][0]["result"]["exit_code"], 125);
+    assert_eq!(state["files"], json!({}));
+    assert!(object.runtime.ready_agents(999).unwrap().is_empty());
+}
+
+#[test]
+fn changed_grants_never_route_a_pinned_retry_to_daytona() {
+    for remote in [true, false] {
+        let dir = tempdir().unwrap();
+        let mut object = Object::open(&dir.path().join("worker"), "agent/t/demo").unwrap();
+        object
+            .send(
+                "start",
+                json!({"op":"run_tools","run_id":"r","tools":[{"op":"exec","command":"private"}]}),
+            )
+            .unwrap();
+        object
+            .send(
+                "first",
+                json!({"op":"offline_claim","call_id":"r:1","previous_attempt":0,
+            "image_digest":"a".repeat(64),"now":100}),
+            )
+            .unwrap();
+        assert_eq!(object.runtime.ready_agents(135).unwrap(), ["agent/t/demo"]);
+        let mut driver = Driver::new(
+            object,
+            Mode::Demo.model("t", true, false).unwrap(),
+            16,
+            Duration::from_secs(1),
+        );
+        if remote {
+            // The fixture panics on any command except its own remote request.
+            driver = driver.with_sandbox(Fixture);
+        }
+        assert_eq!(driver.step().unwrap(), Step::Stopped);
+        let view = driver.runtime.inspect().unwrap();
+        assert_eq!(view["runs"][0]["status"], "cancelled");
+        assert_eq!(view["calls"][0]["result"]["exit_code"], 125);
+        assert_eq!(driver.step().unwrap(), Step::Idle);
+    }
+}

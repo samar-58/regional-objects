@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-export const BIN = fileURLToPath(new URL("../bin/guest-shell", import.meta.url));
+export const BIN = process.env.REGIONAL_TEST_GUEST_BIN || fileURLToPath(new URL("../bin/guest-shell", import.meta.url));
 
 /**
  * Run the real entry point as the worker would: a fresh process, the request on stdin.

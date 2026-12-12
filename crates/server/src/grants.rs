@@ -1,4 +1,5 @@
 use crate::{valid, Entry};
+use regional_runtime::Registry;
 use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
@@ -25,7 +26,7 @@ fn invalid() -> io::Error {
     io::Error::other("invalid REGIONAL_OBJECT_GRANTS")
 }
 
-pub(super) fn parse(json: &str, entries: &[Entry]) -> io::Result<Grants> {
+pub(super) fn parse(json: &str, entries: &[Entry], registry: &Registry) -> io::Result<Grants> {
     let groups: Vec<Group> = serde_json::from_str(json).map_err(|_| invalid())?;
     let tenants: HashSet<_> = entries.iter().map(|e| e.tenant.as_str()).collect();
     let mut grants = Grants::new();
@@ -35,7 +36,8 @@ pub(super) fn parse(json: &str, entries: &[Entry]) -> io::Result<Grants> {
         }
         let mut objects = HashSet::new();
         for object in group.objects {
-            if !matches!(object.kind.as_str(), "agent" | "approval")
+            if !valid(&object.kind)
+                || registry.get(&object.kind).is_none()
                 || !valid(&object.name)
                 || !objects.insert(object)
             {

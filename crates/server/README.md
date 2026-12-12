@@ -13,7 +13,7 @@ The default listener is `127.0.0.1:8080`. Set `REGIONAL_BIND` to a socket addres
 
 ## Tenant API
 
-Supply `Authorization: Bearer <token>`. The credential determines the tenant. Object kinds are `approval` and `agent`. Names, tenant identifiers and client event IDs contain 1–64 ASCII letters, digits, hyphens or underscores. Use literal path segments.
+Supply `Authorization: Bearer <token>`. The credential determines the tenant. The default daemon serves the built-in `approval` and `agent` kinds; custom binaries can serve any valid kind registered in their [`regional_runtime::Registry`](../runtime/README.md#handler-sdk) via `App::with_registry`, `App::new`, or `regional_server::run_from_env`. Public `POST /v1/{kind}/{name}/events` checks `Handler::admit_public` (which fails closed by default) and `Handler::admit_external`, returning `403` for internal-only and alarm-only commands. Kinds, names, tenant identifiers and client event IDs contain 1–64 ASCII letters, digits, hyphens or underscores. Use literal path segments. See the standalone [`scheduled-job`](../../examples/scheduled-job/README.md) example for a custom object with a durable alarm.
 
 ```sh
 curl --fail-with-body http://127.0.0.1:8080/v1/agent/session/events \
@@ -134,6 +134,8 @@ Redaction rules:
 - `last_confirmed_transition.event_id` is included only for `public` and `operator` transitions (with its internal prefix stripped) and omitted for `internal` (driver) and `alarm` transitions.
 - `last_confirmed_transition.summary` includes only allowlisted metadata fields (`run_id`, `call_id`, `kind`, `status`, `claimed`, `accepted`, `approved`, `replayed`).
 - `calls[*]` includes `tool_op` (operation name only), `last_confirmed_stage` (`pending`, `awaiting_approval`, `claimed`, `marked_unknown`, `sandbox_planned`, `sandbox_submit_attempted`, `sandbox_handle_recorded`, `completed`, `resolved`, `cancelled`), confirmed sandbox provider IDs (`execution`, `sandbox_id`, `command_id`, `cleanup_pending`), `unknown_audit`, `resolution`, redacted `result_summary`, `allowed_actions` (`["mark_unknown"]` for `started`, `["resolve"]` for `unknown`, `[]` otherwise), and `reconciliation_guidance`.
+
+A started offline guest is an exception. Its stage is `offline_claimed`, its `offline` summary contains only `attempt` and `expires_at`, and `allowed_actions` is empty. The scheduler owns recovery. Check alarm delivery for an overdue attempt. Only a scheduler turn can deliver `offline_expire`. Internal worker HTTP rejects new offline claims if the supplied time differs from the owner clock by more than four seconds.
 
 #### Audited reconciliation mutations
 

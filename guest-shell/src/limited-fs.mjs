@@ -1,7 +1,7 @@
 // The in-memory /work file system, bounded while the guest runs so a command cannot grow
 // host memory without limit. Final-state limits (64 files, 4096 bytes each) are checked
 // after the command; these in-run caps are looser so temporary files still work.
-import { MemoryFs, FsError } from "unkernel";
+import { MemoryFs, FsError } from "./sdk.mjs";
 
 export const RUN_LIMITS = Object.freeze({
   /** Largest any single /work file may grow during the command. */
