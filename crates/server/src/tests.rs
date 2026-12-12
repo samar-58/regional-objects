@@ -1985,3 +1985,42 @@ async fn offline_expiry_is_scheduler_only_and_operator_sees_automatic_recovery()
     assert_eq!(c["last_confirmed_stage"], "offline_claimed");
     assert!(!evidence.to_string().contains("echo private"));
 }
+
+#[cfg(feature = "personal-dashboard")]
+#[tokio::test]
+async fn personal_dashboard_exposes_only_static_assets() {
+    let (_dir, _app, api) = setup();
+    for (path, mime) in [
+        ("/", "text/html"),
+        ("/dashboard.css", "text/css"),
+        ("/dashboard.js", "text/javascript"),
+        ("/mark.svg", "image/svg+xml"),
+        ("/manrope.woff2", "font/woff2"),
+        ("/jetbrains-mono.woff2", "font/woff2"),
+    ] {
+        let response = api
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with(mime));
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert!(response.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("frame-ancestors 'none'"));
+    }
+    let response = api
+        .oneshot(
+            Request::get("/v1/agent/personal")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}

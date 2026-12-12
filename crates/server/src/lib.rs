@@ -1,4 +1,6 @@
 mod backend;
+#[cfg(feature = "personal-dashboard")]
+mod dashboard;
 mod grants;
 mod internal;
 mod recovery;
@@ -818,7 +820,7 @@ async fn mark_unknown(
 
 /// Build the HTTP routes for this owner.
 pub fn router(app: Arc<App>) -> Router {
-    Router::new()
+    let routes = Router::new()
         .route("/v1/{kind}/{name}", get(inspect))
         .route("/v1/{kind}/{name}/events", post(send).get(events))
         .route("/v1/{kind}/{name}/receipts/{id}", get(receipt))
@@ -848,7 +850,10 @@ pub fn router(app: Arc<App>) -> Router {
                 }
             }),
         )
-        .with_state(app)
+        .with_state(app);
+    #[cfg(feature = "personal-dashboard")]
+    let routes = routes.merge(dashboard::routes());
+    routes
 }
 async fn metrics(State(a): State<Arc<App>>) -> impl IntoResponse {
     let load = |v: &AtomicU64| v.load(Ordering::Relaxed);

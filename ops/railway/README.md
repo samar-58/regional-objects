@@ -1,8 +1,16 @@
 # Personal Railway deployment
 
-This service runs one trusted user's offline commands in the embedded Unkernel guest. It provides an authenticated HTTP API for `agent/owner/personal`. There is no model account, GitHub grant, interactive terminal or web dashboard in this image. A bearer token grants full access to that workspace. Keep it private.
+This service runs one trusted user's offline commands in the embedded Unkernel guest. It provides an authenticated HTTP API for `agent/owner/personal`. The Railway image enables the optional `regional-server/personal-dashboard` feature. There is no model account, GitHub grant or interactive terminal in this image. A bearer token grants full access to that workspace. Keep it private.
 
 ## Use the linked deployment
+
+Open the service’s HTTPS domain in a browser. In Railway, copy `REGIONAL_TOKEN` from the `runtime` service’s Variables tab and paste it into **Access token**. The dashboard keeps the token in memory until reload or sign-out. Signing out does not cancel an accepted command.
+
+- **Commands** runs one command at a time. Use the button or Ctrl/⌘ + Enter. If a connection drops, refresh and check History before resubmitting.
+- **Files** lists paths and previews UTF-8 text up to 4 KiB. Each listing or preview uses a tool run and can advance the workspace generation.
+- **History** shows recent commands and results. Selecting a command loads it into the editor. Command lines and output persist on the service, so keep secrets out of commands.
+
+### Command line
 
 From this repository on a computer signed into the linked Railway project, run
 

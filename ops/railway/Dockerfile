@@ -18,7 +18,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY src/ src/
 COPY crates/ crates/
 COPY examples/ examples/
-RUN cargo build --locked --release --no-default-features -p regional-server -p regional-worker && \
+RUN cargo build --locked --release --no-default-features --features regional-server/personal-dashboard -p regional-server -p regional-worker && \
     cp target/release/regional-server target/release/regional-worker /out/
 
 # Deno resolves its lazy web extensions by their absolute build paths at
