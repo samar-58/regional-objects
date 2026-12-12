@@ -249,6 +249,7 @@ struct Credential {
 /// Shared owner runtime and admission state for one HTTP server.
 pub struct App {
     workspace_db: Option<PathBuf>,
+    diffs: workspace::DiffCache,
     limits: Limits,
     runtime: Runtime,
     credentials: Vec<Credential>,
@@ -378,6 +379,7 @@ impl App {
         }
         Ok(Arc::new(Self {
             workspace_db: None,
+            diffs: workspace::DiffCache::default(),
             runtime,
             credentials,
             worker_digest,

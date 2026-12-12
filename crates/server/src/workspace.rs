@@ -6,8 +6,49 @@ use axum::{
     http::{header, HeaderMap, Method},
 };
 use futures_util::StreamExt;
-use regional_workspace::{archive, Store, Tree, Upload, CHUNK, MAX_FILE};
+use regional_workspace::{archive, Change, Store, Tree, Upload, CHUNK, MAX_FILE};
 use std::collections::HashMap;
+
+// Avoid re-walking the same tree for every page. Entries carry no authority.
+// The caller must recheck both pins and the exact object grant on every read.
+#[derive(Default)]
+pub(super) struct DiffCache(Mutex<Option<CachedDiff>>);
+struct CachedDiff {
+    key: String,
+    base: String,
+    head: String,
+    changes: Arc<Vec<Change>>,
+}
+impl DiffCache {
+    fn get(
+        &self,
+        key: &str,
+        base: &str,
+        head: &str,
+        load: impl FnOnce() -> Api<Vec<Change>>,
+    ) -> Api<Arc<Vec<Change>>> {
+        if let Some(cached) = self.0.lock().unwrap().as_ref() {
+            if cached.key == key && cached.base == base && cached.head == head {
+                return Ok(cached.changes.clone());
+            }
+        }
+        let changes = Arc::new(load()?);
+        let bytes = changes.capacity() * std::mem::size_of::<Change>()
+            + changes
+                .iter()
+                .map(|c| c.path.capacity() + c.target.as_ref().map_or(0, String::capacity))
+                .sum::<usize>();
+        if bytes <= 16 << 20 {
+            *self.0.lock().unwrap() = Some(CachedDiff {
+                key: key.into(),
+                base: base.into(),
+                head: head.into(),
+                changes: changes.clone(),
+            });
+        }
+        Ok(changes)
+    }
+}
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -264,13 +305,15 @@ pub(super) async fn handle(
                 let base = pinned(&state, &q.base)?;
                 let head = pinned(&state, &q.head)?;
                 let limit = q.limit.unwrap_or(256).clamp(1, 512);
-                let mut changes = open(head)?.diff(&mut open(base)?, 131072).map_err(fs_err)?;
+                let changes = app.diffs.get(&key, base, head, || {
+                    open(head)?.diff(&mut open(base)?, 131072).map_err(fs_err)
+                })?;
                 let total = changes.len();
                 if q.offset > total {
                     return Err(fs_err("ERANGE"));
                 }
                 let end = (q.offset + limit).min(total);
-                let page = changes.drain(q.offset..end).collect::<Vec<_>>();
+                let page = &changes[q.offset..end];
                 Ok(result(
                     json!({"base":base,"head":head,"changes":page,"total":total,"next":(end<total).then_some(end)}),
                 ))
