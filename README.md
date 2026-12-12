@@ -1,6 +1,6 @@
 # Regional Objects
 
-Regional Objects runs named, durable Rust objects. Each object owns a SQLite database, accepts idempotent commands, and can wake on an alarm. The included approval object runs entirely on the host. The agent object can call a model and request a tenant-authorized sandbox. An idle agent needs no running VM.
+Regional Objects runs named, durable Rust objects. Each object owns a SQLite database, accepts idempotent commands, and can wake on an alarm. The included approval object runs entirely on the host. The [agent object](docs/durable-agent-computer.md) owns its files, transcript, approvals and tool history. A worker runs authorized offline commands in disposable Unkernel guests. An interrupted command can retry once without duplicating committed edits. An idle agent needs no running VM.
 
 ## Try it locally
 
@@ -15,6 +15,8 @@ The demo builds the HTTP server and companion worker, submits an approval, runs 
 ```sh
 cargo test --workspace --all-features --locked
 ```
+
+See the [worker recovery drill](ops/demo/README.md#offline-guest-recovery) to kill the worker and owner during a command and verify recovery on SQLite or the replicated log.
 
 ## Connect an external agent
 
