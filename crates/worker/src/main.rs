@@ -62,8 +62,10 @@ impl DriverRuntime for Object {
             && serde_json::to_vec(&cmd).map_err(|e| e.to_string())?.len()
                 > self.runtime.max_command_bytes()
         {
-            cmd = serde_json::json!({"op":"sandbox_result", "call_id":cmd["call_id"],
-                "exit_code":125, "text":"Workspace changes exceed the atomic result limit; no files were committed."});
+            cmd["changes"] = serde_json::json!({});
+            cmd["exit_code"] = 125.into();
+            cmd["text"] =
+                "Workspace changes exceed the atomic result limit. No files were committed.".into();
         }
         let (fresh, result) = self.runtime.send_fresh(&self.key, id, cmd)?;
         Ok(if fresh {

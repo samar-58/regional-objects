@@ -815,3 +815,48 @@ fn github_target_is_bound_once_and_cannot_change_mid_run() {
         true
     );
 }
+
+#[test]
+fn offline_storage_fence_survives_archival_and_later_workspace_tools() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE rt_alarms(name TEXT PRIMARY KEY,due INTEGER,command TEXT)")
+        .unwrap();
+    let run = "r".repeat(64);
+    let id = format!("{run}:1");
+    send(
+        &mut db,
+        json!({"op":"run_tools","run_id":run,"tools":[{"op":"exec","command":"true"}]}),
+    );
+    assert_eq!(version(&db), 4);
+    let command = json!({"op":"offline_claim","previous_attempt":0,"call_id":id,
+        "now":100,"image_digest":"a".repeat(64)});
+    let tx = db.transaction().unwrap();
+    apply(&tx, &command).unwrap();
+    assert_eq!(version(&tx), 8);
+    tx.rollback().unwrap();
+    assert_eq!(version(&db), 4);
+    send(&mut db, command);
+    assert_eq!(
+        db.query_row("SELECT length(name) FROM rt_alarms", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        64
+    );
+    send(&mut db, json!({"op":"cancel","run_id":run}));
+    for i in 0..33 {
+        send(
+            &mut db,
+            json!({"op":"run_tools","run_id":i.to_string(),"tools":[{"op":"list_files"}]}),
+        );
+        send(&mut db, claim(&format!("{i}:1")));
+    }
+    assert_eq!(version(&db), 8);
+    assert_eq!(
+        send(
+            &mut db,
+            json!({"op":"offline_expire","call_id":id,"attempt":1})
+        )["expired"],
+        false
+    );
+    assert_eq!(state(&mut db)["archived_runs"], 2);
+}

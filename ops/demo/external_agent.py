@@ -14,13 +14,13 @@ import tempfile
 from smoke import ROOT, child, request, start_server
 
 
-def run(with_claude):
+def run(with_claude, embedded_v8=None):
     node = shutil.which("node")
     if not node:
         raise SystemExit("Install Node 24.6 or later.")
     bridge = ROOT / "integrations/mcp"
     guest = ROOT / "guest-shell"
-    for directory in (bridge, guest):
+    for directory in ((bridge,) if embedded_v8 else (bridge, guest)):
         if not (directory / "node_modules").is_dir():
             raise SystemExit(f"Run npm ci --prefix {directory}")
     subprocess.run(
@@ -54,9 +54,9 @@ def run(with_claude):
             stack, binaries / "regional-server", work, db, credential, token
         )
         config = work / "guest.json"
-        config.write_text(
-            json.dumps({"node": node, "package_dir": str(guest), "tenants": ["demo"]})
-        )
+        engine = ({"embedded_v8": str(embedded_v8.resolve(strict=True))} if embedded_v8
+                  else {"node": node, "package_dir": str(guest)})
+        config.write_text(json.dumps({**engine, "tenants": ["demo"]}))
         stack.enter_context(
             child(
                 [binaries / "regional-worker"],
@@ -174,4 +174,6 @@ if __name__ == "__main__":
         help="also use the signed-in Claude CLI and its model account",
     )
     os.umask(0o077)
-    run(parser.parse_args().claude)
+    parser.add_argument("--embedded-v8", type=Path, help="use the standalone Rust/V8 guest binary")
+    args = parser.parse_args()
+    run(args.claude, args.embedded_v8)

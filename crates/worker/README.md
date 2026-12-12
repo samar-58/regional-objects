@@ -52,6 +52,20 @@ A local-mode worker can open a log backend directly with `--features log` for SQ
 
 Set `REGIONAL_GUEST_CONFIG` to a JSON file containing an absolute Node executable path (`node`), the deployed `guest-shell` directory (`package_dir`) and the authorized `tenants` array. This selects the offline workspace executor for those tenants. Overlapping Daytona and Unkernel grants fail at startup. `REGIONAL_MODEL=external` lets external clients drive the tools with their own model. The [external agent guide](../../integrations/mcp/README.md) includes the deployment commands and MCP configuration.
 
+Set `"disable_jit": true` in that file to pass `--no-jit` to the guest runner for all configured tenants. Deploy the updated runner before enabling this option. It reduces host memory for short commands at the cost of slower CPU-intensive guest programs. Omit the field or set it to `false` to keep the default JIT. [Memory measurements](../../qualification/unkernel/README.md#host-memory-per-guest)
+
+An experimental alternative bundles V8, Unkernel and the runner in a single Rust executable. Supply `embedded_v8` instead of both `node` and `package_dir`. The worker rejects mixed or unknown settings. Both hosts support `disable_jit`.
+
+```json
+{"embedded_v8":"/opt/regional/bin/regional-embedded-guest","tenants":["demo"]}
+```
+
+Use a trusted, immutable absolute executable path. The [build and qualification guide](../../qualification/unkernel/embedded/README.md) describes the tested host and limitations. The worker still starts one killable process per command and clears its environment. The embedded option fingerprints the binary and JIT setting. Switching hosts changes the execution identity. Existing Node configurations continue to select Node.
+
+For Node, the worker fingerprints the installed Node executable, guest modules, bundled kernel and JIT setting once at startup. Install the locked npm package and keep those paths immutable while the worker runs. Keep grants and package contents consistent across workers. A changed image, lost grant or exhausted budget stops a pending retry. Drain in-flight work before changing the guest deployment. Upgrade all object readers before starting these workers. An offline claim permanently upgrades that object to storage format 8.
+
+The first interrupted attempt becomes eligible for one retry when its 35-second alarm fires. A local worker delivers agent alarms during discovery. In remote mode the server runs the scheduler. Synchronize worker and server clocks within four seconds. The [recovery drill](../../ops/demo/README.md#offline-guest-recovery) tests both SQLite and replicated-log ownership.
+
 ## Daytona
 
 Set `REGIONAL_DAYTONA_CONFIG` to a deployment-owned JSON file. Each entry binds the authenticated object tenant to a trusted snapshot, target, two HTTPS URL prefixes and an environment variable holding the deployment token.
@@ -66,7 +80,7 @@ Each exec captures the published agent inspection’s logical UTF-8 `files` map 
 
 ## Abandoned calls
 
-Inspect the call ledger and establish that its dispatcher has stopped. Coordinate all workers before intervening. For a stranded started call, run the following command with the same runtime configuration as the worker. This example uses a local authority. The operator and reason are recorded on the call.
+For an offline call with an `offline` record, check alarm delivery and allow automatic recovery. For other calls, inspect the call ledger and establish that its dispatcher has stopped. Coordinate all workers before intervening. For a stranded started call, run the following command with the same runtime configuration as the worker. This example uses a local authority. The operator and reason are recorded on the call.
 
 ```sh
 REGIONAL_DB=/absolute/path/regional.sqlite regional-worker mark-unknown agent/acme/example run:1 ops 'Dispatcher stopped; provider outcome unconfirmed'

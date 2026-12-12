@@ -1914,3 +1914,74 @@ async fn custom_registry_fails_closed_by_default_and_enforces_grants_and_boundar
     // Denied name never created storage.
     assert!(app.runtime().inspect("custom/a/denied").unwrap().is_none());
 }
+
+#[tokio::test]
+async fn offline_expiry_is_scheduler_only_and_operator_sees_automatic_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = configured_app(dir.path(), None, Some(WORKER)).unwrap();
+    let api = router(app.clone());
+    app.runtime
+        .send(
+            "agent/a/job",
+            "start",
+            json!({"op":"run_tools","run_id":"r",
+        "tools":[{"op":"exec","command":"echo private"}]}),
+        )
+        .unwrap();
+    let route = format!("{OBJECT_ROUTE}/send");
+    let post = |id: &str, cmd: Value| json!({"event_id":id,"command":cmd}).to_string();
+    let claim = |now| {
+        json!({"op":"offline_claim","call_id":"r:1",
+        "now":now,"previous_attempt":0,"image_digest":"a".repeat(64)})
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    for (url, token, body) in [
+        ("/v1/agent/job/events", A2, post("bad", claim(now))),
+        (route.as_str(), WORKER, post("skew", claim(now + 300))),
+        (
+            route.as_str(),
+            WORKER,
+            post(
+                "expire",
+                json!({"op":"offline_expire","call_id":"r:1","attempt":1}),
+            ),
+        ),
+    ] {
+        assert!(call(&api, Method::POST, url, token, &body)
+            .await
+            .status()
+            .is_client_error());
+    }
+    response_json(
+        call(
+            &api,
+            Method::POST,
+            &route,
+            WORKER,
+            &post("first", claim(now)),
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    let evidence = response_json(
+        call(
+            &api,
+            Method::GET,
+            "/operator/v1/agent/job/evidence?call_id=r:1",
+            O,
+            "",
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    let c = &evidence["call"];
+    assert_eq!(c["offline"], json!({"attempt":1,"expires_at":now+35}));
+    assert_eq!(c["allowed_actions"], json!([]));
+    assert_eq!(c["last_confirmed_stage"], "offline_claimed");
+    assert!(!evidence.to_string().contains("echo private"));
+}

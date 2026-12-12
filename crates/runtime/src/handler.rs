@@ -253,6 +253,13 @@ pub fn agent_readiness(view: &Value, cleanup: bool) -> Option<Value> {
 }
 
 impl Handler for AgentHandler {
+    fn admit_external(&self, command: &Value) -> Result<(), String> {
+        if command["op"] == "offline_expire" {
+            return Err("only the scheduler can expire an offline attempt".into());
+        }
+        Ok(())
+    }
+
     fn apply(&self, tx: &Transaction<'_>, command: &Value) -> Result<Value, String> {
         (self.apply)(tx, command)
     }

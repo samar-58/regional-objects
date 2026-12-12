@@ -40,6 +40,26 @@ async fn send(
     let key = object_key(&app, &kind, &tenant, &name)?;
     body.validate()?;
     work(app, leases, move |runtime| {
+        // Allow receipt lookup after arbitrary delay, but don't arm a new
+        // 35-second lease from a remote clock outside the launch margin.
+        if kind == "agent" && body.command["op"] == "offline_claim" {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| ApiError::internal("invalid owner clock"))?
+                .as_secs();
+            if body.command["now"]
+                .as_u64()
+                .is_none_or(|t| now.abs_diff(t) > 4)
+                && runtime
+                    .receipt(&key, &body.event_id)
+                    .map_err(ApiError::from_runtime)?
+                    .is_none()
+            {
+                return Err(ApiError::bad_request(
+                    "offline claim time outside owner clock tolerance",
+                ));
+            }
+        }
         let (fresh, receipt) = runtime
             .send_fresh(&key, &body.event_id, body.command)
             .map_err(ApiError::from_runtime)?;

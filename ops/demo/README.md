@@ -30,3 +30,18 @@ The script checks that:
   fresh authority using `ops/local_snapshot.py` and served independently.
 
 The kill occurs after the file run completes and while a second agent is parked for human approval. That agent recovers the original approval call ID, accepts a decision through authenticated HTTP, and finishes with one further scripted model call. Replaying the decision returns its original receipt. Restoring the earlier backup reproduces the parked state.
+
+## Offline guest recovery
+
+Run from the repository root on macOS or Linux with Node 24.6 or later, Python 3 and Cargo. Install the pinned guest dependency once.
+
+```sh
+npm ci --prefix guest-shell
+cargo build --locked -p regional-server -p regional-worker -p regional-replica
+python3 -B ops/demo/guest_recovery.py
+python3 -B ops/demo/guest_recovery.py --backend log
+```
+
+The [drill](guest_recovery.py) uses loopback, temporary credentials and disposable storage. It takes about 40 seconds per backend. A relay holds the published claim reply, a private patch and a published result reply for three independent tenants. A fourth tenant runs the scripted model and loses the guest reply. The harness sends SIGKILL to its worker and server, restarts them with a fresh cache and waits for the real scheduler. The log variant keeps three SQLite-backed replica processes running.
+
+Each external batch must contain one committed line and one read. The model run must have exactly one follow-up assistant response. The harness also replays receipts, resubmits the stale patch and verifies that no files or calls change. These are process-loss checks on one host. They do not simulate losing a whole region.

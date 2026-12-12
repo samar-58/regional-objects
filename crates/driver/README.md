@@ -33,7 +33,15 @@ own isolation and execution deadline and polls stop. Return at most 4096
 UTF-8 bytes and an i32 exit code. File tools execute inside the committed
 claim transaction.
 
-Ownership starts only with a fresh `claimed: true` receipt for the selected
+Use `driver.with_workspace_shell(shell)` for disposable offline execution. Implement
+`WorkspaceShell::image_digest` with the deployed SHA-256 fingerprint. Verify the
+input files against the supplied base digest before dispatch. Return a bounded
+`ShellResult` for a completed command and an error for an interrupted worker.
+The driver polls the persisted attempt and leaves uncertain offline publication
+to the alarm. An interrupted attempt can run again once. A stale worker cannot
+publish its patch or redirect a pending retry to a remote executor.
+
+For effects that can reach an external provider, ownership starts only with a fresh `claimed: true` receipt for the selected
 call. A replayed claim returns `Idle`; a lost, malformed or mismatched claim
 returns an error. In both cases another worker may hold the claim, so the
 driver neither dispatches nor marks it unknown. Once this driver owns the

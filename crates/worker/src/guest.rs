@@ -3,6 +3,7 @@ use agent_driver::{Result, ShellResult, WorkspaceShell};
 use regional_sandbox::Daytona;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
     env, fs,
@@ -18,11 +19,21 @@ use std::{
 };
 
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(untagged, deny_unknown_fields)]
+enum Engine {
+    Node { node: PathBuf, package_dir: PathBuf },
+    Embedded { embedded_v8: PathBuf },
+}
+
+#[derive(Clone, Deserialize)]
 pub struct Config {
-    node: PathBuf,
-    package_dir: PathBuf,
+    #[serde(flatten)]
+    engine: Engine,
     pub tenants: HashSet<String>,
+    #[serde(default)]
+    disable_jit: bool,
+    #[serde(skip)]
+    image_digest: String,
 }
 
 impl Config {
@@ -30,15 +41,25 @@ impl Config {
         let Some(path) = env::var_os("REGIONAL_GUEST_CONFIG") else {
             return Ok(None);
         };
-        let config: Self =
+        let mut config: Self =
             serde_json::from_reader(fs::File::open(path).map_err(|e| e.to_string())?)
                 .map_err(|_| "invalid REGIONAL_GUEST_CONFIG")?;
-        if !config.node.is_absolute()
-            || !config.node.is_file()
-            || !config.package_dir.is_absolute()
-            || !config.package_dir.join("src/main.mjs").is_file()
-        {
-            return Err("guest node and package_dir must be absolute deployment paths".into());
+        let absolute = |path: &mut PathBuf| -> Result<()> {
+            if !path.is_absolute() || !path.is_file() {
+                return Err("guest executable must be an absolute file path".into());
+            }
+            *path = path.canonicalize().map_err(|e| e.to_string())?;
+            Ok(())
+        };
+        match &mut config.engine {
+            Engine::Node { node, package_dir } => {
+                absolute(node)?;
+                if !package_dir.is_absolute() || !package_dir.join("src/main.mjs").is_file() {
+                    return Err("guest package_dir must be an absolute deployment path".into());
+                }
+                *package_dir = package_dir.canonicalize().map_err(|e| e.to_string())?;
+            }
+            Engine::Embedded { embedded_v8 } => absolute(embedded_v8)?,
         }
         for name in &config.tenants {
             if name.is_empty()
@@ -53,7 +74,83 @@ impl Config {
                 return Err("choose one exec backend per tenant".into());
             }
         }
+        config.image_digest = config
+            .fingerprint()
+            .map_err(|e| format!("offline guest deployment: {e}"))?;
         Ok(Some(config))
+    }
+
+    // Hash the installed bytes once per immutable deployment. Exclude absolute
+    // paths and tenant lists so replacement workers can mount the same image.
+    fn fingerprint(&self) -> std::io::Result<String> {
+        fn hash_file(hash: &mut Sha256, name: &str, path: &std::path::Path) -> std::io::Result<()> {
+            let mut file = fs::File::open(path)?;
+            let size = file.metadata()?.len();
+            hash.update((name.len() as u64).to_be_bytes());
+            hash.update(name.as_bytes());
+            hash.update(size.to_be_bytes());
+            if std::io::copy(&mut file, hash)? != size {
+                return Err(std::io::Error::other(
+                    "guest deployment changed during startup",
+                ));
+            }
+            Ok(())
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"regional-guest-shell-v1");
+        hash.update([self.disable_jit as u8]);
+        let (node, package_dir) = match &self.engine {
+            Engine::Embedded { embedded_v8 } => {
+                // This executable embeds the SDK, Wasm and shared runner modules.
+                hash_file(&mut hash, "embedded_v8", embedded_v8)?;
+                return Ok(format!("{:x}", hash.finalize()));
+            }
+            Engine::Node { node, package_dir } => (node, package_dir),
+        };
+        hash_file(&mut hash, "node", node)?;
+        let mut names = vec![
+            "package.json".to_owned(),
+            "node_modules/unkernel/package.json".to_owned(),
+            "node_modules/unkernel/dist/unkernel.wasm".to_owned(),
+        ];
+        for dir in [
+            "src",
+            "node_modules/unkernel/dist",
+            "node_modules/unkernel/dist/_chunks",
+        ] {
+            for entry in fs::read_dir(package_dir.join(dir))? {
+                let entry = entry?;
+                if entry.path().extension().is_some_and(|ext| ext == "mjs") {
+                    let name = entry
+                        .file_name()
+                        .into_string()
+                        .map_err(|_| std::io::Error::other("invalid guest module name"))?;
+                    names.push(format!("{dir}/{name}"));
+                }
+            }
+        }
+        names.sort();
+        for name in names {
+            let path = package_dir.join(&name).canonicalize()?;
+            if !path.starts_with(package_dir) || !path.is_file() {
+                return Err(std::io::Error::other(
+                    "guest package must contain regular files",
+                ));
+            }
+            hash_file(&mut hash, &name, &path)?;
+        }
+        Ok(format!("{:x}", hash.finalize()))
+    }
+}
+
+enum GuestError {
+    Interrupted,
+    Invalid(&'static str),
+}
+
+impl From<&'static str> for GuestError {
+    fn from(message: &'static str) -> Self {
+        Self::Invalid(message)
     }
 }
 
@@ -79,27 +176,37 @@ impl Shell {
         }
     }
 
-    fn run(&self, request: Vec<u8>, stop: &mut dyn FnMut() -> bool) -> Result<Output> {
+    fn run(
+        &self,
+        request: Vec<u8>,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> std::result::Result<Output, GuestError> {
         // A maximum-size UTF-8 workspace may expand sixfold under JSON escaping.
         const MAX_WIRE: u64 = 2 * 1024 * 1024;
-        let mut cmd = Command::new(&self.config.node);
+        let mut cmd = match &self.config.engine {
+            Engine::Embedded { embedded_v8 } => Command::new(embedded_v8),
+            Engine::Node { node, package_dir } => {
+                let mut cmd = Command::new(node);
+                cmd.args([
+                    "--experimental-wasm-jspi",
+                    "--disable-warning=ExperimentalWarning",
+                    "--permission",
+                    "--max-old-space-size=128",
+                    "--max-semi-space-size=16",
+                ])
+                .arg(format!("--allow-fs-read={}", package_dir.display()))
+                .arg(package_dir.join("src/main.mjs"));
+                cmd
+            }
+        };
         cmd.env_clear()
             .current_dir("/")
-            .args([
-                "--experimental-wasm-jspi",
-                "--disable-warning=ExperimentalWarning",
-                "--permission",
-                "--max-old-space-size=128",
-                "--max-semi-space-size=16",
-            ])
-            .arg(format!(
-                "--allow-fs-read={}",
-                self.config.package_dir.display()
-            ))
-            .arg(self.config.package_dir.join("src/main.mjs"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        if self.config.disable_jit {
+            cmd.arg("--no-jit");
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -117,7 +224,7 @@ impl Shell {
                 });
             }
         }
-        let mut child = cmd.spawn().map_err(|_| "cannot launch guest runner")?;
+        let mut child = cmd.spawn().map_err(|_| GuestError::Interrupted)?;
         let mut stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         thread::scope(|scope| {
@@ -138,15 +245,22 @@ impl Shell {
                     {
                         thread::sleep(Duration::from_millis(100))
                     }
-                    _ => {
+                    stopped => {
                         let _ = child.kill();
                         let _ = child.wait();
-                        break Err("guest stopped or timed out");
+                        if stopped.is_err() {
+                            break Err(GuestError::Interrupted);
+                        }
+                        break Err(GuestError::Invalid("guest stopped or timed out"));
                     }
                 }
             }?;
-            if !status.success() {
-                return Err("guest rejected workspace or command".into());
+            // Shell exit codes travel inside successful JSON replies. Only the
+            // runner's documented rejections may finish an attempt without one.
+            match status.code() {
+                Some(0) => {}
+                Some(2 | 3) => return Err("guest rejected workspace or command".into()),
+                _ => return Err(GuestError::Interrupted),
             }
             writer
                 .join()
@@ -159,29 +273,42 @@ impl Shell {
             if bytes.len() as u64 > MAX_WIRE {
                 return Err("guest result too large".into());
             }
-            serde_json::from_slice(&bytes).map_err(|_| "invalid guest response".into())
+            serde_json::from_slice(&bytes)
+                .map_err(|_| GuestError::Invalid("invalid guest response"))
         })
     }
 }
 
 impl WorkspaceShell for Shell {
+    fn image_digest(&self) -> &str {
+        &self.config.image_digest
+    }
+
     fn execute(
         &mut self,
         command: &str,
         files: &Value,
+        expected_digest: &str,
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<ShellResult> {
         let base: Files = serde_json::from_value(files.clone()).map_err(|_| "invalid workspace")?;
         let base_digest = regional_agent::workspace_digest(&base);
+        if base_digest != expected_digest || self.shutdown.load(Ordering::Acquire) {
+            return Err("offline input changed or worker shutting down".into());
+        }
         let request = serde_json::to_vec(&json!({"command":command, "files":files}))
             .map_err(|e| e.to_string())?;
         // The disposable guest has no authority or external effects. If it fails to
         // return a complete result, all private writes are discarded.
         let result = match self.run(request, stop) {
             Ok(output) => output,
-            Err(reason) => {
+            Err(GuestError::Interrupted) => return Err("offline runner unavailable".into()),
+            Err(_) if self.shutdown.load(Ordering::Acquire) => {
+                return Err("offline worker shutting down".into())
+            }
+            Err(GuestError::Invalid(reason)) => {
                 return Ok(ShellResult {
-                    text: reason,
+                    text: reason.into(),
                     exit_code: 125,
                     base_digest,
                     changes: BTreeMap::new(),
@@ -205,5 +332,110 @@ impl WorkspaceShell for Shell {
             base_digest,
             changes,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn runner_crashes_leave_the_attempt_open_but_rejections_finish_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runner");
+        let files = json!({});
+        let digest = regional_agent::workspace_digest(&BTreeMap::new());
+        for (script, interrupted) in [
+            ("kill -KILL $$", true),
+            ("exit 1", true),
+            ("exit 2", false),
+            ("exit 3", false),
+        ] {
+            fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            let config =
+                serde_json::from_value(json!({"tenants":["t"],"embedded_v8":path})).unwrap();
+            let mut shell = Shell::new(&config, Arc::new(AtomicBool::new(false)));
+            let result = shell.execute("true", &files, &digest, &mut || false);
+            if interrupted {
+                assert_eq!(result.err().as_deref(), Some("offline runner unavailable"));
+            } else {
+                let result = result.unwrap();
+                assert_eq!(result.exit_code, 125);
+                assert!(result.changes.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn exactly_one_guest_engine_and_no_extra_settings() {
+        for config in [
+            json!({"tenants":[]}),
+            json!({"tenants":[],"node":"/node"}),
+            json!({"tenants":[],"node":"/node","package_dir":"/dir","embedded_v8":"/bin"}),
+            json!({"tenants":[],"embedded_v8":"/bin","network":true}),
+            json!({"tenants":[],"node":"/node","package_dir":"/dir","network":true}),
+        ] {
+            assert!(serde_json::from_value::<Config>(config).is_err());
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("embedded");
+        fs::write(&path, "one").unwrap();
+        let config: Config =
+            serde_json::from_value(json!({"tenants":["t"],"embedded_v8":path})).unwrap();
+        let first = config.fingerprint().unwrap();
+        fs::write(&path, "two").unwrap();
+        assert_ne!(first, config.fingerprint().unwrap());
+    }
+
+    #[test]
+    fn deployment_identity_tracks_inputs_and_ignores_install_location() {
+        let make = |path: &std::path::Path| {
+            let package = path.canonicalize().unwrap();
+            fs::create_dir_all(package.join("src")).unwrap();
+            fs::create_dir_all(package.join("node_modules/unkernel/dist/_chunks")).unwrap();
+            for name in [
+                "node",
+                "package.json",
+                "src/main.mjs",
+                "node_modules/unkernel/package.json",
+                "node_modules/unkernel/dist/unkernel.wasm",
+                "node_modules/unkernel/dist/_chunks/core.mjs",
+            ] {
+                fs::write(package.join(name), name).unwrap();
+            }
+            Config {
+                engine: Engine::Node {
+                    node: package.join("node"),
+                    package_dir: package,
+                },
+                tenants: HashSet::new(),
+                disable_jit: false,
+                image_digest: String::new(),
+            }
+        };
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let pin = make(a.path()).fingerprint().unwrap();
+        let mut other = make(b.path());
+        other.tenants.insert("tenant".into());
+        assert_eq!(pin, other.fingerprint().unwrap());
+        other.disable_jit = true;
+        assert_ne!(pin, other.fingerprint().unwrap());
+        other.disable_jit = false;
+        for name in [
+            "node",
+            "src/main.mjs",
+            "node_modules/unkernel/dist/_chunks/core.mjs",
+            "node_modules/unkernel/dist/unkernel.wasm",
+        ] {
+            let path = b.path().join(name);
+            fs::write(&path, "changed").unwrap();
+            assert_ne!(pin, other.fingerprint().unwrap());
+            fs::write(path, name).unwrap();
+        }
     }
 }

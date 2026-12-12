@@ -206,6 +206,16 @@ fn redact_call(
         out["result_summary"] = redact_result_summary(kind, &call["result"]);
         out["reconciliation_guidance"] = Value::String(guidance(agent, kind, status));
     }
+    if let Some(offline) = call.get("offline") {
+        out["offline"] = json!({"attempt":offline["attempt"], "expires_at":offline["expires_at"]});
+        if status == "started" {
+            out["allowed_actions"] = json!([]);
+            out["last_confirmed_stage"] = json!("offline_claimed");
+            if include_evidence_fields {
+                out["reconciliation_guidance"] = json!("The scheduler expires interrupted offline attempts automatically. Check alarm delivery if overdue.");
+            }
+        }
+    }
     Ok(out)
 }
 
