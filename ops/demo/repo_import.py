@@ -2,6 +2,8 @@
 """Stream a synthetic Git archive over loopback, kill the owner mid-import and retry."""
 from http.client import HTTPConnection
 import io
+import sys
+from contextlib import closing
 import json
 from pathlib import Path
 import secrets
@@ -45,6 +47,24 @@ def exercise(work):
     token = secrets.token_hex(32)
     headers = {"Authorization": "Bearer " + token}
     for phase in ["interrupt", "retry", "recover"]:
+        if phase == "recover":
+            # Leave a real staged, unpublished file behind. Verify compaction
+            # releases it in the copy and preserves the original database.
+            import hashlib
+            orphan = hashlib.sha256(b"regional-file-v1\0orphan").hexdigest()
+            with closing(sqlite3.connect(artifacts)) as db:
+                db.execute("INSERT INTO workspace_artifacts VALUES (?,?,?)",
+                           ("agent/fixture/demo", orphan, b"orphan"))
+                db.commit()
+            destination = work / "compact"
+            manifest = json.loads(subprocess.check_output(
+                [sys.executable, ROOT / "ops/workspace_snapshot.py", authority, artifacts, destination]))
+            require(manifest["removedArtifacts"] == 1, "expected one unpublished file")
+            with closing(sqlite3.connect(artifacts)) as db:
+                require(db.execute("SELECT 1 FROM workspace_artifacts WHERE digest=?", (orphan,)).fetchone(),
+                        "source was changed")
+            authority = str(destination / "authority.sqlite")
+            artifacts = destination / "artifacts.sqlite"
         port = loopback_port()
         env = dict(REGIONAL_DB=authority, REGIONAL_BIND=f"127.0.0.1:{port}",
                    REGIONAL_WORKSPACE_DB=str(artifacts),
@@ -74,7 +94,7 @@ def exercise(work):
                         conn.request("POST", url, body.read(256 * 1024),
                                      dict(headers, **{"Content-Length": str(archive.stat().st_size)}))
                         # Kill after a staging commit while the request still lacks its footer.
-                        with sqlite3.connect(artifacts) as db:
+                        with closing(sqlite3.connect(artifacts)) as db:
                             while db.execute("SELECT max(bytes) FROM workspace_usage").fetchone()[0] < CHUNK:
                                 require(time.monotonic() - start < 10, "staging did not start")
                                 time.sleep(.05)
