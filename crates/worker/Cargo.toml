@@ -19,7 +19,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 regional-store = { path = "../regional-store", optional = true, features = ["s3"] }
 sha2 = "0.10"
-flate2 = "1"
 base64 = "0.22"
 signal-hook = "0.3"
 getrandom = "0.3"

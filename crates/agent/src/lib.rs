@@ -273,22 +273,8 @@ impl Tool {
                 github_label(title, 256)?;
                 return bounded(body, MAX_TEXT);
             }
-            Self::ImportArchive { url, sha } => {
-                let hex = |v: &str, n: usize| {
-                    v.len() == n
-                        && v.bytes()
-                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-                };
-                return if url.len() <= 2048
-                    && url.starts_with("https://codeload.github.com/")
-                    && !url.contains(char::is_whitespace)
-                    && hex(sha, 40)
-                {
-                    Ok(())
-                } else {
-                    Err("archive imports need a codeload.github.com URL and a commit SHA".into())
-                };
-            }
+            // Retain deserialization for old records. Never persist new signed URLs.
+            Self::ImportArchive { .. } => return Err("use the workspace import endpoint".into()),
             Self::Changes { base } => {
                 return if base.len() == 64
                     && base

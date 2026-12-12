@@ -1,5 +1,6 @@
 //! A single attempt's private filesystem, backed by immutable directory manifests.
 //! No host paths or content hashes are accepted from the guest.
+pub mod archive;
 mod bridge;
 mod store;
 use serde::{Deserialize, Serialize};

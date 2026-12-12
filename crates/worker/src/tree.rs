@@ -101,30 +101,19 @@ pub(super) fn native(
     open: &mut dyn FnMut(&str) -> regional_workspace::Result<Tree>,
 ) -> regional_workspace::Result<Value> {
     Ok(match tool {
-        Tool::ImportArchive { url, sha } => {
-            let archive = download(url)?;
-            let out = crate::archive::import(tree, &archive[..])?;
-            if out.commit.as_deref().is_some_and(|c| c != sha) {
-                return Err("archive_commit_mismatch");
-            }
-            json!({"ok":true,"files":out.files,"bytes":out.bytes,"skipped":out.skipped,
-                   "skipped_count":out.skipped_count,"commit":sha})
-        }
+        Tool::ImportArchive { .. } => return Err("use_workspace_import"),
         Tool::Changes { base } => {
             let mut old = open(base)?;
-            let mut changes = match tree.diff(&mut old, 5000) {
+            let changes = match tree.diff(&mut old, 5000) {
                 Ok(changes) => changes,
                 Err("EFBIG") => return Ok(json!({"ok":false,"error":"too_many_changes"})),
                 Err(e) => return Err(e),
             };
-            let total = changes.len();
-            loop {
-                let result = json!({"ok":true,"changes":changes,"total":total});
-                if result.to_string().len() <= 30 * 1024 {
-                    break result;
-                }
-                changes.truncate(changes.len() * 3 / 4);
+            let result = json!({"ok":true,"total":changes.len(),"changes":changes});
+            if result.to_string().len() > 30 * 1024 {
+                return Err("too_many_changes");
             }
+            result
         }
         Tool::WriteBlob {
             path,
@@ -192,41 +181,6 @@ pub(super) fn native(
 // A base64 chunk plus envelope stays under the owner's 32 KiB result bound.
 const BLOB_CHUNK: usize = 20 * 1024;
 
-// Only GitHub's signed archive host is reachable, with no redirects, so a
-// submitted URL cannot reach internal services.
-fn download(url: &str) -> regional_workspace::Result<Vec<u8>> {
-    let parsed = reqwest::Url::parse(url).map_err(|_| "invalid_archive_url")?;
-    if parsed.scheme() != "https"
-        || parsed.host_str() != Some("codeload.github.com")
-        || parsed.port().is_some()
-        || !parsed.username().is_empty()
-    {
-        return Err("invalid_archive_url");
-    }
-    let client = reqwest::blocking::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(120))
-        .user_agent("regional-worker")
-        .build()
-        .map_err(|_| "archive_download_failed")?;
-    let response = client
-        .get(parsed)
-        .send()
-        .map_err(|_| "archive_download_failed")?;
-    if !response.status().is_success() {
-        return Err("archive_download_failed");
-    }
-    let mut body = Vec::new();
-    response
-        .take(crate::archive::MAX_COMPRESSED + 1)
-        .read_to_end(&mut body)
-        .map_err(|_| "archive_download_failed")?;
-    if body.len() as u64 > crate::archive::MAX_COMPRESSED {
-        return Err("archive_too_large");
-    }
-    Ok(body)
-}
-
 fn invalid() -> std::io::Error {
     std::io::ErrorKind::InvalidData.into()
 }
@@ -282,4 +236,66 @@ pub(super) fn serve(
         input.write_all(b"\n")?;
     }
     Err(invalid())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_changes_and_chunked_reads_see_edits_since_the_import() {
+        use base64::Engine;
+        use regional_agent::Tool;
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("artifacts");
+        let store = || Store::open(&db, "agent/acme/a").unwrap();
+
+        let mut tree = Tree::empty(store());
+        tree.write_file("README.md", b"# Site\n").unwrap();
+        let (base, _) = tree.finish().unwrap();
+        let mut tree = Tree::open(store(), &base).unwrap();
+        let big: Vec<u8> = (0..50_000u32).map(|i| (i % 251) as u8).collect();
+        tree.write_file("src/app/[slug]/page.tsx", &big).unwrap();
+        tree.delete_file("README.md").unwrap();
+        let (head, _) = tree.finish().unwrap();
+        let mut open = |d: &str| Tree::open(store(), d);
+        let mut tree = Tree::open(store(), &head).unwrap();
+        let changes =
+            crate::tree::native(&mut tree, &Tool::Changes { base: base.clone() }, &mut open)
+                .unwrap();
+        assert_eq!(changes["total"], 2);
+        assert_eq!(changes["changes"][0]["path"], "README.md");
+        assert_eq!(changes["changes"][0]["status"], "deleted");
+        assert_eq!(changes["changes"][1]["size"], 50_000);
+        let mut read = Vec::new();
+        loop {
+            let tool = Tool::ReadBlob {
+                path: "src/app/[slug]/page.tsx".into(),
+                offset: read.len() as u64,
+            };
+            let chunk = crate::tree::native(&mut tree, &tool, &mut open).unwrap();
+            assert!(chunk.to_string().len() < 32 * 1024);
+            let data = chunk["data"].as_str().unwrap();
+            read.extend(
+                base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .unwrap(),
+            );
+            if chunk["eof"] == true {
+                break;
+            }
+        }
+        assert_eq!(read, big);
+        let write = |offset: u64, data: &[u8], truncate: bool| Tool::WriteBlob {
+            path: "notes/new.md".into(),
+            offset,
+            data: base64::engine::general_purpose::STANDARD.encode(data),
+            truncate,
+        };
+        crate::tree::native(&mut tree, &write(0, b"hello ", true), &mut open).unwrap();
+        let done = crate::tree::native(&mut tree, &write(6, b"world", false), &mut open).unwrap();
+        assert_eq!(done["size"], 11);
+        assert_eq!(tree.read_file("notes/new.md").unwrap(), b"hello world");
+        crate::tree::native(&mut tree, &write(0, b"hi", true), &mut open).unwrap();
+        assert_eq!(tree.read_file("notes/new.md").unwrap(), b"hi");
+    }
 }
