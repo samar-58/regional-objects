@@ -68,6 +68,26 @@ For Node, the worker fingerprints the installed Node executable, guest modules, 
 
 The first interrupted attempt becomes eligible for one retry when its 35-second alarm fires. A local worker delivers agent alarms during discovery. In remote mode the server runs the scheduler. Synchronize worker and server clocks within four seconds. The [recovery drill](../../ops/demo/README.md#offline-guest-recovery) tests both SQLite and replicated-log ownership.
 
+### macOS guest isolation
+
+For local qualification, use the embedded runner with a macOS sandbox and a per-child resident memory budget. Example guest configuration for the low-memory profile
+
+```json
+{
+  "embedded_v8": "/opt/regional/bin/regional-embedded-guest",
+  "workspace_db": "/var/lib/regional/artifacts.sqlite",
+  "tenants": ["demo"],
+  "wasm_baseline_only": true,
+  "macos_isolation": {"rss_limit_mib": 128}
+}
+```
+
+The runner initializes its trusted runtime, enters the macOS `pure-computation` profile, then reads its first command. It exits on sandbox setup failure. The worker rejects this setting on other platforms. Node configurations reject the setting as well. Both the profile and its positive integer budget participate in the execution fingerprint. Drain active attempts before changing them.
+
+The worker polls the child’s resident size about every 20 ms. A sample above budget terminates the child, discards the overlay and returns exit 125. A missing sample for a live child also fails closed. Scheduling and owner calls can delay checks, and brief spikes can escape observation. Budget separately for the worker, cache, owner and other children. The existing CPU and wall deadlines still apply.
+
+Apple has deprecated this sandbox API. Treat this as a local development option. See the [isolation drill](../../qualification/unkernel/embedded/README.md#macos-isolation-and-concurrency) for tested operations and deployment limits.
+
 ### Durable workspaces
 
 Use the [embedded build](../../qualification/unkernel/embedded/README.md#build-and-exercise) and add an absolute `workspace_db` path to the guest configuration. All workers serving these agents need access to the same artifact database. Store it outside the checkout, separately from the owner database.

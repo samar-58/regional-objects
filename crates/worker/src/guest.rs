@@ -9,6 +9,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     env, fs,
     io::{Read, Write},
+    num::NonZeroU32,
     path::PathBuf,
     process::{Command, Stdio},
     sync::{
@@ -31,7 +32,14 @@ enum Engine {
         workspace_db: Option<PathBuf>,
         #[serde(default)]
         wasm_baseline_only: bool,
+        macos_isolation: Option<MacIsolation>,
     },
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MacIsolation {
+    rss_limit_mib: NonZeroU32,
 }
 
 #[derive(Clone, Deserialize)]
@@ -80,9 +88,13 @@ impl Config {
             Engine::Embedded {
                 embedded_v8,
                 workspace_db,
+                macos_isolation,
                 ..
             } => {
                 absolute(embedded_v8)?;
+                if macos_isolation.is_some() && !cfg!(target_os = "macos") {
+                    return Err("macos_isolation requires macOS".into());
+                }
                 if workspace_db
                     .as_ref()
                     .is_some_and(|p| !p.is_absolute() || p.is_dir())
@@ -136,10 +148,15 @@ impl Config {
             Engine::Embedded {
                 embedded_v8,
                 wasm_baseline_only,
+                macos_isolation,
                 ..
             } => {
                 if *wasm_baseline_only {
                     hash.update(b"wasm-baseline-only");
+                }
+                if let Some(policy) = macos_isolation {
+                    hash.update(b"macos-pure-computation-v1");
+                    hash.update(policy.rss_limit_mib.get().to_le_bytes());
                 }
                 // This executable embeds the SDK, Wasm and shared runner modules.
                 hash_file(&mut hash, "embedded_v8", embedded_v8)?;
@@ -183,6 +200,24 @@ impl Config {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn resident_bytes(pid: u32) -> Option<u64> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v0>::uninit();
+    // SAFETY: RUSAGE_INFO_V0 fills the corresponding structure on success.
+    let usage = unsafe {
+        if libc::proc_pid_rusage(pid as i32, libc::RUSAGE_INFO_V0, usage.as_mut_ptr().cast()) != 0 {
+            return None;
+        }
+        usage.assume_init()
+    };
+    Some(usage.ri_resident_size)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn resident_bytes(_: u32) -> Option<u64> {
+    None
+}
+
 enum GuestError {
     Interrupted,
     Invalid(&'static str),
@@ -218,6 +253,44 @@ impl Shell {
         }
     }
 
+    fn supervise(
+        &self,
+        child: &mut std::process::Child,
+        rss_limit: Option<u64>,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> std::result::Result<std::process::ExitStatus, GuestError> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut next_inspection = Instant::now();
+        let interval = Duration::from_millis(if rss_limit.is_some() { 20 } else { 100 });
+        loop {
+            if let Some(status) = child.try_wait().map_err(|_| GuestError::Interrupted)? {
+                return Ok(status);
+            }
+            if Instant::now() >= deadline || self.shutdown.load(Ordering::Acquire) {
+                return Err("guest stopped or timed out".into());
+            }
+            if let Some(limit) = rss_limit {
+                let Some(bytes) = resident_bytes(child.id()) else {
+                    // A process may have exited between try_wait and the sample.
+                    return child
+                        .try_wait()
+                        .map_err(|_| GuestError::Interrupted)?
+                        .ok_or(GuestError::Invalid("guest memory sample failed"));
+                };
+                if bytes > limit {
+                    return Err("guest RSS limit exceeded".into());
+                }
+            }
+            if Instant::now() >= next_inspection {
+                if stop() {
+                    return Err("guest stopped or timed out".into());
+                }
+                next_inspection = Instant::now() + Duration::from_millis(100);
+            }
+            thread::sleep(interval);
+        }
+    }
+
     fn run(
         &self,
         request: Vec<u8>,
@@ -226,13 +299,19 @@ impl Shell {
     ) -> std::result::Result<Output, GuestError> {
         // A maximum-size UTF-8 workspace may expand sixfold under JSON escaping.
         const MAX_WIRE: u64 = 2 * 1024 * 1024;
+        let mut rss_limit = None;
         let mut cmd = match &self.config.engine {
             Engine::Embedded {
                 embedded_v8,
                 wasm_baseline_only,
+                macos_isolation,
                 ..
             } => {
                 let mut cmd = Command::new(embedded_v8);
+                if let Some(policy) = macos_isolation {
+                    cmd.arg("--macos-sandbox");
+                    rss_limit = Some(u64::from(policy.rss_limit_mib.get()) << 20);
+                }
                 if *wasm_baseline_only {
                     cmd.arg("--wasm-baseline-only");
                 }
@@ -294,27 +373,12 @@ impl Shell {
                 stdout.take(MAX_WIRE + 1).read_to_end(&mut bytes)?;
                 Ok::<_, std::io::Error>(bytes)
             });
-            let deadline = Instant::now() + Duration::from_secs(30);
-            let status = loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => break Ok(status),
-                    Ok(None)
-                        if Instant::now() < deadline
-                            && !self.shutdown.load(Ordering::Acquire)
-                            && !stop() =>
-                    {
-                        thread::sleep(Duration::from_millis(100))
-                    }
-                    stopped => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        if stopped.is_err() {
-                            break Err(GuestError::Interrupted);
-                        }
-                        break Err(GuestError::Invalid("guest stopped or timed out"));
-                    }
-                }
-            }?;
+            let status = self
+                .supervise(&mut child, rss_limit, stop)
+                .inspect_err(|_| {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                })?;
             // Shell exit codes travel inside successful JSON replies. Only the
             // runner's documented rejections may finish an attempt without one.
             match status.code() {
@@ -377,6 +441,7 @@ impl WorkspaceShell for Shell {
                 _ if self.shutdown.load(Ordering::Acquire) => {
                     return Err("worker shutting down".into())
                 }
+                Err(GuestError::Invalid(reason)) => return Ok(failed(reason)),
                 _ => return Ok(failed("tree guest failed, no changes committed")),
             }
         } else {
@@ -494,6 +559,8 @@ mod tests {
         for config in [
             json!({"tenants":[]}),
             json!({"tenants":[],"node":"/node"}),
+            json!({"tenants":[],"embedded_v8":"/bin","macos_isolation":{"rss_limit_mib":0}}),
+            json!({"tenants":[],"node":"/node","package_dir":"/dir","macos_isolation":{"rss_limit_mib":128}}),
             json!({"tenants":[],"node":"/node","package_dir":"/dir","embedded_v8":"/bin"}),
             json!({"tenants":[],"embedded_v8":"/bin","network":true}),
             json!({"tenants":[],"node":"/node","package_dir":"/dir","network":true}),
@@ -512,6 +579,15 @@ mod tests {
         }))
         .unwrap();
         assert_ne!(first, baseline.fingerprint().unwrap());
+        let isolated = |limit| {
+            let cfg: Config = serde_json::from_value(json!({
+                "tenants":["t"],"embedded_v8":path,"macos_isolation":{"rss_limit_mib":limit}
+            }))
+            .unwrap();
+            cfg.fingerprint().unwrap()
+        };
+        assert_ne!(first, isolated(128));
+        assert_ne!(isolated(128), isolated(160));
         fs::write(&path, "two").unwrap();
         assert_ne!(first, config.fingerprint().unwrap());
     }

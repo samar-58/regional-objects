@@ -1,4 +1,5 @@
 //! One request per process. No Deno CLI, Node runtime, filesystem loader or network ops.
+mod isolation;
 use deno_core::{JsRuntime, ModuleSpecifier, OpState, RuntimeOptions, StaticModuleLoader, op2, v8};
 use std::{
     io::{BufRead, Read, Write},
@@ -90,15 +91,6 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         args.retain(|arg| arg != BASELINE_FLAG);
         v8::V8::set_flags_from_string("--liftoff-only --max-semi-space-size=1 --optimize-for-size");
     }
-    let mut request = Vec::new();
-    let tree = args.first().is_some_and(|arg| arg == "--tree");
-    let mut input = std::io::stdin().lock().take(2 * 1024 * 1024 + 1);
-    if tree {
-        input.read_until(b'\n', &mut request)?;
-    } else {
-        input.read_to_end(&mut request)?;
-    }
-    drop(input);
     let main = ModuleSpecifier::parse("file:///guest/main.mjs")?;
     let loader = StaticModuleLoader::new([
         (main.clone(), include_str!("main.mjs")),
@@ -137,6 +129,19 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         ],
         ..Default::default()
     });
+    if args.iter().any(|arg| arg == "--macos-sandbox") {
+        isolation::enter()?;
+        args.retain(|arg| arg != "--macos-sandbox");
+    }
+    let mut request = Vec::new();
+    let tree = args.first().is_some_and(|arg| arg == "--tree");
+    let mut input = std::io::stdin().lock().take(2 * 1024 * 1024 + 1);
+    if tree {
+        input.read_until(b'\n', &mut request)?;
+    } else {
+        input.read_to_end(&mut request)?;
+    }
+    drop(input);
     js.op_state().borrow_mut().put(args);
     js.op_state().borrow_mut().put(tree);
     js.op_state().borrow_mut().put(request);

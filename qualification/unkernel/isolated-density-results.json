@@ -1,0 +1,32 @@
+{
+  "guestSha256": "f0086a1bf030df554aae5a5301e6fcf16ab508059df5750a24af4e04dc023a84",
+  "machine": "arm64",
+  "kernel": "25.0.0",
+  "runs": [
+    {
+      "guests": 1,
+      "workerRssMiB": 27.67,
+      "largestGuestRssMiB": 106.11,
+      "totalRssMiB": 131.72,
+      "totalFootprintMiB": 87.05,
+      "idleFootprintMiB": 13.3
+    },
+    {
+      "guests": 2,
+      "workerRssMiB": 30.36,
+      "largestGuestRssMiB": 106.31,
+      "totalRssMiB": 239.81,
+      "totalFootprintMiB": 164.69,
+      "idleFootprintMiB": 15.89
+    },
+    {
+      "guests": 4,
+      "workerRssMiB": 36.94,
+      "largestGuestRssMiB": 106.47,
+      "totalRssMiB": 458.44,
+      "totalFootprintMiB": 322.61,
+      "idleFootprintMiB": 22.36
+    }
+  ],
+  "overBudgetExit": 125
+}

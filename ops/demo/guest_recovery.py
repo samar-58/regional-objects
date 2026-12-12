@@ -279,16 +279,21 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--backend", choices=["sqlite", "log"], default="sqlite")
     parser.add_argument("--embedded-v8", type=Path, help="use the standalone Rust/V8 guest binary")
+    parser.add_argument("--macos-isolation", action="store_true", help="sandbox the embedded runner with a 128 MiB RSS guard")
     parser.add_argument("--wasm-baseline-only", action="store_true", help="use the embedded low-memory profile")
     parser.add_argument("--tree", action="store_true", help="exercise durable mounts with --embedded-v8")
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/debug")
     args = parser.parse_args()
     os.umask(0o077)
+    if args.macos_isolation and (os.uname().sysname != "Darwin" or not args.embedded_v8):
+        parser.error("--macos-isolation requires macOS and --embedded-v8")
     if (args.tree or args.wasm_baseline_only) and not args.embedded_v8:
         parser.error("--tree and --wasm-baseline-only require --embedded-v8")
     if args.embedded_v8:
         engine = {"embedded_v8": str(args.embedded_v8.resolve(strict=True)),
-                  "wasm_baseline_only": args.wasm_baseline_only}
+                  "wasm_baseline_only": args.wasm_baseline_only or args.macos_isolation}
+        if args.macos_isolation:
+            engine["macos_isolation"] = {"rss_limit_mib": 128}
     else:
         node = shutil.which("node")
         guest = ROOT / "guest-shell"

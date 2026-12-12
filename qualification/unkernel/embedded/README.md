@@ -74,3 +74,28 @@ The harness wraps the guest with macOS `/usr/bin/time -l` to capture peak RSS an
 The largest baseline guest reached 124.78 MiB across 20 calls. Sampled worker peaks were 89.27 MiB with tiered guests and 84.27 MiB with baseline guests. Worker RSS after the last command was 89.19 and 84.19 MiB respectively. A stopped guest releases its process memory while the worker retains its allocator and bounded artifact cache. The 128 MiB target applies to the guest process alone. Use tiered compilation for CPU-heavy commands and check deadlines before selecting the smaller profile.
 
 To exercise worker and owner loss under this profile, run `python3 -B ops/demo/guest_recovery.py --tree --wasm-baseline-only --embedded-v8 "$guest"` with the guest path set as above. Add `--backend log` for the three-replica owner.
+
+## macOS isolation and concurrency
+
+The [optional worker policy](../../../crates/worker/README.md#macos-guest-isolation) runs the trusted executable with an empty environment. It initializes V8 and the fixed module loader before entering the named macOS `pure-computation` sandbox. The runner reads its first command and loads the shell modules only after the policy succeeds. The sandbox permits communication over inherited pipes. The worker handles artifacts and publication separately. A native test in a fresh process exercises the same policy and requires permission errors for opening a host file, creating a host file, connecting to a local listener, binding a listener and starting another process.
+
+Run on macOS with the release guest, debug worker, server and replica binaries from the build instructions above.
+
+```sh
+cargo +1.100.0 test --release --locked --manifest-path qualification/unkernel/embedded/Cargo.toml
+python3 -B qualification/unkernel/isolated_density.py
+python3 -B ops/demo/guest_recovery.py --tree --macos-isolation --embedded-v8 "$guest"
+python3 -B ops/demo/guest_recovery.py --tree --macos-isolation --embedded-v8 "$guest" --backend log
+```
+
+The [density harness](../isolated_density.py) runs one low-memory worker with four slots, a 128 MiB per-guest RSS guard and separate tenant workspaces. Each command copies and compares 1 MiB and returns its own tenant marker. The drill requires all requested guests to overlap, one attempt per call and zero child processes after publication. A final worker with a 16 MiB budget must reject the command with exit 125 and preserve the original root digest.
+
+[Local observations](../isolated-density-results.json) from one pass on Apple silicon, in increasing concurrency order with a warm worker. The harness samples Darwin’s resident size and physical footprint approximately every 25 ms. Each peak is the largest sampled simultaneous sum across the worker and its direct children. RSS can include shared pages in multiple processes. Physical footprint uses macOS memory accounting. Both omit the owner and measurement process.
+
+| Concurrent guests | Peak RSS | Peak physical footprint | Worker footprint after completion |
+| ---: | ---: | ---: | ---: |
+| 1 | 131.72 MiB | 87.05 MiB | 13.30 MiB |
+| 2 | 239.81 MiB | 164.69 MiB | 15.89 MiB |
+| 4 | 458.44 MiB | 322.61 MiB | 22.36 MiB |
+
+The largest individual guest sample was 106.47 MiB. The supervisor samples RSS and can miss transient peaks. The macOS API is deprecated. Linux isolation, kernel-enforced memory budgets, sustained pressure and production admission limits still require qualification on the deployment host.
