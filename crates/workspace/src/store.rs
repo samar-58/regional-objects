@@ -15,7 +15,7 @@ type CacheKey = (String, Kind, String);
 #[derive(Default)]
 struct Entries {
     bytes: usize,
-    items: hashlink::LinkedHashMap<CacheKey, Arc<[u8]>>,
+    items: hashlink::LinkedHashMap<CacheKey, Arc<Vec<u8>>>,
 }
 
 /// One bounded cache per worker deployment. Only verified, committed bytes
@@ -108,23 +108,23 @@ impl Store {
         Ok(data)
     }
 
-    pub(super) fn get(&self, kind: Kind, id: &str, stats: &mut Stats) -> Result<Vec<u8>> {
+    pub(super) fn get(&self, kind: Kind, id: &str, stats: &mut Stats) -> Result<Arc<Vec<u8>>> {
         for scope in std::iter::once(&self.scope).chain(self.layers.iter()) {
             let key = (scope.clone(), kind, id.to_owned());
             if let Some(cache) = &self.cache {
                 let hit = cache.lock().map_err(io)?.items.to_back(&key).cloned();
                 if let Some(bytes) = hit {
                     stats.cache_hits += 1;
-                    return Ok(bytes.to_vec());
+                    return Ok(bytes);
                 }
             }
             if let Some(bytes) = self.fetch(scope, kind, id)? {
+                let bytes = Arc::new(bytes);
                 if let Some(cache) = &self.cache {
-                    let value: Arc<[u8]> = bytes.as_slice().into();
                     let mut cache = cache.lock().map_err(io)?;
                     if !cache.items.contains_key(&key) {
                         cache.bytes += bytes.len();
-                        cache.items.insert(key, value);
+                        cache.items.insert(key, bytes.clone());
                         while cache.bytes > 16 << 20 || cache.items.len() > 4096 {
                             let (_, old) = cache.items.pop_front().unwrap();
                             cache.bytes -= old.len();

@@ -111,7 +111,13 @@ fn shared_layers_are_tenant_scoped_and_edits_survive_cache_eviction() {
     assert_eq!(stats.new_objects, 1);
     let mut first = Tree::open(issuer, &root).unwrap();
     assert_eq!(first.read_file("vendor/version").unwrap(), b"shared");
-    first.write_file("vendor/version", b"private").unwrap();
+    // Overwrite a live, cached inode in place. The peer below must still
+    // read the original bytes from that same cache entry.
+    let ino = first
+        .request(br#"{"op":"open","path":"/vendor/version","truncate":false}"#)
+        .unwrap();
+    let write = json!({"op":"write","ino":ino,"offset":0,"data":"cHJpdmF0ZQ=="});
+    first.request(write.to_string().as_bytes()).unwrap();
     let (next, stats) = first.finish().unwrap();
     assert_eq!(stats.new_objects, 3);
 

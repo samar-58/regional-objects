@@ -3,7 +3,7 @@
 mod bridge;
 mod store;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 pub use store::{ArtifactCache, Store};
 
 pub type Result<T> = std::result::Result<T, &'static str>;
@@ -103,7 +103,8 @@ type Children = BTreeMap<String, usize>;
 struct Node {
     entry: Entry,
     children: Option<Children>,
-    data: Option<Vec<u8>>,
+    // Reads share verified cache bytes. A write detaches this inode only.
+    data: Option<Arc<Vec<u8>>>,
     dirty: bool,
     version: u64,
 }
@@ -214,7 +215,7 @@ impl Tree {
         let mut node = Node::cold(entry);
         match node.entry.kind {
             Kind::Dir => node.children = Some(Children::new()),
-            Kind::File => node.data = Some(Vec::new()),
+            Kind::File => node.data = Some(Arc::default()),
             Kind::Symlink => {}
         }
         node.changed();
@@ -292,15 +293,15 @@ impl Tree {
         if n.entry.kind != Kind::File {
             return Err("EISDIR");
         }
-        let data = n.data.get_or_insert_with(Vec::new);
+        let data = n.data.get_or_insert_with(Arc::default);
         let next = self.resident - data.len() + size;
         if next > MAX_RESIDENT {
             return Err("ENOSPC");
         }
         if size == 0 {
-            *data = Vec::new();
+            *data = Arc::default();
         } else {
-            data.resize(size, 0);
+            Arc::make_mut(data).resize(size, 0);
         }
         self.resident = next;
         n.entry.size = size;
@@ -312,7 +313,8 @@ impl Tree {
         let size = off.checked_add(bytes.len()).ok_or("EFBIG")?;
         let old = self.nodes.get(i).ok_or("EBADF")?.entry.size;
         self.resize(i, size.max(old))?;
-        self.nodes[i].data.as_mut().unwrap()[off..size].copy_from_slice(bytes);
+        let data = Arc::make_mut(self.nodes[i].data.as_mut().unwrap());
+        data[off..size].copy_from_slice(bytes);
         Ok(())
     }
 
