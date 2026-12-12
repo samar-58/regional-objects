@@ -124,6 +124,36 @@ impl Node {
     }
 }
 
+/// One path that differs between two trees.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    pub path: String,
+    pub status: &'static str,
+    pub size: usize,
+    pub executable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+fn push(
+    out: &mut Vec<Change>,
+    limit: usize,
+    path: &str,
+    status: &'static str,
+    e: &Entry,
+) -> Result<()> {
+    if out.len() >= limit {
+        return Err("EFBIG");
+    }
+    out.push(Change {
+        path: path.into(),
+        status,
+        size: e.size,
+        executable: e.kind == Kind::File && e.mode & 0o111 != 0,
+        target: (e.kind == Kind::Symlink).then(|| e.id.clone()),
+    });
+    Ok(())
+}
+
 pub struct Tree {
     store: Store,
     nodes: Vec<Node>,
@@ -353,6 +383,130 @@ impl Tree {
             Err("ENOENT") => Ok(false),
             Err(e) => Err(e),
         }
+    }
+    /// Drop every entry so an import can publish a fresh root on this attempt.
+    pub fn clear(&mut self) {
+        let mut root = Node::cold(Entry::fresh(Kind::Dir, 0o755));
+        root.children = Some(Children::new());
+        root.dirty = true;
+        self.nodes = vec![root];
+        self.resident = 0;
+    }
+    /// Keep the executable bits of an imported file. Other mode bits are ignored.
+    pub fn set_executable(&mut self, path: &str, executable: bool) -> Result<()> {
+        let i = self.lookup(path)?;
+        let node = &mut self.nodes[i];
+        if node.entry.kind != Kind::File {
+            return Err("EISDIR");
+        }
+        node.entry.mode = if executable { 0o755 } else { 0o644 };
+        node.changed();
+        Ok(())
+    }
+    /// Create a relative symlink, creating parent directories as needed.
+    pub fn symlink(&mut self, path: &str, target: &str) -> Result<()> {
+        let entry = Entry::link(target)?;
+        if let Some((dir, _)) = path.rsplit_once('/') {
+            for (pos, _) in path.match_indices('/') {
+                if pos <= dir.len() && self.lookup(&path[..pos]) == Err("ENOENT") {
+                    self.create(&path[..pos], Entry::fresh(Kind::Dir, 0o755))?;
+                }
+            }
+        }
+        self.create(path, entry).map(|_| ())
+    }
+    /// Size, executable bit and kind of one path without loading its contents.
+    pub fn file_info(&mut self, path: &str) -> Result<(usize, bool)> {
+        let i = self.lookup(path)?;
+        let e = &self.nodes[i].entry;
+        if e.kind != Kind::File {
+            return Err("EISDIR");
+        }
+        Ok((e.size, e.mode & 0o111 != 0))
+    }
+    /// Paths that differ from `base`, sorted. Unchanged subtrees share a digest
+    /// and are skipped without loading. Symlinks are reported like files.
+    pub fn diff(&mut self, base: &mut Tree, limit: usize) -> Result<Vec<Change>> {
+        let mut out = Vec::new();
+        self.diff_dir(0, base, 0, "", &mut out, limit)?;
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(out)
+    }
+    fn diff_dir(
+        &mut self,
+        i: usize,
+        base: &mut Tree,
+        j: usize,
+        prefix: &str,
+        out: &mut Vec<Change>,
+        limit: usize,
+    ) -> Result<()> {
+        let mine = self.directory(i)?.clone();
+        let theirs = base.directory(j)?.clone();
+        for (name, &a) in &mine {
+            let path = format!("{prefix}{name}");
+            let ea = self.nodes[a].entry.clone();
+            match theirs.get(name) {
+                Some(&b) => {
+                    let eb = base.nodes[b].entry.clone();
+                    if ea.kind == eb.kind && ea.id == eb.id && ea.mode == eb.mode {
+                        continue;
+                    }
+                    match (ea.kind == Kind::Dir, eb.kind == Kind::Dir) {
+                        (true, true) => {
+                            self.diff_dir(a, base, b, &format!("{path}/"), out, limit)?
+                        }
+                        (false, false) => push(out, limit, &path, "modified", &ea)?,
+                        (true, false) => {
+                            push(out, limit, &path, "deleted", &eb)?;
+                            self.walk(a, &format!("{path}/"), "added", out, limit)?;
+                        }
+                        (false, true) => {
+                            base.walk(b, &format!("{path}/"), "deleted", out, limit)?;
+                            push(out, limit, &path, "added", &ea)?;
+                        }
+                    }
+                }
+                None if ea.kind == Kind::Dir => {
+                    self.walk(a, &format!("{path}/"), "added", out, limit)?
+                }
+                None => push(out, limit, &path, "added", &ea)?,
+            }
+        }
+        for (name, &b) in &theirs {
+            if mine.contains_key(name) {
+                continue;
+            }
+            let path = format!("{prefix}{name}");
+            let eb = base.nodes[b].entry.clone();
+            if eb.kind == Kind::Dir {
+                base.walk(b, &format!("{path}/"), "deleted", out, limit)?;
+            } else {
+                push(out, limit, &path, "deleted", &eb)?;
+            }
+        }
+        Ok(())
+    }
+    fn walk(
+        &mut self,
+        i: usize,
+        prefix: &str,
+        status: &'static str,
+        out: &mut Vec<Change>,
+        limit: usize,
+    ) -> Result<()> {
+        if prefix.len() > MAX_PATH + 1 {
+            return Err("ENAMETOOLONG");
+        }
+        for (name, id) in self.directory(i)?.clone() {
+            let e = self.nodes[id].entry.clone();
+            if e.kind == Kind::Dir {
+                self.walk(id, &format!("{prefix}{name}/"), status, out, limit)?;
+            } else {
+                push(out, limit, &format!("{prefix}{name}"), status, &e)?;
+            }
+        }
+        Ok(())
     }
     pub fn list_files(&mut self, limit: usize) -> Result<Vec<String>> {
         let mut paths = Vec::new();

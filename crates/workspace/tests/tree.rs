@@ -143,3 +143,62 @@ fn shared_layers_are_tenant_scoped_and_edits_survive_cache_eviction() {
     let mut cold = Tree::open(Store::open(&db, "agent/acme/a").unwrap(), &next).unwrap();
     assert_eq!(cold.read_file("vendor/version").unwrap(), b"private");
 }
+
+#[test]
+fn diff_reports_changes_against_an_imported_base_and_clear_replaces_contents() {
+    let temp = tempdir().unwrap();
+    let db = temp.path().join("artifacts");
+    let store = || Store::open(&db, "agent/acme/a").unwrap();
+    let mut tree = Tree::empty(store());
+    tree.write_file("README.md", b"hello").unwrap();
+    tree.write_file("src/keep.ts", b"same").unwrap();
+    tree.write_file("src/old/gone.ts", b"x").unwrap();
+    tree.write_file("bin/run", b"#!/bin/sh").unwrap();
+    tree.set_executable("bin/run", true).unwrap();
+    tree.symlink("docs/latest", "README.md").unwrap();
+    let (base, _) = tree.finish().unwrap();
+
+    let mut next = Tree::open(store(), &base).unwrap();
+    assert_eq!(next.file_info("bin/run").unwrap(), (9, true));
+    next.write_file("README.md", b"hello, world").unwrap();
+    next.delete_file("src/old/gone.ts").unwrap();
+    next.write_file("src/new.ts", &vec![7; 70_000]).unwrap();
+    next.set_executable("bin/run", false).unwrap();
+    let (head, _) = next.finish().unwrap();
+
+    let mut head_tree = Tree::open(store(), &head).unwrap();
+    let mut base_tree = Tree::open(store(), &base).unwrap();
+    let changes = head_tree.diff(&mut base_tree, 100).unwrap();
+    let summary: Vec<_> = changes
+        .iter()
+        .map(|c| (c.path.as_str(), c.status))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("README.md", "modified"),
+            ("bin/run", "modified"),
+            ("src/new.ts", "added"),
+            ("src/old/gone.ts", "deleted"),
+        ]
+    );
+    assert_eq!(changes[2].size, 70_000);
+    assert!(!changes[1].executable);
+    assert!(Tree::open(store(), &head)
+        .unwrap()
+        .diff(&mut base_tree, 2)
+        .is_err());
+    let mut same = Tree::open(store(), &base).unwrap();
+    assert!(same
+        .diff(&mut Tree::open(store(), &base).unwrap(), 10)
+        .unwrap()
+        .is_empty());
+
+    let mut replaced = Tree::open(store(), &head).unwrap();
+    replaced.clear();
+    replaced.write_file("only.txt", b"fresh").unwrap();
+    let (root, _) = replaced.finish().unwrap();
+    let mut fresh = Tree::open(store(), &root).unwrap();
+    assert_eq!(fresh.list_files(10).unwrap(), ["only.txt"]);
+    assert!(fresh.symlink("bad", "../escape").is_err());
+}
