@@ -1,15 +1,23 @@
 """Test an offline Bun bundle, repair, cold rebuild and interrupted publication."""
 import argparse
-from contextlib import ExitStack
 import hashlib
 import json
 import os
-from pathlib import Path
 import shutil
 import tempfile
+from contextlib import ExitStack
+from pathlib import Path
 
 from bun_toolchain import FIXTURE, HERE, MANIFEST, PACKAGE, PIN, verify
-from durable_node import Drill, ROOT, damaged_inputs, interrupted, recover, replicas, require
+from durable_node import (
+    ROOT,
+    Drill,
+    damaged_inputs,
+    interrupted,
+    recover,
+    replicas,
+    require,
+)
 from node_startup import summarize_project_tests
 from project import extract
 
@@ -32,22 +40,27 @@ if (printf bad >> /opt/tool/bin/bun) 2>/dev/null; then exit 1; fi
 bun -e 'console.log(process.platform, process.arch, Bun.version, require("is-number/package.json").version)'"""
 
 
-def projects(drill, tools):
-    layer = drill.work / "dependencies"
+def fixture(work, tools):
+    layer = work / "dependencies"
     layer.mkdir()
     extract(tools / PACKAGE, layer / "is-number")
     for path in layer.rglob("*"):
         require(not path.is_symlink(), "unexpected dependency link")
         path.chmod(0o755 if path.is_dir() else 0o644)
-    dependency = (layer / "is-number/index.js").read_bytes()
-    shared = drill.upload("import-layer", "fixture", layer)
-    require(shared["digest"] == PIN["fixture"]["node_modules_digest"], "dependency root changed")
-    drill.report["layer"] = shared
-    source = drill.work / "source"
+    source = work / "source"
     source.mkdir()
     for name in ("package.json", "bun.lock", "label.js", "label.test.js", "main.js"):
         shutil.copyfile(FIXTURE / name, source / name)
         (source / name).chmod(0o644)
+    return source, layer
+
+
+def projects(drill, tools):
+    source, layer = fixture(drill.work, tools)
+    dependency = (layer / "is-number/index.js").read_bytes()
+    shared = drill.upload("import-layer", "fixture", layer)
+    require(shared["digest"] == PIN["fixture"]["node_modules_digest"], "dependency root changed")
+    drill.report["layer"] = shared
     for name in ("demo", "peer"):
         drill.import_project(name, source, "node_modules", shared["digest"])
     shutil.rmtree(source)
