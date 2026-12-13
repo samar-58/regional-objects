@@ -131,8 +131,8 @@ pub(crate) struct Worker {
     scratch: AtomicU64,
     /// Slot generation counter and LRU clock.
     clock: AtomicU64,
-    /// Last key visited by a truncated tick batch.
-    tick_cursor: Mutex<Option<String>>,
+    /// Last key visited by each truncated tick scope (empty for all types).
+    tick_cursors: Mutex<HashMap<String, String>>,
     /// Open owned objects, for backends that publish page deltas.
     #[cfg(feature = "replicated-log")]
     pub(crate) hot: Option<crate::hot::Hot>,
@@ -270,7 +270,7 @@ impl Worker {
             commit_metrics: CommitMetrics::default(),
             scratch: AtomicU64::new(0),
             clock: AtomicU64::new(0),
-            tick_cursor: Mutex::new(None),
+            tick_cursors: Mutex::new(HashMap::new()),
             #[cfg(feature = "replicated-log")]
             hot: backend
                 .deltas()
@@ -714,18 +714,17 @@ impl Runtime {
     /// authority scan fails, or nothing was delivered and a key hit a storage
     /// failure; a failing handler never blocks other keys.
     pub fn tick_report(&self, now: i64) -> Result<TickReport> {
-        self.tick_matching(now, |_| true)
+        self.tick_prefix(now, "")
     }
 
     /// Deliver due alarms only for objects of the given type. A worker
     /// dedicated to one type can safely share its authority with others.
     pub fn tick_type(&self, type_name: &str, now: i64) -> Result<TickReport> {
         ObjectKey::parse(&format!("{type_name}/t/n"))?;
-        let prefix = format!("{type_name}/");
-        self.tick_matching(now, |key| key.starts_with(&prefix))
+        self.tick_prefix(now, &format!("{type_name}/"))
     }
 
-    fn tick_matching(&self, now: i64, matches: impl Fn(&str) -> bool) -> Result<TickReport> {
+    fn tick_prefix(&self, now: i64, prefix: &str) -> Result<TickReport> {
         if !(0..=hint::MAX_TIME).contains(&now) {
             return Err(Error::InvalidCommand(format!("now {now} out of range")));
         }
@@ -747,19 +746,21 @@ impl Runtime {
         let mut seen = HashSet::new();
         // Both idle and pending objects can carry alarms. Scope the combined
         // candidate list before applying the delivery budget.
-        candidates.retain(|k| matches(k) && seen.insert(k.clone()));
+        candidates.retain(|k| k.starts_with(prefix) && seen.insert(k.clone()));
         if candidates.len() > self.limits.max_tick_keys {
             // Rotate through bounded batches so a permanently failing prefix
             // cannot starve later due keys.
-            let mut cursor = lock(&self.worker.tick_cursor);
-            let start = cursor
-                .as_ref()
+            let mut cursors = lock(&self.worker.tick_cursors);
+            let start = cursors
+                .get(prefix)
                 .and_then(|c| candidates.iter().position(|k| k == c))
                 .map_or(0, |i| i + 1)
                 % candidates.len();
             candidates.rotate_left(start);
             candidates.truncate(self.limits.max_tick_keys);
-            *cursor = candidates.last().cloned();
+            if let Some(last) = candidates.last() {
+                cursors.insert(prefix.to_owned(), last.clone());
+            }
         }
 
         let mut report = TickReport::default();

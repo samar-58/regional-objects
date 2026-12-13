@@ -612,6 +612,39 @@ fn tick_rotates_past_a_permanently_failing_key() {
 }
 
 #[test]
+fn scoped_ticks_have_independent_budgets_and_rotation() {
+    let dir = tempdir().unwrap();
+    let mut cfg = config();
+    cfg.registry.register("counter2", Counter).unwrap();
+    cfg.limits.max_tick_keys = 1;
+    let rt = worker_with(&dir.path().join("a.sqlite"), cfg).unwrap();
+    for kind in ["counter", "counter2"] {
+        rt.send(&format!("{kind}/t/a"), "fail", json!({"poison_alarm":1}))
+            .unwrap();
+        rt.send(
+            &format!("{kind}/t/b"),
+            "succeed",
+            json!({"alarm":2,"pending":true}),
+        )
+        .unwrap();
+    }
+    for kind in ["counter", "counter2"] {
+        let batch = rt.tick_type(kind, 2).unwrap();
+        assert_eq!(batch.visited, 1);
+        assert_eq!(batch.failures[0].0, format!("{kind}/t/a"));
+    }
+    // Alternating two scoped workers must still let each reach its healthy key.
+    for kind in ["counter", "counter2"] {
+        let batch = rt.tick_type(kind, 2).unwrap();
+        assert_eq!((batch.visited, batch.fired), (1, 1));
+        assert_eq!(
+            rt.inspect(&format!("{kind}/t/b")).unwrap().unwrap()["n"],
+            100
+        );
+    }
+}
+
+#[test]
 fn wake_state_reports_one_consistent_head() {
     let dir = tempdir().unwrap();
     let rt = worker(&dir.path().join("a.sqlite"));
