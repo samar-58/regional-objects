@@ -105,7 +105,7 @@ The worker stages changed files and ancestor manifests before proposing a new ro
 
 **Crash drill.** The [recovery harness](../ops/demo/guest_recovery.py) kills both processes at three publication boundaries. Each external batch ends with one appended line and one read. A fourth run uses a scripted model, loses the private guest output and resumes with one assistant continuation. The [runtime tests](../crates/runtime/tests/offline.rs) cover late writes during replacement, cancellation, revoked grants, invalid trees, retry exhaustion and external effects. Run the [local instructions](../ops/demo/README.md#offline-guest-recovery) after changes to the worker, runtime or guest.
 
-**Remaining durability work.** The artifact database is local even with replicated-log ownership. A replacement machine needs the matching artifacts. The [offline SQLite snapshot tool](../ops/README.md#tree-workspaces) compacts a new backup pair using all retained roots and fork links. Cross-machine artifact replication and live garbage collection remain open.
+**Remaining durability work.** The [S3 workspace backend](workspace-s3.md) shares immutable data, scoped indexes and upload progress across owners and workers. The local SQLite configuration still needs its matching artifact database. The [offline SQLite snapshot tool](../ops/README.md#tree-workspaces) compacts a new backup pair using all retained roots and fork links. Real-provider recovery qualification, replication policy and live garbage collection remain open.
 
 ## Why a memory snapshot alone is insufficient
 

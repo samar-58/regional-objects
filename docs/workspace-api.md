@@ -5,7 +5,7 @@ A tree-backed agent has a current root, identified by its SHA-256 digest and a g
 ## Enable and upgrade
 
 1. Drain old tool calls and stop old workers. Back up the authority and artifacts together. Upgrade all owners, readers, workers and the client before accepting writes. Older stores can contain whole-file blobs. New files larger than 256 KiB use manifests of immutable chunks, even when a worker writes them before the first API publication.
-2. Prepare a [tree workspace](../crates/worker/README.md#durable-workspaces). Set the server's `REGIONAL_WORKSPACE_DB` to the same absolute, existing SQLite artifact file as the worker's `workspace_db`. Keep it separate from `REGIONAL_DB`. The routes are disabled by default. An S3 or log authority does not replicate this file.
+2. Prepare a [tree workspace](../crates/worker/README.md#durable-workspaces). For shared storage, configure the [S3 workspace backend](workspace-s3.md) on the owner and workers. For local storage, set the server's `REGIONAL_WORKSPACE_DB` to the same absolute, existing SQLite artifact file as the worker's `workspace_db`. Keep it separate from `REGIONAL_DB`. The routes are disabled by default. An S3 or log authority does not replicate this file.
 3. Use a tenant bearer credential with `external_tools: true` and access to the exact agent. A fork also requires access to its source in the same tenant. Protect the service with TLS. Exclude request bodies, authorization headers and query strings from proxy logs.
 4. New `run_tools` requests containing `import_archive`, `changes`, `read_blob` or `write_blob` are refused. Existing records remain decodable. Prior signed URLs may still exist in historical data. The first API publication moves the object to version 10. Older binaries cannot read this format. Legacy imports lack a verified repository origin. Preserve local edits before importing a pinned baseline into a new workspace.
 
@@ -31,7 +31,7 @@ Use `/v1/agent/{name}/workspace` as the prefix. Encode all parameters in the que
 
 Every page and file in one export should use the same head. Check the returned roots, counts and lengths. If a pin expires, discard the incomplete export. The owner retains the current root, the import origin, 64 previous distinct roots and up to 64 immutable named checkpoints. A checkpoint does not advance the generation. Its name accepts 1–64 ASCII letters, digits, periods, hyphens or underscores. A fork links reachable hashes in one transaction. Each destination can hold at most 250,000 links.
 
-An upload expires after one hour. Each object can have eight sessions with at most 8 MiB per file. Expired sessions are reclaimed on the next begin or during offline compaction. A completed session is discarded. If the commit response is lost, query the receipt before starting anything new. A timeout can follow successful publication. A receipt confirms the decision at that generation, even if the head has since moved.
+An upload expires after one hour. Each object can have eight sessions with at most 8 MiB per file. Expired sessions are reclaimed on the next begin or during offline SQLite compaction. S3 parts use the dedicated temporary prefix and need a lifecycle rule. A completed session is discarded. If the commit response is lost, query the receipt before starting anything new. A timeout can follow successful publication. A receipt confirms the decision at that generation, even if the head has since moved.
 
 ## GitHub import and recovery
 
@@ -39,7 +39,7 @@ The trusted client resolves a branch to a 40-character lowercase commit SHA. It 
 
 The decoder accepts up to 256 MiB compressed and 2 GiB expanded including tar overhead. Each tree permits 65,536 nodes, 4,096 entries per directory and paths up to 512 bytes. Files over 8 MiB, unsupported entries and unsafe symlinks are skipped. Review skipped files before publishing changes. The runtime allows 180 seconds for imports. Check proxy timeouts and upload limits independently.
 
-The worker and server stage immutable data before the owner compares the base and publishes. An interrupted import can leave unreachable data charged against the 2 GiB and 250,000 artifact quota per object. A surviving session can resume file uploads. Archive retries start from the beginning and reuse existing chunks. See [paired backup and compaction](../ops/README.md#tree-workspaces) before changing machines or recovering space.
+The worker and server stage immutable data before the owner compares the base and publishes. An interrupted import can leave unreachable data charged against the 2 GiB and 250,000 artifact quota per object. A surviving session can resume file uploads, including on a replacement owner with shared storage. Archive retries start from the beginning and reuse existing chunks. See [paired backup and compaction](../ops/README.md#tree-workspaces) before changing machines or recovering space.
 
 Run the local crash and restore drill with Python 3.11+ and the [embedded guest](../qualification/unkernel/embedded/README.md) built in release mode. Allow several GiB of temporary space.
 

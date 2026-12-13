@@ -22,6 +22,18 @@ impl Remote {
             Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(io)?;
         db.execute_batch("PRAGMA trusted_schema=OFF; BEGIN")
             .map_err(io)?;
+        // Whole-blob stores predating the workspace API have neither table.
+        // Supply empty temporary tables on this connection only. Never upgrade the source.
+        const LEGACY: &str = "SELECT count(*)=0 FROM sqlite_schema
+            WHERE name IN ('workspace_links','workspace_uploads','workspace_parts')";
+        let legacy: bool = db.query_row(LEGACY, [], |r| r.get(0)).map_err(io)?;
+        if legacy {
+            db.execute_batch(
+                "CREATE TEMP TABLE workspace_links(scope,digest,owner);
+                              CREATE TEMP TABLE workspace_uploads(scope,expires);",
+            )
+            .map_err(io)?;
+        }
         const ACTIVE: &str = "SELECT EXISTS(SELECT 1 FROM workspace_uploads
             WHERE instr(scope,?1)=1 AND expires>unixepoch())";
         let active: bool = db

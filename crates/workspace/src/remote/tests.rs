@@ -195,3 +195,34 @@ fn migration_preserves_exact_roots_fork_links_and_layers_and_can_resume() {
         "corrupt workspace artifact"
     );
 }
+
+#[test]
+fn migration_handles_legacy_whole_blobs_without_upgrading_the_source() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("legacy");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TABLE workspace_artifacts(scope TEXT,digest TEXT,body BLOB)")
+        .unwrap();
+    let bytes = vec![42; CHUNK + 100];
+    let file = store::digest(Kind::File, &bytes);
+    let dir = serde_json::to_vec(
+        &serde_json::json!({"legacy":{"kind":"file","id":file,"mode":420,"size":bytes.len()}}),
+    )
+    .unwrap();
+    let root = store::digest(Kind::Dir, &dir);
+    for (id, data) in [(&file, &bytes), (&root, &dir)] {
+        db.execute(
+            "INSERT INTO workspace_artifacts VALUES (?1,?2,?3)",
+            rusqlite::params![A, id, data],
+        )
+        .unwrap();
+    }
+    let remote = backend();
+    remote.migrate(&path, "demo").unwrap();
+    let mut tree = Tree::open(cold(&remote, A), &root).unwrap();
+    assert_eq!(tree.read_file("legacy").unwrap(), bytes);
+    let tables: i64 = db
+        .query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(tables, 1);
+}

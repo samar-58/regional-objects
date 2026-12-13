@@ -117,7 +117,7 @@ Use an immutable, matching worker and runner. The policy and all three positive 
 
 ### Durable workspaces
 
-Use the [embedded build](../../qualification/unkernel/embedded/README.md#build-and-exercise) and add an absolute `workspace_db` path to the guest configuration. All workers serving these agents need access to the same artifact database. Store it outside the checkout, separately from the owner database.
+Use the [embedded build](../../qualification/unkernel/embedded/README.md#build-and-exercise). For independent machines follow the [shared S3 configuration and SQLite migration guide](../../docs/workspace-s3.md). For local storage add an absolute `workspace_db` path to the guest configuration. All workers serving these agents need access to the same artifact database. Store it outside the checkout, separately from the owner database.
 
 ```json
 {"embedded_v8":"/opt/regional/bin/regional-embedded-guest","workspace_db":"/var/lib/regional/artifacts.sqlite","tenants":["demo"]}
@@ -141,13 +141,13 @@ Shell commands use the lazy mount at `/work`. Native tools use the same publishe
 
 #### Repository archives
 
-Use the [authenticated workspace API](../../docs/workspace-api.md) for repository archives, file transfers, diffs, checkpoints and forks. Configure the owner with the same artifact database as the workers. The trusted client streams the archive to the owner. New bulk tools in agent runs are rejected. The worker still understands previously recorded calls and never fetches signed archive URLs.
+Use the [authenticated workspace API](../../docs/workspace-api.md) for repository archives, file transfers, diffs, checkpoints and forks. Configure the owner and workers with the same artifact backend. The trusted client streams the archive to the owner. New bulk tools in agent runs are rejected. The worker still understands previously recorded calls and never fetches signed archive URLs.
 
 Files larger than 256 KiB have an immutable chunk manifest. Range reads in the HTTP service verify only the chunks they touch. A guest still materializes a file when first accessed. Archive staging periodically releases file bodies, so the 64 MiB resident limit applies to a guest attempt and does not cap total repository size.
 
 The worker checks SHA-256 digests on storage reads and caches up to 16 MiB or 4,096 immutable artifacts per process. Set `REGIONAL_WORKSPACE_METRICS=1` for per-attempt logical reads, cache hits and newly stored bytes. Each agent and each tenant layer pool has a separate quota of 2 GiB and 250,000 artifacts, including old versions and unpublished stages. Allow space for history. [Offline compaction](../../ops/README.md#tree-workspaces) can reclaim unreachable artifacts in a new SQLite backup pair.
 
-The owner persists the digest and generation. The separate SQLite database holds the file data even with replicated-log ownership. For a cold move, stop writers, back up both stores, restore the matching artifact database and configure the replacement worker before resuming. An owner-only backup omits file contents. See the [workspace drill](../../ops/demo/README.md#durable-workspace-drill).
+The owner persists the digest and generation. With local artifact storage the separate SQLite database holds the file data even with replicated-log ownership. For a cold move, stop writers, back up both stores, restore the matching artifact database and configure the replacement worker before resuming. An owner-only backup omits file contents. See the [workspace drill](../../ops/demo/README.md#durable-workspace-drill).
 
 ## Daytona
 
