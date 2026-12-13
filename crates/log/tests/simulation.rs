@@ -721,7 +721,10 @@ fn racing_lazy_owners_fence_the_earlier_owner_before_settlement() {
 
         // Epoch 2 seals {0, 1}, including the minority turn on 0. While its
         // replies are in flight, epoch 3 seals {1, 2} and misses that turn.
-        let pauses = [0, 1].map(|i| cluster.nodes[i].pause_next_seal_reply());
+        // Capture node 2's dropped request before healing its link. Otherwise
+        // a late epoch 2 seal can reach it after epoch 3 and fence recovery
+        // before we get to test settlement.
+        let pauses = [0, 1, 2].map(|i| cluster.nodes[i].pause_seal_reply(2));
         let (mut earlier, mut later) = thread::scope(|s| {
             let pending = s.spawn(|| {
                 Leader::recover_lazy(&cluster.key, 2, cluster.replicas(), Duration::from_secs(5))
@@ -842,7 +845,7 @@ fn lazy_recovery_retries_when_its_source_compacts_after_seal() {
     let first = append(&mut initial, 10, &clock);
     first.result.as_ref().unwrap();
     oracle.attempt(first, 1);
-    let (sealed, resume) = cluster.nodes[0].pause_next_seal_reply();
+    let (sealed, resume) = cluster.nodes[0].pause_seal_reply(2);
     thread::scope(|scope| {
         let pending = scope.spawn(|| {
             Leader::recover_lazy(&cluster.key, 2, cluster.replicas(), Duration::from_secs(5))
