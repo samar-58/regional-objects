@@ -97,11 +97,16 @@ mod tests {
         // A worker thread created before activation must also be restricted.
         #[cfg(target_os = "linux")]
         let (trigger, other) = {
+            let (started, ready) = std::sync::mpsc::channel();
             let (tx, rx) = std::sync::mpsc::channel();
             let thread = std::thread::spawn(move || {
+                started.send(()).unwrap();
                 rx.recv().unwrap();
                 denied(fs::File::open("/etc/hosts"));
             });
+            // spawn can return before glibc finishes registering rseq in the
+            // new thread. Install the process-wide filter only after startup.
+            ready.recv().unwrap();
             (tx, thread)
         };
         #[cfg(target_os = "macos")]
