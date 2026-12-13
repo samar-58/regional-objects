@@ -799,17 +799,18 @@ fn validate_action(call: &str, event: &str, reason: &str) -> Api<()> {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct MarkUnknown {
+struct OperatorAction {
     event_id: String,
     call_id: String,
     reason: String,
 }
-async fn mark_unknown(
+async fn operator_action(
+    Extension(operation): Extension<&'static str>,
     State(app): State<Arc<App>>,
     Extension(a): Extension<Access>,
     Extension(l): Extension<Leases>,
     Path(name): Path<String>,
-    Json(body): Json<MarkUnknown>,
+    Json(body): Json<OperatorAction>,
 ) -> Api<Json<Value>> {
     if !a.operator {
         return Err(ApiError::forbidden("operator credential required"));
@@ -819,7 +820,7 @@ async fn mark_unknown(
         .actor
         .ok_or_else(|| ApiError::forbidden("operator actor required"))?;
     validate_action(&body.call_id, &body.event_id, &body.reason)?;
-    let command = serde_json::json!({"op":"operator_mark_unknown","actor":actor,"reason":body.reason,"call_id":body.call_id});
+    let command = serde_json::json!({"op":operation,"actor":actor,"reason":body.reason,"call_id":body.call_id});
     work(app, l, move |r| {
         r.send(&key, &format!("operator:{}", body.event_id), command)
             .map_err(ApiError::from_runtime)
@@ -849,7 +850,14 @@ pub fn router(app: Arc<App>) -> Router {
             get(recovery::agent_evidence),
         )
         .route("/operator/v1/agent/{name}/resolve", post(reconcile))
-        .route("/operator/v1/agent/{name}/mark-unknown", post(mark_unknown))
+        .route(
+            "/operator/v1/agent/{name}/mark-unknown",
+            post(operator_action).layer(Extension("operator_mark_unknown")),
+        )
+        .route(
+            "/operator/v1/agent/{name}/confirm-cleanup",
+            post(operator_action).layer(Extension("operator_confirm_cleanup")),
+        )
         .route("/operator/metrics", get(metrics))
         .route_layer(middleware::from_fn_with_state(app.clone(), admit))
         .layer(DefaultBodyLimit::max(32 * 1024))

@@ -21,6 +21,23 @@ impl Drop for Worker {
         let _ = self.0.wait();
     }
 }
+#[test]
+fn stale_remote_dispatch_configuration_fails_before_opening_the_authority() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("worker.sqlite");
+    let result = Command::new(env!("CARGO_BIN_EXE_regional-worker"))
+        .env_clear()
+        .env("REGIONAL_DB", &db)
+        .env("REGIONAL_MODEL", "external")
+        .env("REGIONAL_DAYTONA_CONFIG", "removed.json")
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr)
+        .contains("remote command execution has been retired"));
+    assert!(!db.exists());
+}
+
 #[cfg(not(feature = "scripted-model"))]
 #[test]
 fn scripted_model_requires_the_demo_feature() {

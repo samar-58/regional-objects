@@ -29,12 +29,9 @@ redirects, and checks cancellation while waiting. Cancelling a submitted
 request can still incur charges. Custom `Model` implementations must poll
 the stop callback and bound their own input/output and spending.
 
-Use `driver.with_sandbox(adapter)` for an isolated execution service.
-Implement `Sandbox::execute(&mut self, call_id, command, stop)` and bind
-the tenant and object identity into the adapter. The adapter enforces its
-own isolation and execution deadline and polls stop. Return at most 4096
-UTF-8 bytes and an i32 exit code. File tools execute inside the committed
-claim transaction.
+The native worker attaches only a `WorkspaceShell`. The driver retains the
+generic `Sandbox` interface for existing embedders and the loopback qualification
+fixture. The worker has no remote command adapter or provider configuration.
 
 Use `driver.with_workspace_shell(shell)` for disposable offline execution. Implement
 `WorkspaceShell::image_digest` with the deployed SHA-256 fingerprint. Verify the
@@ -73,7 +70,7 @@ ChatModel advertises `list_files`, `read_file`, `write_file`, `edit_file` and
 replaces a nonempty literal that occurs exactly once in the file. An empty
 `new_text` deletes that match. Each text and the edited file can contain up
 to 4096 UTF-8 bytes. Set
-`ChatModel::with_sandbox_tools(true)` and attach `Driver::with_sandbox`
+`ChatModel::with_sandbox_tools(true)` and attach `Driver::with_workspace_shell`
 only for tenants with that capability. If a model requests exec while the
 driver has no sandbox, the driver finishes that run with an explanatory
 message and an empty tool batch. A previously committed sandbox call whose

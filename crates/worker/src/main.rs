@@ -197,6 +197,10 @@ fn turn(
     Ok(())
 }
 fn run() -> Result<()> {
+    // Refuse old deployments before reading any retired config or opening the queue.
+    if env::var_os("REGIONAL_DAYTONA_CONFIG").is_some() {
+        return Err("remote command execution has been retired. Remove REGIONAL_DAYTONA_CONFIG and configure an offline guest with REGIONAL_GUEST_CONFIG".into());
+    }
     let runtime_config = RuntimeConfig::from_env()?;
     let db = PathBuf::from(env::var_os("REGIONAL_DB").unwrap_or_else(|| "authority.sqlite".into()));
     let args: Vec<_> = env::args().skip(1).collect();

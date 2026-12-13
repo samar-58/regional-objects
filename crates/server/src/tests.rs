@@ -709,7 +709,10 @@ async fn operator_discovery_pages_bounded_granted_agents_and_isolates_tenants() 
         items2[0]["unknown_audit"],
         serde_json::json!({"actor":"driver","reason":"sandbox execution failed"})
     );
-    assert_eq!(items2[0]["allowed_actions"], serde_json::json!(["resolve"]));
+    assert_eq!(
+        items2[0]["allowed_actions"],
+        serde_json::json!(["resolve", "confirm_cleanup"])
+    );
 
     // Unpublished granted agent was not created by scanning.
     assert!(r.inspect("agent/a/unused").unwrap().is_none());
@@ -854,6 +857,88 @@ async fn unbounded_config_makes_discovery_explicit_while_direct_evidence_works()
         .status(),
         StatusCode::NOT_FOUND
     );
+}
+
+#[tokio::test]
+async fn legacy_cleanup_is_discoverable_and_requires_audited_operator_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let grants =
+        r#"[{"tenant":"a","objects":[{"kind":"agent","name":"job"}]},{"tenant":"b","objects":[]}]"#;
+    let app = configured_app(dir.path(), Some(grants), Some(WORKER)).unwrap();
+    let api = router(app.clone());
+    let key = "agent/a/job";
+    for (event, command) in [
+        (
+            "begin",
+            json!({"op":"run_tools","run_id":"r","tools":[{"op":"exec","command":"private"}]}),
+        ),
+        ("dispatch", json!({"op":"claim","call_id":"r:1"})),
+        (
+            "plan",
+            json!({"op":"sandbox_plan","call_id":"r:1","execution":{"tenant":"a","name":"historical"}}),
+        ),
+    ] {
+        app.runtime.send(key, event, command).unwrap();
+    }
+    let route = "/operator/v1/agent/job/confirm-cleanup";
+    let input = r#"{"event_id":"confirm","call_id":"r:1","reason":"Verified removal"}"#;
+    let early = input.replace("confirm", "early");
+    let (_, denied) = read_json(call(&api, Method::POST, route, O, &early).await).await;
+    assert_eq!(denied["reply"]["accepted"], false);
+
+    app.runtime
+        .send(
+            key,
+            "finished",
+            json!({"op":"sandbox_result","call_id":"r:1","exit_code":0,"text":"private"}),
+        )
+        .unwrap();
+    let list = "/operator/v1/interrupted-calls";
+    let (_, before) = read_json(call(&api, Method::GET, list, O, "").await).await;
+    assert_eq!(
+        before["items"][0]["allowed_actions"],
+        json!(["confirm_cleanup"])
+    );
+    for credential in [A, OB] {
+        assert_eq!(
+            call(&api, Method::POST, route, credential, input)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    for operation in ["sandbox_cleaned", "operator_confirm_cleanup"] {
+        let body = json!({"event_id":"unauthorized","command":{"op":operation,"call_id":"r:1"}})
+            .to_string();
+        assert_eq!(
+            call(
+                &api,
+                Method::POST,
+                "/internal/v1/objects/agent/a/job/send",
+                WORKER,
+                &body
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let (status, first) = read_json(call(&api, Method::POST, route, O, input).await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["reply"]["accepted"], true);
+    let (_, replay) = read_json(call(&api, Method::POST, route, O, input).await).await;
+    assert_eq!(first, replay);
+    let (_, after) = read_json(call(&api, Method::GET, list, O, "").await).await;
+    assert_eq!(after["items"], json!([]));
+    let evidence = "/operator/v1/agent/job/evidence?call_id=r:1";
+    let (_, confirmed) = read_json(call(&api, Method::GET, evidence, O, "").await).await;
+    assert_eq!(confirmed["call"]["cleanup_pending"], false);
+    assert_eq!(
+        confirmed["call"]["cleanup_audit"],
+        json!({"actor":"support","reason":"Verified removal"})
+    );
+    assert_eq!(confirmed["call"]["result_summary"]["exit_code"], 0);
+    assert!(!confirmed.to_string().contains("private"));
 }
 
 #[tokio::test]
@@ -1014,7 +1099,10 @@ async fn evidence_redacts_transcripts_files_commands_results_and_internal_event_
         after_val["call"]["result_summary"],
         serde_json::json!({"ok": true, "exit_code": 0})
     );
-    assert_eq!(after_val["call"]["allowed_actions"], serde_json::json!([]));
+    assert_eq!(
+        after_val["call"]["allowed_actions"],
+        serde_json::json!(["confirm_cleanup"])
+    );
 
     // Ensure ZERO secrets leaked in any response across all stages.
     let all_payloads = format!("{ev0}{ev1}{list_val}{ev_val}{call_val}{after_val}");

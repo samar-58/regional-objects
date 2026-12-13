@@ -138,6 +138,11 @@ pub enum Command {
         reason: String,
         result: Value,
     },
+    OperatorConfirmCleanup {
+        call_id: String,
+        actor: String,
+        reason: String,
+    },
     OperatorMarkUnknown {
         call_id: String,
         actor: String,
@@ -1125,6 +1130,35 @@ impl State {
                 call.command_id = Some(command_id);
                 Ok(json!({"accepted":true}))
             }
+            Command::OperatorConfirmCleanup {
+                call_id,
+                actor,
+                reason,
+            } => {
+                let (_, c) = self.call(&call_id)?;
+                let call = &mut self.calls[c];
+                if !call.cleanup_ready() || call.execution.is_none() || call.offline.is_some() {
+                    return Ok(json!({"accepted":false}));
+                }
+                let mut evidence = audit(actor, reason)?;
+                evidence["execution"] = json!(call.execution);
+                // Keep audit records independently of the bounded call history so
+                // settled runs can be archived and older readers retain the proof.
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS regional_agent_cleanup_audit (
+                        run_id TEXT NOT NULL, call_id TEXT NOT NULL, evidence TEXT NOT NULL,
+                        PRIMARY KEY (run_id, call_id)
+                     ) WITHOUT ROWID;",
+                )
+                .map_err(error)?;
+                tx.execute(
+                    "INSERT INTO regional_agent_cleanup_audit VALUES (?1, ?2, ?3)",
+                    rusqlite::params![call.run_id, call_id, evidence.to_string()],
+                )
+                .map_err(error)?;
+                call.cleanup_pending = false;
+                Ok(json!({"accepted":true,"call_id":call_id,"cleanup_audit":evidence}))
+            }
             Command::SandboxCleaned { call_id } => {
                 let (_, c) = self.call(&call_id)?;
                 let call = &mut self.calls[c];
@@ -1389,6 +1423,31 @@ pub fn has_pending_cleanup(tx: &Transaction) -> Result<bool, String> {
     .map_err(error)
 }
 
+fn cleanup_audits(tx: &Transaction, run_id: &str) -> Result<BTreeMap<String, Value>, String> {
+    let mut records = BTreeMap::new();
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='regional_agent_cleanup_audit')",
+        [],
+        |row| row.get(0),
+    ).map_err(error)?;
+    if exists {
+        let mut stmt = tx
+            .prepare_cached(
+                "SELECT call_id, evidence FROM regional_agent_cleanup_audit WHERE run_id=?1",
+            )
+            .map_err(error)?;
+        let mut rows = stmt.query([run_id]).map_err(error)?;
+        while let Some(row) = rows.next().map_err(error)? {
+            let evidence: String = row.get(1).map_err(error)?;
+            records.insert(
+                row.get(0).map_err(error)?,
+                serde_json::from_str(&evidence).map_err(error)?,
+            );
+        }
+    }
+    Ok(records)
+}
+
 /// Read the retained results or compact archived status of a single run.
 pub fn inspect_run(tx: &Transaction, run_id: &str) -> Result<Option<Value>, String> {
     let state = load(tx)?;
@@ -1412,15 +1471,37 @@ pub fn inspect_run(tx: &Transaction, run_id: &str) -> Result<Option<Value>, Stri
         view["calls"] = Value::Array(calls);
         return Ok(Some(view));
     }
-    Ok(state
-        .archived_run(tx, run_id)?
-        .map(|(status, _)| json!({"run_id":run_id,"status":status,"archived":true,"calls":[]})))
+    let Some((status, _)) = state.archived_run(tx, run_id)? else {
+        return Ok(None);
+    };
+    let mut summary = json!({"run_id":run_id,"status":status,"archived":true,"calls":[]});
+    let records = cleanup_audits(tx, run_id)?;
+    if !records.is_empty() {
+        summary["cleanup_audits"] = json!(records);
+    }
+    Ok(Some(summary))
 }
 
 pub fn inspect(tx: &Transaction) -> Result<Value, String> {
-    let mut state = serde_json::to_value(load(tx)?).map_err(error)?;
-    state["version"] = json!(INSPECT_VERSION);
-    Ok(state)
+    let state = load(tx)?;
+    let mut view = serde_json::to_value(&state).map_err(error)?;
+    view["version"] = json!(INSPECT_VERSION);
+    // Native calls never have an execution record and avoid the legacy lookup.
+    let mut previous_run = None;
+    let mut records = BTreeMap::new();
+    for (index, call) in state.calls.iter().enumerate() {
+        if call.execution.is_none() || call.cleanup_pending {
+            continue;
+        }
+        if previous_run != Some(&call.run_id) {
+            records = cleanup_audits(tx, &call.run_id)?;
+            previous_run = Some(&call.run_id);
+        }
+        if let Some(audit) = records.remove(&call.call_id) {
+            view["calls"][index]["cleanup_audit"] = audit;
+        }
+    }
+    Ok(view)
 }
 
 #[cfg(test)]

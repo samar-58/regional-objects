@@ -39,6 +39,16 @@ async fn send(
 ) -> Api<Json<Value>> {
     let key = object_key(&app, &kind, &tenant, &name)?;
     body.validate()?;
+    if kind == "agent"
+        && matches!(
+            body.command["op"].as_str(),
+            Some("operator_confirm_cleanup" | "sandbox_cleaned" | "sandbox_plan")
+        )
+    {
+        return Err(ApiError::forbidden(
+            "legacy execution is retired. Only operators may confirm cleanup",
+        ));
+    }
     work(app, leases, move |runtime| {
         // An older worker may still have a delayed, unconditional cancellation
         // or a null-image denial in flight. Only replay an existing receipt.

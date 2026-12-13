@@ -62,7 +62,7 @@ Provision a separate credential with `"operator":true` and a stable `"actor":"su
 
 #### List interrupted calls (`GET /operator/v1/interrupted-calls`)
 
-Bounded, tenant- and grant-scoped discovery of agent calls in `started` or `unknown` status. Query parameters reject unknown fields with 400:
+Discovery includes started or unknown calls and legacy executions with pending cleanup, scoped to the operator’s tenant and grants. Query parameters reject unknown fields with 400:
 
 - `after`: optional exclusive lexicographical cursor over the tenant's sorted granted `agent` names (1–64 ASCII letters, digits, hyphens or underscores when non-empty; otherwise 400).
 - `limit`: optional integer bounding how many granted `agent` objects are scanned per request (default `25`, range `1..=50`; otherwise 400).
@@ -139,13 +139,13 @@ Redaction rules:
 - Transcripts, user prompts, assistant text, workspace file paths/contents, tool arguments, sandbox commands/output, bearer tokens and provider secrets are never returned.
 - `last_confirmed_transition.event_id` is included only for `public` and `operator` transitions (with its internal prefix stripped) and omitted for `internal` (driver) and `alarm` transitions.
 - `last_confirmed_transition.summary` includes only allowlisted metadata fields (`run_id`, `call_id`, `kind`, `status`, `claimed`, `accepted`, `approved`, `replayed`).
-- `calls[*]` includes `tool_op` (operation name only), `last_confirmed_stage` (`pending`, `awaiting_approval`, `claimed`, `marked_unknown`, `sandbox_planned`, `sandbox_submit_attempted`, `sandbox_handle_recorded`, `completed`, `resolved`, `cancelled`), confirmed sandbox provider IDs (`execution`, `sandbox_id`, `command_id`, `cleanup_pending`), `unknown_audit`, `resolution`, redacted `result_summary`, `allowed_actions` (`["mark_unknown"]` for `started`, `["resolve"]` for `unknown`, `[]` otherwise), and `reconciliation_guidance`.
+- `calls[*]` includes `tool_op` (operation name only), `last_confirmed_stage` (`pending`, `awaiting_approval`, `claimed`, `marked_unknown`, `sandbox_planned`, `sandbox_submit_attempted`, `sandbox_handle_recorded`, `completed`, `resolved`, `cancelled`), confirmed sandbox provider IDs (`execution`, `sandbox_id`, `command_id`, `cleanup_pending`), `unknown_audit`, `resolution`, redacted `result_summary`, `allowed_actions` (`["mark_unknown"]` for `started`, `["resolve"]` for `unknown`, plus `confirm_cleanup` for eligible legacy records), and `reconciliation_guidance`.
 
 A started offline guest is an exception. Its stage is `offline_claimed`, its `offline` summary contains only `attempt` and `expires_at`, and `allowed_actions` is empty. The scheduler owns recovery. Check alarm delivery for an overdue attempt. Only a scheduler turn can deliver `offline_expire`. Internal worker HTTP rejects new offline claims if the supplied time differs from the owner clock by more than four seconds.
 
 #### Audited reconciliation mutations
 
-Reuse the existing audited endpoints; neither performs automatic replay:
+The operator routes use the authenticated actor. Each action takes a distinct event ID. Retry an interrupted request with the same event ID and body.
 
 1. After confirming a driver abandoned a `started` call, `POST /operator/v1/agent/{name}/mark-unknown` with `{"event_id":"lost1","call_id":"run1:1","reason":"Driver terminated during provider request"}`. The call records the authenticated `actor` and `reason`.
 2. Inspect the external provider independently before resolving an `unknown` call (a timeout, crash, malformed reply or sandbox deletion does not prove non-execution). `POST /operator/v1/agent/{name}/resolve` with:
@@ -155,6 +155,18 @@ Reuse the existing audited endpoints; neither performs automatic replay:
 ```
 
 This resolves an unknown model call with a text response. Include an integer `exit_code` (0–255) to resolve a sandbox call using its recovered output. For a GitHub call, supply a JSON object in `result` containing the verified provider outcome and omit `text` and `exit_code`. The evidence response includes the bound repository and base in `github_target`. For an interrupted pull request, the worker can look up the result directly. See the [worker guide](../worker/README.md#native-github-tools).
+
+#### Retiring legacy execution records
+
+Remove `REGIONAL_DAYTONA_CONFIG` before starting the native worker. The worker rejects this retired setting. Review the legacy ledger using the operator discovery and evidence endpoints. A started legacy call must first be marked unknown after its dispatcher has stopped.
+
+When independent evidence confirms removal of an execution, use `POST /operator/v1/agent/{name}/confirm-cleanup` with an operator credential.
+
+```json
+{"event_id":"cleanup1","call_id":"run1:2","reason":"Verified removal of the recorded execution"}
+```
+
+The route records the authenticated actor, reason and execution identity in the same transaction that clears the cleanup flag. It makes no network calls. A completed or cancelled execution with pending cleanup offers `confirm_cleanup`. An unknown execution can offer both `resolve` and `confirm_cleanup`. Confirming removal leaves the original outcome and pending resolution intact. Evidence includes `cleanup_audit`. Archived run summaries retain `cleanup_audits` by call ID.
 
 #### Error responses and metrics
 

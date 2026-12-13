@@ -94,7 +94,7 @@ Successful result and resolution receipts are `{"accepted":true,"status":"comple
 
 Arrays are in admission order. Call kind is model, tool, sandbox, approval or github. Call status is pending, awaiting, started, completed, unknown or cancelled. Tool contains the typed tool arguments on file, sandbox, approval and GitHub calls. Result contains the accepted assistant message or tool result. For a model reconciled after cancellation it contains only the confirmed text. Resolution contains actor and reason after adjudication. Assistant transcript entries have role, call_id, text and tools (an array of objects with call_id and tool). Tool transcript entries have role, call_id and result.
 
-The object retains detailed history for up to 32 runs and stores up to 64 workspace files. When a new run needs space, the same transaction archives the oldest eligible terminal run. Active approvals, unsettled calls, cleanup obligations, and operator-audited calls keep their detailed records. If all 32 runs require retention, a new run is rejected. The workspace persists independently of runs.
+The object retains detailed history for up to 32 runs and stores up to 64 workspace files. When a new run needs space, the same transaction archives the oldest eligible terminal run. Active approvals, unsettled calls, cleanup obligations, and calls with an unknown-outcome or resolution audit keep their detailed records. Legacy cleanup confirmations have a separate audit table and survive archival. If all 32 runs require retention, a new run is rejected. The workspace persists independently of runs.
 
 Each archived run keeps its ID, terminal status and SHA-256 digest of its original input in an indexed SQLite table. Previously used sandbox execution identities remain reserved. Archiving discards the transcript and detailed results for eligible runs. Whole-object inspection shows the detailed runs and, once archiving starts, an `archived_runs` count. A single-run lookup returns the archived status with `archived:true` and an empty calls array. Archive capacity is 4,096 summaries per object. A full archive rejects new work that would evict another run. The runtime's independent object-size and receipt limits still apply.
 
@@ -115,9 +115,10 @@ Older workspaces may contain the dispatch records below. The corresponding inter
 | sandbox_plan | execution containing tenant and name | Records immutable ownership and sets cleanup_pending on a started sandbox claim. |
 | sandbox_submit_attempt | sandbox_id | Records the provider sandbox before submission on an active claim. |
 | sandbox_handle | command_id | Records the command after an attempt. A late handle may be recorded on an unknown call before cleanup. |
-| sandbox_cleaned | none | Clears cleanup_pending after the worker confirms absence for a completed, cancelled or unknown call. |
+| sandbox_cleaned | none | Historical trusted-embedder operation. Worker HTTP rejects new cleanup writes. |
+| operator_confirm_cleanup | actor, reason | Clears cleanup_pending for a completed, cancelled or unknown legacy execution after the operator verifies removal. The call outcome is independent. |
 
-Inspect returns these fields on each call. `has_pending_cleanup(tx)` reads the transactional index of unresolved records on terminal or unknown calls. Version 1 objects load with no recorded obligations.
+The [operator API](../server/README.md#audited-reconciliation-mutations) supplies the authenticated actor. Inspect returns these fields and any confirmation as `cleanup_audit` on the call. Archived run lookup returns `cleanup_audits` keyed by call ID when applicable. `has_pending_cleanup(tx)` reads the transactional index of unresolved records on terminal or unknown calls. Version 1 objects load with no recorded obligations.
 
 The internal `operator_mark_unknown` command takes call_id, actor and reason. The first transition from started to unknown stores immutable evidence in unknown_audit. A later operator resolution stores its own evidence in resolution.
 

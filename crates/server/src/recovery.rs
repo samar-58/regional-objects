@@ -33,8 +33,9 @@ pub(crate) struct EvidenceQuery {
     call_id: Option<String>,
 }
 
-fn is_interrupted_status(status: &str) -> bool {
-    matches!(status, "started" | "unknown")
+fn needs_recovery(call: &Value) -> bool {
+    matches!(call["status"].as_str(), Some("started" | "unknown"))
+        || call["cleanup_pending"] == true
 }
 
 fn allowed_actions(status: &str) -> &'static [&'static str] {
@@ -206,6 +207,27 @@ fn redact_call(
         out["result_summary"] = redact_result_summary(kind, &call["result"]);
         out["reconciliation_guidance"] = Value::String(guidance(agent, kind, status));
     }
+    if cleanup_pending && matches!(status, "completed" | "cancelled" | "unknown") {
+        out["allowed_actions"] = if status == "unknown" {
+            json!(["resolve", "confirm_cleanup"])
+        } else {
+            json!(["confirm_cleanup"])
+        };
+        if include_evidence_fields {
+            let cleanup = format!(
+                "After independently confirming removal of the recorded execution, POST /operator/v1/agent/{agent}/confirm-cleanup. Cleanup does not resolve an unknown outcome."
+            );
+            let message = if status == "unknown" {
+                format!("{} {cleanup}", guidance(agent, kind, status))
+            } else {
+                cleanup
+            };
+            out["reconciliation_guidance"] = Value::String(message);
+        }
+    }
+    if include_evidence_fields && call["cleanup_audit"].is_object() {
+        out["cleanup_audit"] = redact_audit(&call["cleanup_audit"]);
+    }
     if let Some(offline) = call.get("offline") {
         out["offline"] = json!({"attempt":offline["attempt"], "expires_at":offline["expires_at"]});
         if status == "started" {
@@ -360,10 +382,7 @@ pub(crate) async fn list_interrupted_calls(
             let calls = state["calls"]
                 .as_array()
                 .ok_or_else(|| ApiError::internal("corrupt agent calls"))?;
-            let interrupted: Vec<&Value> = calls
-                .iter()
-                .filter(|c| c["status"].as_str().is_some_and(is_interrupted_status))
-                .collect();
+            let interrupted: Vec<&Value> = calls.iter().filter(|c| needs_recovery(c)).collect();
             if interrupted.is_empty() {
                 continue;
             }
@@ -470,7 +489,7 @@ pub(crate) async fn agent_evidence(
                             false,
                         )
                     })?;
-                let interrupted = if found["status"].as_str().is_some_and(is_interrupted_status) {
+                let interrupted = if needs_recovery(&found) {
                     vec![found.clone()]
                 } else {
                     vec![]
@@ -480,7 +499,7 @@ pub(crate) async fn agent_evidence(
             None => {
                 let interrupted = all_calls
                     .iter()
-                    .filter(|c| c["status"].as_str().is_some_and(is_interrupted_status))
+                    .filter(|c| needs_recovery(c))
                     .cloned()
                     .collect();
                 (Value::Null, all_calls, interrupted)

@@ -536,10 +536,23 @@ fn archive_preserves_uncertainty_cleanup_and_provider_identity() {
         inspect_one(&mut db, "file0"),
         json!({"run_id":"file0","status":"completed","archived":true,"calls":[]})
     );
-    send(&mut db, json!({"op":"sandbox_cleaned","call_id":"clean:1"}));
+    let confirm = json!({"op":"operator_confirm_cleanup","call_id":"clean:1",
+        "actor":"support","reason":"verified deletion"});
+    assert!(regional_agent::is_internal(&confirm));
+    assert_eq!(send(&mut db, confirm.clone())["accepted"], true);
+    assert_eq!(send(&mut db, confirm)["accepted"], false);
+    assert!(!cleanup_ready(&mut db));
     send(&mut db, exec("another"));
     send(&mut db, claim("another:1"));
-    assert_eq!(inspect_one(&mut db, "clean")["archived"], true);
+    let archived = inspect_one(&mut db, "clean");
+    assert_eq!(archived["archived"], true);
+    assert_eq!(
+        archived["cleanup_audits"]["clean:1"],
+        json!({
+            "actor":"support","reason":"verified deletion",
+            "execution":{"tenant":"a","name":"reserved"}
+        })
+    );
     let tx = db.transaction().unwrap();
     assert_eq!(
         apply(&tx, &plan("another:1")).unwrap_err(),
