@@ -12,6 +12,8 @@ pub(super) struct Attempt {
     pub(super) attempt: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) base: Option<Root>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) output: Option<Root>,
     image_digest: String,
     base_digest: String,
     expires_at: i64,
@@ -183,6 +185,7 @@ impl State {
         let expires_at = now + LEASE_SECONDS;
         let pin = Attempt {
             base: self.workspace.clone(),
+            output: None,
             attempt,
             image_digest,
             base_digest,

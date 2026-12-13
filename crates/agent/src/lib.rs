@@ -18,6 +18,16 @@ const MAX_GITHUB_CALLS: usize = 16;
 const MAX_GITHUB_RESULT: usize = 16 * 1024;
 const MAX_GITHUB_RESULT_DEPTH: usize = 32;
 
+/// Provenance of the upstream run when a verifier consumes another run's output.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Evidence {
+    kind: String,
+    source: String,
+    head: String,
+    run_id: String,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
@@ -46,6 +56,7 @@ pub enum Command {
         digest: String,
         run_id: String,
         command: String,
+        evidence: Option<Evidence>,
     },
     PublishWorkspace {
         base: Root,
@@ -973,6 +984,7 @@ impl State {
                 digest,
                 run_id,
                 command,
+                evidence,
             } => {
                 // Fork and enqueue in one owner turn. A prior run (even with the
                 // same command) can never certify another source revision.
@@ -995,6 +1007,16 @@ impl State {
                         Some(vec![Tool::Exec { command }]),
                     )?;
                     reply["verification"] = json!({"run_id":run_id,"source":source,"head":head});
+                    if let Some(input) = evidence {
+                        tree::check_digest(&input.head)?;
+                        if !valid_name(&input.kind, 64)
+                            || !valid_name(&input.source, 64)
+                            || !valid_run_id(&input.run_id)
+                        {
+                            return Err("invalid verification evidence".into());
+                        }
+                        reply["verification"]["evidence"] = json!(input);
+                    }
                 }
                 Ok(reply)
             }

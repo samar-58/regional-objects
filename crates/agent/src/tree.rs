@@ -109,6 +109,9 @@ impl State {
             v.remember(&base, &digest);
         }
         self.workspace = Some(Root { generation, digest });
+        if let Some(pin) = &mut self.calls[c].offline {
+            pin.output = self.workspace.clone();
+        }
         self.complete_tool(r, c, &result);
         Ok(json!({"accepted":true,"status":"completed","workspace":self.workspace}))
     }
