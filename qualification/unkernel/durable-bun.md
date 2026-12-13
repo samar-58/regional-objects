@@ -1,6 +1,6 @@
 # Offline Bun tests and bundling
 
-**13 December 2026 · Use for local experiments.** The [Bun drill](durable_bun.py) at `53c118e` on `feat/offline-bun` runs Linux arm64 Bun 1.3.1 in a fresh Debian guest per command. BusyBox stays the default. Bun, Node and Python use a shared [profile definition](embedded/src/profile.rs). Each profile has its own manifest and execution identity. A worker accepts one profile for its granted tenants.
+**13 December 2026 · Use for local experiments.** The [Bun drill](durable_bun.py) at `53c118e` on `feat/offline-bun` runs Linux arm64 Bun 1.3.1 in a fresh Debian guest per command. BusyBox stays the default. Bun, Node and Python use a shared [profile definition](../../crates/profiles/src/lib.rs). Each profile has its own manifest and execution identity. A worker accepts one profile for its granted tenants.
 
 ## Inputs
 

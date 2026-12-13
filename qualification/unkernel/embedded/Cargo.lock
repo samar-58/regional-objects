@@ -1334,10 +1334,20 @@ dependencies = [
  "deno_webidl",
  "getrandom 0.3.4",
  "libc",
+ "regional-profiles",
  "serde",
  "serde_json",
  "sha2",
  "tokio",
+]
+
+[[package]]
+name = "regional-profiles"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

@@ -12,7 +12,7 @@ The worker retains the JSON pipe, cancellation checks, parent deadline, Unix CPU
 
 ## Build and exercise
 
-For Debian, follow the [Bun](../durable-bun.md), [Python](../durable-python.md) or [Node](../durable-node.md) drill. See the [Node startup comparison](../node-startup.md) for image read measurements. The worker builds a verified index of the two external images. The child checks the selected [profile manifest](src/profile.rs), kernel and SDK before entering isolation. After isolation, only the existing pipe supplies bounded binary replies to image requests. Each block is verified by the worker. The Node-only eager control loads and verifies complete images in the child before isolation. The BusyBox commands below require neither image.
+For Debian, follow the [Bun](../durable-bun.md), [Python](../durable-python.md) or [Node](../durable-node.md) drill. See the [Node startup comparison](../node-startup.md) for image read measurements. The worker builds a verified index of the two external images. The child checks the selected [profile manifest](../../../crates/profiles/src/lib.rs), kernel and SDK before entering isolation. After isolation, only the existing pipe supplies bounded binary replies to image requests. Each block is verified by the worker. The Node-only eager control loads and verifies complete images in the child before isolation. The BusyBox commands below require neither image.
 
 From the repository root, use the npm lockfile to populate build inputs. The separate Cargo workspace keeps V8 out of ordinary builds. Tested on Apple silicon with Rust 1.100.0. The V8 crate downloads its platform-specific static library during the build.
 
@@ -22,7 +22,7 @@ cargo +1.100.0 build --release --locked --manifest-path qualification/unkernel/e
 guest="$PWD/qualification/unkernel/embedded/target/release/regional-embedded-guest"
 printf '%s' '{"command":"sort input > output && cat output","files":{"input":"b\na\n"}}' | "$guest"
 REGIONAL_TEST_GUEST_BIN="$guest" npm test --prefix guest-shell
-cargo build --locked -p regional-server -p regional-worker -p regional-replica
+cargo build --locked -p regional-server -p regional-worker -p regional-replica --features regional-worker/scripted-model
 python3 -B ops/demo/guest_recovery.py --embedded-v8 "$guest"
 python3 -B ops/demo/guest_recovery.py --embedded-v8 "$guest" --backend log
 npm ci --ignore-scripts --prefix integrations/mcp

@@ -1,6 +1,7 @@
 //! Deployment-owned placement. A route never grants a capability.
 use crate::{effects::valid_tenant, guest};
 use agent_driver::Result;
+use regional_profiles::Profile;
 use serde::Deserialize;
 use std::{collections::HashMap, env, fs::File};
 
@@ -51,12 +52,14 @@ impl Routes {
             if !valid_tenant(&route.tenant) || !valid_tenant(&route.pool) {
                 return Err("invalid route tenant or pool".into());
             }
-            if !matches!(
-                route.profile.as_str(),
-                "host" | "inline" | "busybox" | "node" | "python" | "bun"
-            ) || profiles
-                .insert(&route.pool, &route.profile)
-                .is_some_and(|old| old != &route.profile)
+            let known = matches!(route.profile.as_str(), "host" | "inline" | "busybox")
+                || Profile::ALL
+                    .iter()
+                    .any(|profile| profile.name() == route.profile);
+            if !known
+                || profiles
+                    .insert(&route.pool, &route.profile)
+                    .is_some_and(|old| old != &route.profile)
             {
                 return Err("invalid or conflicting worker pool profile".into());
             }
@@ -115,6 +118,15 @@ mod tests {
         assert!(east.selects("agent/b/demo"));
         assert!(!east.selects("agent/missing/demo"));
         assert!(!east.selects("approval/b/demo"));
+    }
+
+    #[test]
+    fn browser_work_requires_a_matching_profile() {
+        let routes = br#"[{"tenant":"a","pool":"browser","profile":"chromium"}]"#;
+        assert!(Routes::parse(&routes[..], "browser", "bun").is_err());
+        assert!(Routes::parse(&routes[..], "browser", "chromium")
+            .unwrap()
+            .selects("agent/a/preview"));
     }
 
     #[test]

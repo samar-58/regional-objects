@@ -1,6 +1,7 @@
 //! Tenant-scoped, offline workspace shells. Only the trusted runner sees this protocol.
-use crate::toolchain_image::Profile;
+use crate::toolchain_image::{Installed, Selection};
 use agent_driver::{Result, ShellResult, TreeResult, WorkspaceShell};
+use regional_profiles::Profile;
 use regional_workspace::{ArtifactCache, Tree};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -30,9 +31,8 @@ enum Engine {
     Embedded {
         embedded_v8: PathBuf,
         workspace_db: Option<PathBuf>,
-        node_toolchain: Option<PathBuf>,
-        python_toolchain: Option<PathBuf>,
-        bun_toolchain: Option<PathBuf>,
+        #[serde(flatten)]
+        selection: Selection,
         #[serde(default)]
         eager_node_images: bool,
         #[serde(default)]
@@ -82,56 +82,40 @@ impl Config {
     pub fn profile(&self) -> &'static str {
         match &self.engine {
             Engine::Node { .. } => "inline",
-            Engine::Embedded { .. } => self.toolchain().map_or("busybox", |(p, _)| p.name()),
+            Engine::Embedded { .. } => self
+                .toolchain()
+                .map_or("busybox", |tool| tool.deployment.mount.profile.name()),
         }
     }
 
-    fn toolchain(&self) -> Option<(Profile, &std::path::Path)> {
+    fn toolchain(&self) -> Option<&Installed> {
         match &self.engine {
-            Engine::Embedded {
-                node_toolchain: Some(dir),
-                ..
-            } => Some((Profile::Node, dir)),
-            Engine::Embedded {
-                python_toolchain: Some(dir),
-                ..
-            } => Some((Profile::Python, dir)),
-            Engine::Embedded {
-                bun_toolchain: Some(dir),
-                ..
-            } => Some((Profile::Bun, dir)),
+            Engine::Embedded { selection, .. } => selection.0.as_deref(),
             _ => None,
         }
     }
 
     fn validate_toolchain(&self) -> Result<()> {
-        if let Engine::Embedded {
-            node_toolchain,
-            python_toolchain,
-            bun_toolchain,
-            eager_node_images,
-            ..
-        } = &self.engine
+        let tool = self.toolchain();
+        if matches!(
+            &self.engine,
+            Engine::Embedded {
+                eager_node_images: true,
+                ..
+            }
+        ) && tool.map(|tool| tool.deployment.mount.profile) != Some(Profile::Node)
         {
-            if [node_toolchain, python_toolchain, bun_toolchain]
-                .into_iter()
-                .filter(|dir| dir.is_some())
-                .count()
-                > 1
-            {
-                return Err("choose one offline toolchain".into());
-            }
-            if *eager_node_images && node_toolchain.is_none() {
-                return Err("eager_node_images requires node_toolchain".into());
-            }
+            return Err("eager_node_images requires node_toolchain".into());
         }
-        if let Some((profile, dir)) = self.toolchain() {
+        if let Some(tool) = tool {
+            let profile = tool.deployment.mount.profile;
+            let dir = &tool.directory;
             if !dir.is_absolute()
                 || !dir.join(profile.filename()).is_file()
                 || !dir.join("debian.erofs").is_file()
             {
                 return Err(format!(
-                    "{}_toolchain requires an absolute directory with {} and debian.erofs",
+                    "unsupported {} profile: requires an absolute directory with {} and debian.erofs",
                     profile.name(),
                     profile.filename()
                 ));
@@ -217,6 +201,16 @@ impl Config {
         if config.cache.is_none() && config.toolchain().is_some() {
             return Err("offline toolchain requires workspace storage".into());
         }
+        // Browser images are supplied by the deployment. Reject a mismatched
+        // image before claiming any preview from the queue.
+        if let Some(tool) = config.toolchain() {
+            if tool.deployment.mount.profile == Profile::Chromium {
+                config
+                    .images
+                    .open(tool, &|| false)
+                    .map_err(|_| "unsupported Chromium profile: image verification failed")?;
+            }
+        }
         config.image_digest = config
             .fingerprint()
             .map_err(|e| format!("offline guest deployment: {e}"))?;
@@ -252,14 +246,14 @@ impl Config {
                 linux_isolation,
                 ..
             } => {
-                if let Some((profile, _)) = self.toolchain() {
+                if let Some(tool) = self.toolchain() {
                     if *eager_node_images {
                         hash.update(b"node-toolchain-v1");
                     } else {
                         // The worker and child must agree on the exact manifest.
-                        hash.update(profile.name().as_bytes());
+                        hash.update(tool.deployment.mount.profile.name().as_bytes());
                         hash.update(b"-verified-blocks-v1");
-                        hash.update(Sha256::digest(profile.manifest()));
+                        hash.update(tool.deployment.digest);
                     }
                 }
                 if *wasm_baseline_only {
@@ -453,14 +447,14 @@ impl Shell {
                 ..
             } => {
                 let mut cmd = Command::new(embedded_v8);
-                if let Some((profile, dir)) = self.config.toolchain() {
+                if let Some(tool) = self.config.toolchain() {
                     if tree.is_none() {
                         return Err("offline toolchain requires a mounted workspace".into());
                     }
                     if *eager_node_images {
-                        cmd.arg(format!("--node-toolchain={}", dir.display()));
+                        cmd.arg(format!("--node-toolchain={}", tool.directory.display()));
                     } else {
-                        let opened = self.config.images.open(dir, profile, &expired);
+                        let opened = self.config.images.open(tool, &expired);
                         if expired() || stop() {
                             return Err("guest stopped or timed out".into());
                         }
@@ -507,12 +501,8 @@ impl Shell {
         }
         // Keep --tree first so an older runner reads just one request before
         // rejecting the unknown flag, even while the reply pipe is open.
-        if let (Some(_), Some((profile, _))) = (&images, self.config.toolchain()) {
-            cmd.arg(format!(
-                "--{}-blocks={:x}",
-                profile.name(),
-                Sha256::digest(profile.manifest())
-            ));
+        if let (Some(_), Some(tool)) = (&images, self.config.toolchain()) {
+            cmd.arg(tool.deployment.block_flag());
         }
         if self.config.disable_jit {
             cmd.arg("--no-jit");
@@ -798,28 +788,26 @@ mod tests {
             .unwrap();
             config.fingerprint().unwrap()
         };
-        for (extra, expected) in [
-            (
-                json!({"bun_toolchain":"/tools"}),
-                "choose one offline toolchain",
-            ),
-            (
-                json!({"node_toolchain":"/tools"}),
-                "choose one offline toolchain",
-            ),
-            (
-                json!({"eager_node_images":true}),
-                "eager_node_images requires node_toolchain",
-            ),
+        for extra in [
+            json!({"bun_toolchain":"/tools"}),
+            json!({"node_toolchain":"/tools"}),
+            json!({"execution_profile":{"name":"bun","directory":"/tools"}}),
         ] {
             let mut value = json!({"tenants":["t"],"embedded_v8":path,"python_toolchain":"/tools"});
             value
                 .as_object_mut()
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
-            let invalid: Config = serde_json::from_value(value).unwrap();
-            assert_eq!(invalid.validate_toolchain().unwrap_err(), expected);
+            assert!(serde_json::from_value::<Config>(value).is_err());
         }
+        let invalid: Config = serde_json::from_value(json!({
+            "tenants":["t"],"embedded_v8":path,"python_toolchain":"/tools","eager_node_images": true
+        }))
+        .unwrap();
+        assert_eq!(
+            invalid.validate_toolchain().unwrap_err(),
+            "eager_node_images requires node_toolchain"
+        );
         let python: Config = serde_json::from_value(json!({
             "tenants":["t"],"embedded_v8":path,"python_toolchain":temp.path()
         }))
@@ -862,6 +850,49 @@ mod tests {
         assert_ne!(isolated(128), isolated(160));
         fs::write(&path, "two").unwrap();
         assert_ne!(first, config.fingerprint().unwrap());
+    }
+
+    #[test]
+    fn trusted_profiles_preserve_old_identities_and_bind_browser_pins() {
+        let temp = tempfile::tempdir().unwrap();
+        let runner = temp.path().join("runner");
+        fs::write(&runner, "runner").unwrap();
+        let parse = |profile: Value| {
+            serde_json::from_value::<Config>(json!({
+                "tenants":["t"], "embedded_v8":runner, "execution_profile":profile
+            }))
+        };
+        for name in ["node", "python", "bun"] {
+            let legacy: Config = serde_json::from_value(json!({
+                "tenants":["t"], "embedded_v8":runner, (format!("{name}_toolchain")):"/tools"
+            }))
+            .unwrap();
+            let profile = parse(json!({"name":name, "directory":"/other"})).unwrap();
+            assert_eq!(profile.profile(), name);
+            assert_eq!(
+                legacy.fingerprint().unwrap(),
+                profile.fingerprint().unwrap()
+            );
+        }
+        let mut browser = json!({"name":"chromium","directory":temp.path()});
+        assert!(parse(Value::Null).is_err());
+        assert!(parse(browser.clone()).is_err());
+        browser["runtime"] = json!({"size":2097152,"sha256":"ab".repeat(32)});
+        let selected = parse(browser.clone()).unwrap();
+        assert_eq!(selected.profile(), "chromium");
+        assert!(selected
+            .validate_toolchain()
+            .unwrap_err()
+            .contains("unsupported"));
+        browser["runtime"]["sha256"] = json!("cd".repeat(32));
+        assert_ne!(
+            selected.fingerprint().unwrap(),
+            parse(browser.clone()).unwrap().fingerprint().unwrap()
+        );
+        browser["name"] = json!("bun");
+        assert!(parse(browser).is_err());
+        assert!(parse(json!({"name":"unknown","directory":"/tools"})).is_err());
+        assert!(parse(json!({"name":"bun","directory":"/tools","network":true})).is_err());
     }
 
     #[test]

@@ -202,6 +202,10 @@ mod tests {
             assert_eq!(profile.bind(None).is_err(), browser);
             assert_eq!(profile.bind(Some(pin())).is_ok(), browser);
             let deployment = profile.bind(browser.then(pin)).unwrap();
+            if !browser {
+                let legacy_digest: [u8; 32] = Sha256::digest(profile.manifest()).into();
+                assert_eq!(deployment.digest, legacy_digest);
+            }
             let flag = deployment.block_flag();
             let decoded = Deployment::from_block_flag(&flag).unwrap();
             assert_eq!(decoded.mount.profile, profile);

@@ -10,6 +10,7 @@ publish = false
 require-linux-sandbox = []
 
 [dependencies]
+regional-profiles = { path = "../../../crates/profiles" }
 deno_core = "=0.414.0"
 deno_web = "=0.292.0"
 deno_webidl = "=0.261.0"

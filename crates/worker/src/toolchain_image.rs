@@ -1,41 +1,95 @@
 //! A shared, immutable index of the two pinned Linux images. Only the index
 //! survives a call. The kernel's file cache supplies the data, and each reader
 //! verifies its private copy of a block before writing it to the guest pipe.
+use regional_profiles::{Deployment, Images as Manifest, Pin, Profile};
 use ring::digest::{digest, Context, SHA256};
 use serde::Deserialize;
 use std::{
     fs::{File, Metadata},
     io::{self, Read, Seek, SeekFrom, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
-
-#[path = "../../../qualification/unkernel/embedded/src/profile.rs"]
-mod profile;
-pub use profile::Profile;
-
-impl Profile {
-    pub fn filename(self) -> &'static str {
-        match self {
-            Self::Python => "python.img",
-            _ => self.name(),
-        }
-    }
-}
 
 const BLOCK: usize = 128 * 1024;
 
 #[derive(Deserialize)]
-struct Pin {
+#[serde(deny_unknown_fields)]
+struct RuntimePin {
     size: u64,
     sha256: String,
 }
 
 #[derive(Deserialize)]
-struct Manifest {
-    #[serde(alias = "node")]
-    runtime: Pin,
-    debian: Pin,
+#[serde(deny_unknown_fields)]
+struct RequestedProfile {
+    name: Profile,
+    directory: PathBuf,
+    runtime: Option<RuntimePin>,
+}
+
+// Translate legacy settings once. All launch, routing and identity decisions
+// use the same resolved deployment, regardless of configuration syntax.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileInput {
+    #[serde(default, deserialize_with = "explicit_profile")]
+    execution_profile: Option<RequestedProfile>,
+    node_toolchain: Option<PathBuf>,
+    python_toolchain: Option<PathBuf>,
+    bun_toolchain: Option<PathBuf>,
+}
+
+// Only an omitted selection may default to the BusyBox guest.
+fn explicit_profile<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<RequestedProfile>, D::Error> {
+    RequestedProfile::deserialize(input).map(Some)
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(try_from = "ProfileInput")]
+pub struct Selection(pub Option<Arc<Installed>>);
+
+pub struct Installed {
+    pub directory: PathBuf,
+    pub deployment: Deployment,
+}
+
+impl TryFrom<ProfileInput> for Selection {
+    type Error = &'static str;
+
+    fn try_from(input: ProfileInput) -> Result<Self, Self::Error> {
+        let mut requested = input.execution_profile;
+        for (name, directory) in [
+            (Profile::Node, input.node_toolchain),
+            (Profile::Python, input.python_toolchain),
+            (Profile::Bun, input.bun_toolchain),
+        ] {
+            if let Some(directory) = directory {
+                if requested.is_some() {
+                    return Err("choose one offline toolchain");
+                }
+                requested = Some(RequestedProfile {
+                    name,
+                    directory,
+                    runtime: None,
+                });
+            }
+        }
+        let Some(profile) = requested else {
+            return Ok(Self(None));
+        };
+        let runtime = profile.runtime.map(|pin| Pin {
+            size: pin.size,
+            sha256: pin.sha256,
+        });
+        let deployment = profile.name.bind(runtime)?;
+        Ok(Self(Some(Arc::new(Installed {
+            directory: profile.directory,
+            deployment,
+        }))))
+    }
 }
 
 struct Index {
@@ -173,14 +227,14 @@ pub struct Images {
 }
 
 impl Cache {
-    pub fn open(
-        &self,
-        directory: &Path,
-        profile: Profile,
-        expired: &dyn Fn() -> bool,
-    ) -> io::Result<Images> {
-        let pins: Manifest = serde_json::from_str(profile.manifest())?;
-        self.open_images(directory, profile.filename(), &pins, expired)
+    pub fn open(&self, tool: &Installed, expired: &dyn Fn() -> bool) -> io::Result<Images> {
+        let deployment = &tool.deployment;
+        self.open_images(
+            &tool.directory,
+            deployment.mount.profile.filename(),
+            &deployment.images,
+            expired,
+        )
     }
 
     fn open_images(

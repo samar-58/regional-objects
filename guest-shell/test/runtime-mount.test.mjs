@@ -3,11 +3,11 @@ import { test } from "node:test";
 import { MemoryFs } from "unkernel";
 import { runtimeMount } from "../../qualification/unkernel/embedded/src/runtime-mount.mjs";
 
-function mount(entries, payload, runtime = "python") {
+function mount(entries, payload, profile = "python", entrypoints = []) {
   const header = entries ? JSON.stringify(entries).padEnd(64 * 1024, " ") : "";
   const image = Buffer.from(header + payload);
   const read = (offset, dest) => dest.set(image.subarray(offset, offset + dest.length));
-  return runtimeMount(new MemoryFs(), image.length, read, runtime);
+  return runtimeMount(new MemoryFs(), image.length, read, { profile, entrypoints, index_bytes: header.length });
 }
 
 test("verified runtime files have independent sizes and bounded reads", () => {
@@ -37,5 +37,14 @@ test("single executables start at byte zero and only expose the selected runtime
     assert.equal(Buffer.from(fs.open("/bin/" + name, {}).read(0, 8)).toString(), "data");
     assert.throws(() => fs.getattr("/bin/" + (name === "node" ? "bun" : "node")));
   }
-  assert.throws(() => mount(null, "data", "other"), /invalid runtime/);
+  assert.throws(() => mount(null, "data", "../other"), /invalid runtime/);
+});
+
+test("indexed browser profiles require the pinned entrypoints", () => {
+  const files = [["bin/preview", 2], ["preview.mjs", 2]];
+  const required = ["bin/preview", "preview.mjs"];
+  const fs = mount(files, "abcd", "chromium", required);
+  assert.equal(Buffer.from(fs.open("/preview.mjs", {}).read(0, 2)).toString(), "cd");
+  assert.throws(() => mount(files, "abcd", "chromium", ["bin/chromium"]), /missing runtime/);
+  assert.throws(() => mount([["bin/preview", 0], ["preview.mjs", 2]], "ab", "chromium", required), /missing runtime/);
 });

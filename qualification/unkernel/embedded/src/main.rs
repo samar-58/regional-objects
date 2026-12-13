@@ -5,7 +5,6 @@ mod isolation;
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
 mod linux;
-mod profile;
 mod toolchain;
 use deno_core::{JsRuntime, ModuleSpecifier, OpState, RuntimeOptions, StaticModuleLoader, op2, v8};
 use std::{
@@ -24,12 +23,14 @@ fn op_kernel<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> Option<v8::Local<'s, v
 
 #[op2]
 #[serde]
-fn op_toolchain_profile(state: &OpState) -> Option<(u32, u32, profile::Profile, Option<[u64; 2]>)> {
+fn op_toolchain_profile(
+    state: &OpState,
+) -> Option<(u32, u32, regional_profiles::Mount, Option<[u64; 2]>)> {
     state.try_borrow::<toolchain::Toolchain>().map(|t| {
         (
             t.memory_mib,
             state.borrow::<Instant>().elapsed().as_millis() as u32,
-            t.profile,
+            t.mount.clone(),
             match t.source {
                 toolchain::Source::Blocks { runtime, debian } => Some([runtime, debian]),
                 toolchain::Source::Eager { .. } => None,
@@ -192,7 +193,8 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         ..Default::default()
     });
     if let Some(i) = args.iter().position(|arg| {
-        arg.starts_with("--node-toolchain=") || toolchain::block_profile(arg).is_some()
+        arg.starts_with("--node-toolchain=")
+            || regional_profiles::Profile::block_profile(arg).is_some()
     }) {
         let flag = args.remove(i);
         if !args.iter().any(|arg| arg == "--tree") {
