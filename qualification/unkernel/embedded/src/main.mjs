@@ -1,4 +1,4 @@
-import { tree, firstRequest } from "./tree.mjs";
+import { tree, firstRequest, workspaceRpcMs } from "./tree.mjs";
 import { nodeToolchain } from "./sdk.mjs";
 import { parseArgs, run } from "./runner.mjs";
 import { parseRequest, RunnerError } from "./protocol.mjs";
@@ -16,6 +16,8 @@ try {
   let result = await run(options, request, line => core.print(line, true), mounted, toolchain);
   if (measure) {
     const timings = toolchain.timings;
+    timings.workspaceRpcUs = Math.round(workspaceRpcMs * 1000);
+    timings.imageRpcUs = Math.round(timings.imageRpcUs);
     timings.firstWorkspaceMs = firstRequest == null ? null : Math.round(firstRequest - start);
     result = JSON.stringify({ ...JSON.parse(result), timings });
   }

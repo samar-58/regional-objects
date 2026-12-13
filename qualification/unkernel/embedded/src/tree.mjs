@@ -5,10 +5,15 @@ import { FsError } from "./sdk.mjs";
 // One tree and one command per child. The SDK returns from createKernel
 // before Linux first asks for the workspace.
 export let firstRequest;
+export let workspaceRpcMs = 0;
 
 function rpc(op, fields) {
-  firstRequest ??= performance.now();
-  const reply = JSON.parse(Deno.core.ops.op_workspace(JSON.stringify({ op, ...fields })));
+  const request = JSON.stringify({ op, ...fields });
+  const start = performance.now();
+  firstRequest ??= start;
+  const response = Deno.core.ops.op_workspace(request);
+  workspaceRpcMs += performance.now() - start;
+  const reply = JSON.parse(response);
   if (reply.error) throw new FsError(reply.error, op);
   return reply.value;
 }

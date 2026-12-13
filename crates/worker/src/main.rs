@@ -6,6 +6,7 @@ mod github;
 mod guest;
 #[cfg(target_os = "linux")]
 mod linux;
+mod node_image;
 mod runtime;
 mod schedule;
 #[cfg(test)]

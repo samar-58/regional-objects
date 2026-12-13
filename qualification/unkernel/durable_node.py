@@ -42,10 +42,32 @@ test ! -e /tmp/previous
 touch /tmp/previous
 test -x /opt/tool/bin/node
 if touch /opt/tool/bin/new 2>/dev/null; then exit 20; fi
+if (echo bad >> /opt/tool/bin/node) 2>/dev/null; then exit 21; fi
 node -e 'const assert = require("node:assert/strict");
 assert.equal(typeof require("unkernel").createKernel, "function");
+const fs = require("node:fs");
+const fd = fs.openSync("/opt/tool/bin/node", "r");
+const size = fs.fstatSync(fd).size;
+console.log(size);
+for (const offset of [131067, size - 7, size, 0]) {
+  const bytes = Buffer.alloc(16);
+  const count = fs.readSync(fd, bytes, 0, bytes.length, offset);
+  console.log(bytes.subarray(0, count).toString("hex"));
+}
+fs.closeSync(fd);
 console.log([process.platform,process.arch,process.version,process.versions.modules,
   require("unkernel/package.json").version].join(" "))'"""
+
+
+def probe_output(tools):
+    size = PIN["node"]["size"]
+    lines = [str(size)]
+    with (tools / "node").open("rb") as image:
+        for offset in (131067, size - 7, size, 0):
+            image.seek(offset)
+            lines.append(image.read(16).hex())
+    lines.append(f"{PIN['platform']} {PIN['arch']} {PIN['node']['version']} {PIN['node']['modules']} {PIN['sdk']}")
+    return "\n".join(lines) + "\n"
 
 
 def fixture(work, tools):
@@ -145,7 +167,7 @@ class Drill:
     def state(self, name):
         return request(self.port, agent(name), self.token)
 
-    def import_projects(self, source, layer):
+    def import_projects(self, source, layer, *, recovery=False):
         def upload(*args):
             return json.loads(subprocess.check_output([self.binary, *args], env=self.env(), cwd=self.work))
 
@@ -155,7 +177,10 @@ class Drill:
         peer = self.work / "peer"
         peer.mkdir()
         shutil.copy(HERE / "fixtures/build.mjs", peer)
-        for name, project in [("demo", source), ("peer", peer)]:
+        projects = [("demo", source), ("peer", peer)]
+        if recovery:
+            projects.append(("rollback", peer))
+        for name, project in projects:
             imported = upload("import-workspace", "agent/fixture/" + name, project,
                               "--layer", "node_modules", shared["digest"])
             # Enable version history so each subsequent diff can pin both roots.
@@ -250,14 +275,14 @@ class Drill:
         return head["digest"]
 
 
-def interrupted(drill, name, run, command, *, cancel=False, busybox=False):
+def interrupted(drill, name, run, command, *, cancel=False, **options):
     before = drill.state(name)["workspace"]
     call = run + ":1"
     held = {}
     with ExitStack() as stack:
         proxy = relay(stack, drill.port, drill.internal, held, private_call=call)
         send(drill.port, drill.token, agent(name), run, batch(run, command))
-        with drill.worker(proxy, **({"node_toolchain": None} if busybox else {})) as worker:
+        with drill.worker(proxy, **options) as worker:
             wait_for("staged private edit", lambda: call in held, [("worker", worker)])
             path, body, _ = held[call]
             cmd = json.loads(body)["command"]
@@ -305,16 +330,20 @@ def failures(drill, stack, package):
                 image.write(first)
         drill.run("restored", "node --version", expected=PIN["node"]["version"] + "\n")
 
-    # Start the two runs under distinct fingerprints. Only the first can
+    # Start the three runs under distinct fingerprints. Only the first can
     # resume on the replacement worker. Let the real 35 s alarms expire.
     append = """node -e 'require("node:fs").appendFileSync("marker","once\\n")'"""
     pending = interrupted(drill, "demo", "retry", append)
-    mismatch = interrupted(drill, "peer", "mismatch",
-                           "test ! -e /opt/tool/bin/node && echo private > marker", busybox=True)
-    old = {name: drill.state(name) for name in ("demo", "peer")}
+    mismatches = {
+        "peer": interrupted(drill, "peer", "mismatch",
+                            "test ! -e /opt/tool/bin/node && echo private > marker", node_toolchain=None),
+        "rollback": interrupted(drill, "rollback", "eager",
+                                "node --version > marker", eager_node_images=True),
+    }
+    old = {name: drill.state(name) for name in ("demo", *mismatches)}
     image = drill.report["image"]
-    require(old["demo"]["calls"][-1]["offline"]["image_digest"] == image
-            and old["peer"]["calls"][-1]["offline"]["image_digest"] != image, "missing profile change")
+    images = {name: state["calls"][-1]["offline"]["image_digest"] for name, state in old.items()}
+    require(images["demo"] == image and len(set(images.values())) == 3, "missing profile change")
     stack.close()
     with ExitStack() as recovery:
         drill.owner(recovery, "recovery")
@@ -339,10 +368,11 @@ def failures(drill, stack, package):
                     require(state["runs"][-1]["status"] == "cancelled" and call["result"]["exit_code"] == 125
                             and "image" in call["result"]["text"] and head == before, "changed image resumed")
                     drill.check_file(name, head["digest"], PACKAGE, package)
-                    stale(drill, name, mismatch)
+                    stale(drill, name, mismatches[name])
             drill.report["recovery"] = {
-                "retryAttempts": 2, "publishedAppends": 1, "lateResultsRejected": 3,
-                "busyboxImage": old["peer"]["calls"][-1]["offline"]["image_digest"],
+                "retryAttempts": 2, "publishedAppends": 1, "lateResultsRejected": 4,
+                "busyboxImage": images["peer"], "eagerImage": images["rollback"],
+                "eagerToBlocksRetry": "cancelled",
                 "busyboxToNodeRetry": "cancelled", "sharedDependencyUnchanged": True,
             }
             if drill.lib:
@@ -363,11 +393,10 @@ def exercise(args, work):
             drill.settings.update(replicas(storage, work, drill.binary.parent))
         with ExitStack() as first:
             drill.owner(first, "first")
-            drill.import_projects(source, layer)
+            drill.import_projects(source, layer, recovery=True)
             with drill.worker():
                 initial = drill.run("before", TEST, tests=6)
-                version = f"{PIN['platform']} {PIN['arch']} {PIN['node']['version']} {PIN['node']['modules']} {PIN['sdk']}\n"
-                drill.run("lookup", PROBE, expected=version)
+                drill.run("lookup", PROBE, expected=probe_output(args.toolchain))
                 head = drill.run("edit", "sed -i 's/maxFiles: 64,/maxFiles: 63,/' " + PROTOCOL,
                                  changes=[(PROTOCOL, "modified")])
                 drill.check_file("demo", head, PROTOCOL, broken)

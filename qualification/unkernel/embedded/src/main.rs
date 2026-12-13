@@ -23,11 +23,15 @@ fn op_kernel<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> Option<v8::Local<'s, v
 
 #[op2]
 #[serde]
-fn op_node_profile(state: &OpState) -> Option<(u32, u32)> {
+fn op_node_profile(state: &OpState) -> Option<(u32, u32, Option<[u64; 2]>)> {
     state.try_borrow::<toolchain::Toolchain>().map(|t| {
         (
             t.memory_mib,
             state.borrow::<Instant>().elapsed().as_millis() as u32,
+            match t.source {
+                toolchain::Source::Blocks { node, debian } => Some([node, debian]),
+                toolchain::Source::Eager { .. } => None,
+            },
         )
     })
 }
@@ -36,7 +40,37 @@ fn op_node_profile(state: &OpState) -> Option<(u32, u32)> {
 #[buffer]
 fn op_node_image(state: &mut OpState, runtime: bool) -> Vec<u8> {
     let t = state.borrow_mut::<toolchain::Toolchain>();
-    std::mem::take(if runtime { &mut t.node } else { &mut t.debian })
+    match &mut t.source {
+        toolchain::Source::Eager { node, debian } => {
+            std::mem::take(if runtime { node } else { debian })
+        }
+        toolchain::Source::Blocks { .. } => Vec::new(),
+    }
+}
+
+// The supervisor checks the requested length against the pinned image,
+// including the last partial block. No filenames or file descriptors cross.
+#[op2(fast)]
+fn op_image_block(state: &OpState, node: bool, block: u32, #[buffer] bytes: &mut [u8]) -> bool {
+    if !matches!(
+        state
+            .try_borrow::<toolchain::Toolchain>()
+            .map(|t| &t.source),
+        Some(toolchain::Source::Blocks { .. })
+    ) || bytes.is_empty()
+        || bytes.len() > 128 * 1024
+    {
+        return false;
+    }
+    let mut out = std::io::stdout().lock();
+    writeln!(
+        out,
+        r#"{{"op":"image","node":{node},"block":{block},"length":{}}}"#,
+        bytes.len()
+    )
+    .and_then(|_| out.flush())
+    .and_then(|_| std::io::stdin().lock().read_exact(bytes))
+    .is_ok()
 }
 
 #[op2]
@@ -95,6 +129,7 @@ deno_core::extension!(
         op_kernel,
         op_node_profile,
         op_node_image,
+        op_image_block,
         op_request,
         op_args,
         op_entropy,
@@ -152,15 +187,14 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     });
     if let Some(i) = args
         .iter()
-        .position(|arg| arg.starts_with("--node-toolchain="))
+        .position(|arg| arg.starts_with("--node-toolchain=") || arg.starts_with("--node-blocks="))
     {
         let flag = args.remove(i);
-        let dir = std::path::Path::new(&flag["--node-toolchain=".len()..]);
-        if !dir.is_absolute() || !args.iter().any(|arg| arg == "--tree") {
-            eprintln!("Node requires an absolute toolchain path and --tree");
+        if !args.iter().any(|arg| arg == "--tree") {
+            eprintln!("Node requires --tree");
             return Ok(ExitCode::from(2));
         }
-        match toolchain::load(dir) {
+        match toolchain::load(&flag) {
             Ok(images) => js.op_state().borrow_mut().put(images),
             Err(message) => {
                 eprintln!("{message}");

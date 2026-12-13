@@ -32,6 +32,8 @@ enum Engine {
         workspace_db: Option<PathBuf>,
         node_toolchain: Option<PathBuf>,
         #[serde(default)]
+        eager_node_images: bool,
+        #[serde(default)]
         wasm_baseline_only: bool,
         macos_isolation: Option<MacIsolation>,
         #[cfg(target_os = "linux")]
@@ -66,6 +68,8 @@ pub struct Config {
     image_digest: String,
     #[serde(skip)]
     cache: Option<ArtifactCache>,
+    #[serde(skip)]
+    images: Arc<crate::node_image::Cache>,
 }
 
 impl Config {
@@ -118,12 +122,16 @@ impl Config {
                 embedded_v8,
                 workspace_db,
                 node_toolchain,
+                eager_node_images,
                 macos_isolation,
                 #[cfg(target_os = "linux")]
                 linux_isolation,
                 ..
             } => {
                 absolute(embedded_v8)?;
+                if *eager_node_images && node_toolchain.is_none() {
+                    return Err("eager_node_images requires node_toolchain".into());
+                }
                 if let Some(dir) = node_toolchain {
                     if !dir.is_absolute()
                         || !dir.join("node").is_file()
@@ -196,16 +204,21 @@ impl Config {
             Engine::Embedded {
                 embedded_v8,
                 node_toolchain,
+                eager_node_images,
                 wasm_baseline_only,
                 macos_isolation,
                 #[cfg(target_os = "linux")]
                 linux_isolation,
                 ..
             } => {
-                // The executable contains the pinned manifest and verifies both
-                // external images before boot. Its install location can change.
                 if node_toolchain.is_some() {
-                    hash.update(b"node-toolchain-v1");
+                    if *eager_node_images {
+                        hash.update(b"node-toolchain-v1");
+                    } else {
+                        // The worker and child must agree on the exact manifest.
+                        hash.update(b"node-verified-blocks-v1");
+                        hash.update(Sha256::digest(crate::node_image::MANIFEST));
+                    }
                 }
                 if *wasm_baseline_only {
                     hash.update(b"wasm-baseline-only");
@@ -320,6 +333,9 @@ struct NodeTimings {
     command_ms: u32,
     workspace_requests: u32,
     tool_bytes_read: u64,
+    image_bytes: u64,
+    image_rpc_us: u64,
+    workspace_rpc_us: u64,
 }
 
 impl Shell {
@@ -335,9 +351,9 @@ impl Shell {
         &self,
         child: &mut std::process::Child,
         rss_limit: Option<u64>,
+        deadline: Instant,
         stop: &mut dyn FnMut() -> bool,
     ) -> std::result::Result<std::process::ExitStatus, GuestError> {
-        let deadline = Instant::now() + Duration::from_secs(30);
         let mut next_inspection = Instant::now();
         let interval = Duration::from_millis(if rss_limit.is_some() { 20 } else { 100 });
         loop {
@@ -380,10 +396,15 @@ impl Shell {
         #[cfg(target_os = "linux")]
         let mut group = None;
         let mut rss_limit = None;
+        let mut images = None;
+        let preparation = Instant::now();
+        let deadline = preparation + Duration::from_secs(30);
+        let expired = || self.shutdown.load(Ordering::Acquire) || Instant::now() >= deadline;
         let mut cmd = match &self.config.engine {
             Engine::Embedded {
                 embedded_v8,
                 node_toolchain,
+                eager_node_images,
                 wasm_baseline_only,
                 macos_isolation,
                 #[cfg(target_os = "linux")]
@@ -395,7 +416,15 @@ impl Shell {
                     if tree.is_none() {
                         return Err("node_toolchain requires a mounted workspace".into());
                     }
-                    cmd.arg(format!("--node-toolchain={}", dir.display()));
+                    if *eager_node_images {
+                        cmd.arg(format!("--node-toolchain={}", dir.display()));
+                    } else {
+                        let opened = self.config.images.open(dir, &expired);
+                        if expired() || stop() {
+                            return Err("guest stopped or timed out".into());
+                        }
+                        images = Some(opened.map_err(|_| "guest rejected workspace or command")?);
+                    }
                 }
                 #[cfg(target_os = "linux")]
                 if let Some(policy) = linux_isolation {
@@ -435,6 +464,14 @@ impl Shell {
         if tree.is_some() {
             cmd.arg("--tree");
         }
+        // Keep --tree first so an older runner reads just one request before
+        // rejecting the unknown flag, even while the reply pipe is open.
+        if images.is_some() {
+            cmd.arg(format!(
+                "--node-blocks={:x}",
+                Sha256::digest(crate::node_image::MANIFEST)
+            ));
+        }
         if self.config.disable_jit {
             cmd.arg("--no-jit");
         }
@@ -460,6 +497,10 @@ impl Shell {
                 });
             }
         }
+        if expired() {
+            return Err("guest stopped or timed out".into());
+        }
+        let indexed = images.as_ref().map_or(0, |i| i.indexed_bytes());
         let start = Instant::now();
         let mut child = cmd.spawn().map_err(|_| GuestError::Interrupted)?;
         let spawn = start.elapsed();
@@ -468,16 +509,16 @@ impl Shell {
         thread::scope(|scope| {
             let reader = scope.spawn(move || {
                 if let Some(tree) = tree {
-                    return crate::tree::serve(tree, stdin, stdout, &request);
+                    return crate::tree::serve(tree, stdin, stdout, &request, images);
                 }
                 stdin.write_all(&request)?;
                 drop(stdin);
                 let mut bytes = Vec::new();
                 stdout.take(MAX_WIRE + 1).read_to_end(&mut bytes)?;
-                Ok::<_, std::io::Error>(bytes)
+                Ok::<_, std::io::Error>((bytes, None))
             });
             let status = self
-                .supervise(&mut child, rss_limit, stop)
+                .supervise(&mut child, rss_limit, deadline, stop)
                 .inspect_err(|_| {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -498,7 +539,7 @@ impl Shell {
                 Some(2 | 3) => return Err("guest rejected workspace or command".into()),
                 _ => return Err(GuestError::Interrupted),
             }
-            let bytes = reader
+            let (bytes, first_workspace) = reader
                 .join()
                 .map_err(|_| "guest output failed")?
                 .map_err(|_| "guest output failed")?;
@@ -512,6 +553,10 @@ impl Shell {
             }
             if let Some(timings) = &result.timings {
                 let mut record = json!(timings);
+                record["indexedBytes"] = json!(indexed);
+                record["toWorkspaceUs"] =
+                    json!(first_workspace.map(|t| t.duration_since(preparation).as_micros()));
+                record["prepareUs"] = json!(start.duration_since(preparation).as_micros());
                 record["spawnUs"] = json!(spawn.as_micros());
                 record["supervisedMs"] = json!(start.elapsed().as_millis());
                 eprintln!("workspace guest {record}");
@@ -692,6 +737,7 @@ mod tests {
             json!({"tenants":[],"node":"/node","package_dir":"/dir","network":true}),
             json!({"tenants":[],"node":"/node","package_dir":"/dir","wasm_baseline_only":true}),
             json!({"tenants":[],"node":"/node","package_dir":"/dir","node_toolchain":"/tools"}),
+            json!({"tenants":[],"node":"/node","package_dir":"/dir","eager_node_images":true}),
         ] {
             assert!(serde_json::from_value::<Config>(config).is_err());
         }
@@ -710,6 +756,11 @@ mod tests {
         };
         assert_ne!(first, node("/tools"));
         assert_eq!(node("/tools"), node("/relocated"));
+        let eager: Config = serde_json::from_value(json!({
+            "tenants":["t"], "embedded_v8":path, "node_toolchain":"/tools", "eager_node_images":true
+        }))
+        .unwrap();
+        assert_ne!(node("/tools"), eager.fingerprint().unwrap());
         let baseline: Config = serde_json::from_value(json!({
             "tenants":["t"],"embedded_v8":path,"wasm_baseline_only":true
         }))
@@ -791,6 +842,7 @@ mod tests {
                 disable_jit: false,
                 image_digest: String::new(),
                 cache: None,
+                images: Default::default(),
             }
         };
         let a = tempfile::tempdir().unwrap();

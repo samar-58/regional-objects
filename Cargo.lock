@@ -1325,6 +1325,7 @@ dependencies = [
  "regional-store",
  "regional-workspace",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

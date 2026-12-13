@@ -1,5 +1,5 @@
-//! Trusted startup only. The worker fingerprints the executable, including
-//! this manifest. Never reopen an image or expose its host path to JavaScript.
+//! The worker and guest must agree on the manifest before boot. The eager
+//! profile remains available to older supervisors and as a measurement control.
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{fs::File, io::Read, path::Path};
@@ -8,6 +8,7 @@ pub const KERNEL: &[u8] =
     include_bytes!("../../../../guest-shell/node_modules/unkernel/dist/unkernel.wasm");
 pub const CORE: &str =
     include_str!("../../../../guest-shell/node_modules/unkernel/dist/_chunks/core.mjs");
+const MANIFEST: &str = include_str!("node-toolchain.json");
 
 #[derive(Deserialize)]
 struct Image {
@@ -25,9 +26,13 @@ struct Manifest {
 }
 
 pub struct Toolchain {
-    pub node: Vec<u8>,
-    pub debian: Vec<u8>,
+    pub source: Source,
     pub memory_mib: u32,
+}
+
+pub enum Source {
+    Eager { node: Vec<u8>, debian: Vec<u8> },
+    Blocks { node: u64, debian: u64 },
 }
 
 fn verify(bytes: &[u8], expected: &str) -> Result<(), &'static str> {
@@ -53,14 +58,32 @@ impl Image {
     }
 }
 
-pub fn load(directory: &Path) -> Result<Toolchain, &'static str> {
-    let manifest: Manifest = serde_json::from_str(include_str!("node-toolchain.json"))
-        .map_err(|_| "invalid bundled toolchain manifest")?;
+pub fn load(flag: &str) -> Result<Toolchain, &'static str> {
+    let manifest: Manifest =
+        serde_json::from_str(MANIFEST).map_err(|_| "invalid bundled toolchain manifest")?;
     verify(KERNEL, &manifest.kernel_sha256)?;
     verify(CORE.as_bytes(), &manifest.core_sha256)?;
+    let source = if let Some(pin) = flag.strip_prefix("--node-blocks=") {
+        verify(MANIFEST.as_bytes(), pin)?;
+        Source::Blocks {
+            node: manifest.node.size,
+            debian: manifest.debian.size,
+        }
+    } else {
+        let directory = Path::new(
+            flag.strip_prefix("--node-toolchain=")
+                .ok_or("invalid profile")?,
+        );
+        if !directory.is_absolute() {
+            return Err("Node requires an absolute toolchain path");
+        }
+        Source::Eager {
+            node: manifest.node.read(&directory.join("node"))?,
+            debian: manifest.debian.read(&directory.join("debian.erofs"))?,
+        }
+    };
     Ok(Toolchain {
-        node: manifest.node.read(&directory.join("node"))?,
-        debian: manifest.debian.read(&directory.join("debian.erofs"))?,
+        source,
         memory_mib: manifest.memory_mib,
     })
 }
@@ -68,6 +91,13 @@ pub fn load(directory: &Path) -> Result<Toolchain, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_mode_requires_the_same_manifest() {
+        assert!(load("--node-blocks=wrong").is_err());
+        let pin = format!("--node-blocks={:x}", Sha256::digest(MANIFEST));
+        assert!(matches!(load(&pin).unwrap().source, Source::Blocks { .. }));
+    }
 
     #[test]
     fn pinned_sdk_and_kernel_match_the_bundled_bytes() {

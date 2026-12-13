@@ -11,6 +11,7 @@ use std::{
     collections::BTreeMap,
     io::{BufRead, BufReader, Read, Write},
     path::Path,
+    time::Instant,
 };
 
 fn check_source(path: &Path, source: &Path) -> Result<()> {
@@ -189,20 +190,22 @@ fn invalid() -> std::io::Error {
     std::io::ErrorKind::InvalidData.into()
 }
 
-/// A child sees only a line-delimited exchange of filesystem operations and
-/// the final shell result. The supervisor can kill a stalled child at any time.
+/// Requests and the final result are line-delimited. Only an authorized Node
+/// child can request fixed-size binary image blocks, never a host path.
 pub(super) fn serve(
     tree: &mut Tree,
     mut input: impl Write,
     output: impl Read,
     request: &[u8],
-) -> std::io::Result<Vec<u8>> {
+    mut images: Option<crate::node_image::Images>,
+) -> std::io::Result<(Vec<u8>, Option<Instant>)> {
     input.write_all(request)?;
     input.write_all(b"\n")?;
     let mut output = BufReader::new(output);
     let mut budget = 256 * 1024 * 1024usize;
     let mut frame = Vec::new();
     let mut storage_failed = false;
+    let mut first_workspace = None;
     for _ in 0..200_000 {
         frame.clear();
         output
@@ -213,12 +216,23 @@ pub(super) fn serve(
             return Err(invalid());
         }
         let msg: Value = serde_json::from_slice(&frame)?;
+        if msg["op"] == "image" {
+            if frame.len() > 128 || msg.as_object().is_none_or(|m| m.len() != 4) {
+                return Err(invalid());
+            }
+            images
+                .as_mut()
+                .ok_or_else(invalid)?
+                .reply(&msg, &mut input)?;
+            continue;
+        }
         if msg.get("op").is_none() {
             if storage_failed || !output.fill_buf()?.is_empty() {
                 return Err(invalid());
             }
-            return Ok(frame);
+            return Ok((frame, first_workspace));
         }
+        first_workspace.get_or_insert_with(Instant::now);
         let reply = match tree.request(&frame) {
             Ok(value) => json!({"value":value}),
             // Return a normal errno so the child can finish the protocol. Even
@@ -245,6 +259,17 @@ pub(super) fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tree_only_guests_cannot_request_image_blocks_or_mask_the_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut tree = Tree::empty(Store::open(&temp.path().join("db"), "agent/acme/a").unwrap());
+        let output = b"{\"op\":\"image\",\"node\":true,\"block\":0,\"length\":131072}\n{}\n";
+        let mut input = Vec::new();
+        assert!(serve(&mut tree, &mut input, &output[..], b"{}", None).is_err());
+        assert_eq!(input, b"{}\n");
+    }
+
     #[test]
     fn native_changes_and_chunked_reads_see_edits_since_the_import() {
         use base64::Engine;
