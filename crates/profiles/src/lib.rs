@@ -61,6 +61,14 @@ pub struct Deployment {
 impl Profile {
     pub const ALL: [Self; 4] = [Self::Node, Self::Python, Self::Bun, Self::Chromium];
 
+    /// Leave room for staging within the 30-second supervisor deadline.
+    pub fn command_seconds(self) -> u32 {
+        match self {
+            Self::Chromium => 25,
+            _ => 20,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Node => "node",

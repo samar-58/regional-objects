@@ -67,7 +67,7 @@ impl Target {
             "profile": self.profile.or(self.bun_cache.as_ref().map(|_| Profile::Bun)),
             "install": install, "cache_mismatch": reason,
             "preview": preview, "worker_available": null,
-            "limits": {"command_bytes":4096, "log_bytes":4096, "timeout_seconds":20}
+            "limits": {"command_bytes":4096, "log_bytes":4096, "timeout_seconds":self.profile.map_or(20, Profile::command_seconds)}
         }))
     }
 

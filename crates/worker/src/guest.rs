@@ -254,6 +254,10 @@ impl Config {
                         hash.update(tool.deployment.mount.profile.name().as_bytes());
                         hash.update(b"-verified-blocks-v1");
                         hash.update(tool.deployment.digest);
+                        let seconds = tool.deployment.mount.profile.command_seconds();
+                        if seconds != 20 {
+                            hash.update(seconds.to_be_bytes());
+                        }
                     }
                 }
                 if *wasm_baseline_only {
@@ -503,6 +507,10 @@ impl Shell {
         // rejecting the unknown flag, even while the reply pipe is open.
         if let (Some(_), Some(tool)) = (&images, self.config.toolchain()) {
             cmd.arg(tool.deployment.block_flag());
+            let seconds = tool.deployment.mount.profile.command_seconds();
+            if seconds != 20 {
+                cmd.arg(format!("--timeout-ms={}", seconds * 1000));
+            }
         }
         if self.config.disable_jit {
             cmd.arg("--no-jit");
