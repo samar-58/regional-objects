@@ -1,4 +1,4 @@
-"""Focused reachability and failure tests for the offline copy."""
+"""Reachability and failure tests for inventory, offline compaction and restore."""
 from contextlib import closing
 import hashlib
 import json
@@ -6,9 +6,11 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
+from workspace_inventory import inventory
 from workspace_restore import restore_pair
-from workspace_snapshot import compact, export_pair, roots
+from workspace_snapshot import compact, export_pair, mark, roots, scan_heads
 
 A, B = "agent/t/a", "agent/t/b"
 
@@ -21,7 +23,9 @@ class SnapshotTest(unittest.TestCase):
             CREATE TABLE workspace_artifacts(scope, digest, body, PRIMARY KEY(scope,digest));
             CREATE TABLE workspace_links(scope, digest, owner, PRIMARY KEY(scope,digest));
             CREATE TABLE workspace_usage(scope, bytes, objects);
-            CREATE TABLE workspace_uploads(scope, expires);
+            CREATE TABLE workspace_uploads(scope, id, spec, expires, PRIMARY KEY(scope,id));
+            CREATE TABLE workspace_parts(scope, id, offset, data, PRIMARY KEY(scope,id,offset),
+                FOREIGN KEY(scope,id) REFERENCES workspace_uploads(scope,id) ON DELETE CASCADE);
         """)
 
     def put(self, scope, kind, data):
@@ -69,29 +73,148 @@ class SnapshotTest(unittest.TestCase):
                 inspect(10)
         obj.close()
 
-    def backup(self):
+    def pair(self, heads):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         work = Path(temp.name)
         owner, artifacts = work / "owner", work / "artifacts"
-        root = self.put(A, "dir", b"{}")
         self.db.commit()
         with closing(sqlite3.connect(artifacts)) as db:
             self.db.backup(db)
-        with closing(sqlite3.connect(":memory:")) as obj, closing(sqlite3.connect(owner)) as db:
-            obj.executescript("""
-                CREATE TABLE rt_meta(id,format,key,revision);
-                INSERT INTO rt_meta VALUES (1,1,'agent/t/a',1);
-                CREATE TABLE regional_agent(id,version,body);
-            """)
-            state = {"runs": [], "workspace": {"digest": root}, "versions": {"recent": [], "checkpoints": {}}}
-            obj.execute("INSERT INTO regional_agent VALUES(1,10,?)", (json.dumps(state),))
+        with closing(sqlite3.connect(owner)) as db:
             db.execute("CREATE TABLE heads(key,epoch,rev,snapshot,due)")
-            db.execute("INSERT INTO heads VALUES(?,1,1,?,NULL)", (A, obj.serialize()))
+            for key, version, state in heads:
+                with closing(sqlite3.connect(":memory:")) as obj:
+                    obj.executescript("""
+                        CREATE TABLE rt_meta(id,format,key,revision);
+                        CREATE TABLE regional_agent(id,version,body);
+                    """)
+                    obj.execute("INSERT INTO rt_meta VALUES (1,1,?,1)", (key,))
+                    obj.execute("INSERT INTO regional_agent VALUES(1,?,?)", (version, json.dumps(state)))
+                    db.execute("INSERT INTO heads VALUES(?,1,1,?,NULL)", (key, obj.serialize()))
             db.commit()
+        return owner, artifacts
+
+    def backup(self):
+        root = self.put(A, "dir", b"{}")
+        state = {"runs": [], "workspace": {"digest": root}, "versions": {"recent": [], "checkpoints": {}}}
+        owner, artifacts = self.pair([(A, 10, state)])
+        work = owner.parent
         backup = work / "backup"
         export_pair(owner, artifacts, backup)
         return backup, work / "restored"
+
+    def test_inventory_matches_compaction_without_changing_sources(self):
+        # Five distinct roots. The same physical blob is reached from every pin.
+        blob = self.put(A, "file", b"shared")
+        pins = [self.put(A, "dir", json.dumps({key: {"kind": "file", "id": blob}}).encode())
+                for key in "abcde"]
+        state = {"runs": [], "workspace": {"digest": pins[0]}, "versions": {
+            "recent": [pins[1]], "origin": {"digest": pins[2]},
+            "checkpoints": {"saved": {"digest": pins[3], "origin": {"digest": pins[4]}}}}}
+        stale = self.put(A, "file", b"unused")
+        self.put("layer/t", "file", b"unused")
+        self.put(B, "file", b"old")
+        old = self.put(B, "dir", b"{}")
+        self.db.execute("INSERT INTO workspace_links VALUES (?,?,?)", (A, old, B))
+        self.db.executemany("INSERT INTO workspace_uploads VALUES(?,?,'{}',unixepoch()+?)",
+                            [(A, "empty", 3600), (A, "data", 3600), (A, "expired", -1)])
+        self.db.executemany("INSERT INTO workspace_parts VALUES(?,?,?,?)",
+                            [(A, "data", 0, b"abc"), (A, "data", 3, b"de"), (A, "expired", 0, b"x")])
+        args = self.pair([(A, 10, state), (B, 9, {"runs": [], "workspace": {"digest": old}})])
+        before = [p.read_bytes() for p in args]
+        report = inventory(*args)
+        self.assertEqual([p.read_bytes() for p in args], before)
+        self.assertFalse(report["liveDeletionAllowed"])
+        self.assertEqual(report["rootPins"], 6)
+        self.assertEqual(report["retained"]["artifacts"], 9)
+        self.assertEqual(report["unreferenced"], {"artifacts": 1, "bytes": 6, "links": 1})
+        self.assertEqual(report["uploads"], {
+            "pending": {"sessions": 2, "parts": 2, "bytes": 5},
+            "expired": {"sessions": 1, "parts": 1, "bytes": 1}})
+        backup = args[0].parent / "copy"
+        self.assertEqual(export_pair(*args, backup)["removedArtifacts"], 1)
+        copied = inventory(backup / "authority.sqlite", backup / "artifacts.sqlite")
+        self.assertEqual(copied["retained"], report["retained"])
+        self.assertEqual(copied["uploads"]["pending"], report["uploads"]["pending"])
+        self.assertFalse(any(copied["uploads"]["expired"].values()))
+        self.assertFalse(any(copied["unreferenced"].values()))
+        with closing(sqlite3.connect(backup / "artifacts.sqlite")) as db:
+            self.assertEqual(db.execute("SELECT scope FROM workspace_artifacts WHERE digest=?",
+                                        (stale,)).fetchall(), [("layer/t",)])
+
+    def test_active_run_can_be_counted_but_never_compacted(self):
+        head = self.put(A, "dir", b"{}")
+        self.put(A, "file", b"staged")
+        state = {"runs": [{"status": "active"}], "workspace": {"digest": head},
+                 "versions": {"recent": [], "checkpoints": {}}}
+        args = self.pair([(A, 10, state)])
+        report = inventory(*args)
+        self.assertEqual(report["activeAgents"], 1)
+        self.assertEqual(report["unreferenced"]["artifacts"], 1)
+        self.assertFalse(report["liveDeletionAllowed"])
+        target = args[0].parent / "backup"
+        with self.assertRaisesRegex(ValueError, "active run"):
+            export_pair(*args, target)
+        self.assertFalse(target.exists())
+
+    def test_unpublished_fork_can_become_the_only_reference(self):
+        # The source has rolled past the selected root. The destination has
+        # staged its link but has not yet published the fork.
+        shared = self.put(A, "dir", b"{}")
+        current = self.put(A, "dir", b'{"link":{"kind":"symlink","id":"x"}}')
+        empty = self.put(B, "dir", b'{"link":{"kind":"symlink","id":"y"}}')
+        self.db.execute("INSERT INTO workspace_links VALUES (?,?,?)", (B, shared, A))
+
+        def state(digest):
+            return {"runs": [], "workspace": {"digest": digest}, "versions": {"recent": [], "checkpoints": {}}}
+
+        before = inventory(*self.pair([(A, 10, state(current)), (B, 10, state(empty))]))
+        self.assertEqual(before["unreferenced"], {"artifacts": 1, "bytes": 2, "links": 1})
+        self.assertFalse(before["liveDeletionAllowed"])
+        fork = state(shared)
+        fork["versions"]["recent"].append(empty)
+        after = inventory(*self.pair([(A, 10, state(current)), (B, 10, fork)]))
+        self.assertFalse(any(after["unreferenced"].values()))
+        self.assertEqual(after["retained"]["links"], 1)
+
+    def test_legacy_links_pin_a_later_legacy_scope_once(self):
+        first = self.put(A, "dir", b"{}")
+        second = self.put(B, "dir", b"{}")
+        linked = self.put(B, "file", b"legacy")
+        self.db.execute("INSERT INTO workspace_links VALUES (?,?,?)", (A, linked, B))
+        args = self.pair([(key, 9, {"runs": [], "workspace": {"digest": root}})
+                          for key, root in [(A, first), (B, second)]])
+        self.assertEqual(inventory(*args)["retained"], {"artifacts": 3, "bytes": 10, "links": 1})
+        self.assertEqual(export_pair(*args, args[0].parent / "copy")["removedArtifacts"], 0)
+
+    def test_inventory_rejects_wal_authority_change_and_pins_artifact_view(self):
+        backup, _ = self.backup()
+        owner, data = backup / "authority.sqlite", backup / "artifacts.sqlite"
+        with closing(sqlite3.connect(owner)) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+
+            def change_head(reader):
+                result = scan_heads(reader)
+                writer.execute("UPDATE heads SET epoch=epoch+1")
+                writer.commit()
+                return result
+
+            with patch("workspace_inventory.scan_heads", change_head), self.assertRaisesRegex(
+                    ValueError, "authority changed"):
+                inventory(owner, data)
+        with closing(sqlite3.connect(data)) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+
+            def stage(reader, agents):
+                mark(reader, agents)
+                self.assertTrue(reader.in_transaction)
+                writer.execute("INSERT INTO workspace_artifacts VALUES(?, 'new', x'00')", (A,))
+                writer.commit()
+
+            with patch("workspace_inventory.mark", stage):
+                self.assertEqual(inventory(owner, data)["unreferenced"]["artifacts"], 0)
+            self.assertEqual(inventory(owner, data)["unreferenced"]["artifacts"], 1)
 
     def test_restore_copies_a_verified_pair_and_never_replaces_a_directory(self):
         backup, target = self.backup()

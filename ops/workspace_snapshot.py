@@ -17,9 +17,10 @@ def check(condition, message):
         raise ValueError(message)
 
 
-def roots(owner):
-    """Read only supported idle agent snapshots. Keep all pre-versioned history."""
+def scan_heads(owner):
+    """Read retained roots and record active agents without assuming a writer fence."""
     result = {}
+    active = set()
     for key, rev, image in owner.execute(
             "SELECT key,rev,snapshot FROM heads WHERE key GLOB 'agent/*' AND rev>0"):
         with closing(sqlite3.connect(":memory:")) as obj:
@@ -31,7 +32,8 @@ def roots(owner):
             check(row and 1 <= row[0] <= 10, f"unsupported object version for {key}")
             version, raw = row
             state = json.loads(raw)
-            check(not any(r["status"] == "active" for r in state["runs"]), f"active run for {key}")
+            if any(r["status"] == "active" for r in state["runs"]):
+                active.add(key)
             if version < 9:
                 check(not state.get("workspace"), "invalid inline workspace")
                 continue
@@ -46,23 +48,31 @@ def roots(owner):
                         pins.add(record["origin"]["digest"])
             result[key] = (version, pins)
     check(result, "no tree-backed agents")
+    return result, active
+
+
+def roots(owner):
+    """Snapshots and restores require all agents to be idle."""
+    result, active = scan_heads(owner)
+    if active:
+        raise ValueError(f"active run for {min(active)}")
     return result
 
 
 def mark(db, agents):
     # Resolve the exact physical location in the same order as Store::get.
     # A fork can be the only remaining reference into another object's history.
-    db.executescript("""
-        CREATE TEMP TABLE live(scope TEXT, digest TEXT, PRIMARY KEY(scope,digest)) WITHOUT ROWID;
-        CREATE TEMP TABLE links(scope TEXT, digest TEXT, PRIMARY KEY(scope,digest)) WITHOUT ROWID;
-    """)
+    # executescript would commit the inventory's pinned SQLite read transaction.
+    for table in ("live", "links"):
+        db.execute(f"""CREATE TEMP TABLE {table}(
+            scope TEXT, digest TEXT, PRIMARY KEY(scope,digest)) WITHOUT ROWID""")
     for (scope,) in db.execute("""SELECT scope FROM workspace_artifacts
                                   UNION SELECT scope FROM workspace_links
                                   UNION SELECT scope FROM workspace_uploads"""):
         check(scope.startswith("layer/") or scope in agents, f"unmatched artifact scope {scope}")
         if scope.startswith("layer/") or agents[scope][0] == 9:
             for target, source in [("live", "workspace_artifacts"), ("links", "workspace_links")]:
-                db.execute(f"INSERT INTO {target} SELECT scope,digest FROM {source} WHERE scope=?", (scope,))
+                db.execute(f"INSERT OR IGNORE INTO {target} SELECT scope,digest FROM {source} WHERE scope=?", (scope,))
             db.execute("""INSERT OR IGNORE INTO live SELECT owner,digest
                           FROM workspace_links WHERE scope=?""", (scope,))
     for scope, (_, pins) in agents.items():
