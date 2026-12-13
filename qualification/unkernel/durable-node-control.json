@@ -1,0 +1,131 @@
+{
+  "hostNode": "v25.9.0",
+  "hostPlatform": "Darwin",
+  "nativeTestMs": [
+    253.4,
+    147.9,
+    151.1
+  ],
+  "guests": {
+    "0.3.0-261130-3ef745b": {
+      "memoryMiB": 192,
+      "tools": "lazy",
+      "setup": "prepared",
+      "jit": true,
+      "single": false,
+      "sourceSha256": "f6d0f0029ac10dd039d18820b24843b800191cbfd10bf5ff4c755cb0d19b546d",
+      "stages": {
+        "prepareMounts": {
+          "wallMs": 5,
+          "cpuMs": 5,
+          "rssMiB": 76
+        },
+        "coldBoot": {
+          "wallMs": 324,
+          "cpuMs": 697,
+          "rssMiB": 217
+        },
+        "installedLookup": {
+          "wallMs": 1499,
+          "cpuMs": 2621,
+          "rssMiB": 270
+        },
+        "before": {
+          "wallMs": 1779,
+          "cpuMs": 2377,
+          "rssMiB": 281,
+          "passed": 6
+        },
+        "cleanBoot": {
+          "wallMs": 173,
+          "cpuMs": 324,
+          "rssMiB": 320
+        },
+        "capture": {
+          "wallMs": 9,
+          "cpuMs": 18,
+          "rssMiB": 348
+        },
+        "brokenRestore": {
+          "wallMs": 24,
+          "cpuMs": 45,
+          "rssMiB": 401
+        },
+        "brokenLookup": {
+          "wallMs": 1423,
+          "cpuMs": 2643,
+          "rssMiB": 427
+        },
+        "broken": {
+          "wallMs": 1843,
+          "cpuMs": 2499,
+          "rssMiB": 441,
+          "passed": 5
+        },
+        "interrupt": {
+          "wallMs": 56,
+          "cpuMs": 6,
+          "rssMiB": 442
+        },
+        "fixedRestore": {
+          "wallMs": 24,
+          "cpuMs": 30,
+          "rssMiB": 465
+        },
+        "fixedLookup": {
+          "wallMs": 1398,
+          "cpuMs": 2546,
+          "rssMiB": 515
+        },
+        "fixed": {
+          "wallMs": 1750,
+          "cpuMs": 2305,
+          "rssMiB": 511,
+          "passed": 6
+        }
+      },
+      "guestNode": "v25.9.0",
+      "installedWork": {
+        "requests": 60,
+        "errors": 3,
+        "bytesRead": 10382,
+        "bytesWritten": 6628
+      },
+      "installedTools": {
+        "requests": 593,
+        "errors": 5,
+        "bytesRead": 41271296,
+        "bytesWritten": 0
+      },
+      "compiledBlocks": 371,
+      "firstGuestMs": 3731,
+      "firstPeakRssMiB": 311,
+      "snapshotBytes": 25496701,
+      "brokenWork": {
+        "requests": 64,
+        "errors": 3,
+        "bytesRead": 10382,
+        "bytesWritten": 6640
+      },
+      "brokenTools": {
+        "requests": 586,
+        "errors": 7,
+        "bytesRead": 41246720,
+        "bytesWritten": 0
+      },
+      "fixedWork": {
+        "requests": 36,
+        "errors": 2,
+        "bytesRead": 10382,
+        "bytesWritten": 0
+      },
+      "fixedTools": {
+        "requests": 583,
+        "errors": 6,
+        "bytesRead": 41226240,
+        "bytesWritten": 0
+      },
+      "peakRssMiB": 531
+    }
+  }
+}

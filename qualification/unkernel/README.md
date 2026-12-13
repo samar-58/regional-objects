@@ -4,6 +4,8 @@ Local investigation, 12 December 2026. **Use a verified dependency tree and load
 
 ## Execution engine
 
+**13 December update.** The [durable Node drill](durable-node.md) now runs the offline project on the actual embedded worker and the mounted workspace. The earlier SDK experiments below provide controls.
+
 The [Rust/V8 host](embedded/README.md) runs the pinned BusyBox guest without a Node installation on the worker. It uses the shared shell contract. The [Wasmtime probe](wasmtime_probe.py) runs the same kernel to its first Linux task switch. The separate Debian project and memory experiments below use Node as their host.
 
 ## Cold project recovery
@@ -24,7 +26,7 @@ python3 -B qualification/unkernel/tree.py --offline
 python3 -B qualification/unkernel/tree.py --offline --backend log
 ```
 
-This fixture assumes a trusted single writer, local temporary storage, a fixed file set and at most one directory level. The inline pointer belongs only to this test object. Ordinary file tools could overwrite it. The production worker still uses inline files. A native implementation needs a protected root field, tenant authorization, bounded lazy reads and staged writes, backup pins and safe reclamation.
+This fixture assumes a trusted single writer, local temporary storage, a fixed file set and at most one directory level. The inline pointer belongs only to this test object. Ordinary file tools could overwrite it. The [mounted workspace](../../crates/worker/README.md#durable-workspaces) stores its root separately and stages changes through the worker.
 
 ## Host memory per guest
 

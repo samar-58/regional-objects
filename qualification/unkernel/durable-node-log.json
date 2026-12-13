@@ -1,0 +1,777 @@
+{
+  "backend": "log",
+  "calls": [
+    {
+      "run": "before",
+      "project": "demo",
+      "coldWorker": true,
+      "exit": 0,
+      "attempt": 1,
+      "root": {
+        "digest": "d45291bd95679457ab26850166fd726ce7a82c80ea2bcda8d2d0460d052645e3",
+        "generation": 1
+      },
+      "diff": [],
+      "wallMs": 3821,
+      "admissionMs": 1,
+      "peak": {
+        "guests": 1,
+        "workerRssMiB": 17.2,
+        "largestGuestRssMiB": 492.95,
+        "totalRssMiB": 510.12,
+        "totalFootprintMiB": 453.97
+      },
+      "queueMs": 525,
+      "claimMs": 2,
+      "executionMs": 3266,
+      "publishMs": 12,
+      "passed": 6,
+      "guest": {
+        "bootMs": 24,
+        "commandMs": 2500,
+        "compileMs": 12,
+        "firstWorkspaceMs": 296,
+        "spawnUs": 1657,
+        "startupMs": 684,
+        "supervisedMs": 3260,
+        "toolBytesRead": 40220534,
+        "workspaceRequests": 20
+      },
+      "staging": {
+        "blobs_read": 2,
+        "bytes_read": 9922,
+        "bytes_stored": 0,
+        "cache_hits": 0,
+        "manifests_read": 3,
+        "new_objects": 0
+      }
+    },
+    {
+      "run": "lookup",
+      "project": "demo",
+      "coldWorker": false,
+      "exit": 0,
+      "attempt": 1,
+      "root": {
+        "digest": "d45291bd95679457ab26850166fd726ce7a82c80ea2bcda8d2d0460d052645e3",
+        "generation": 2
+      },
+      "diff": [],
+      "wallMs": 3013,
+      "admissionMs": 5,
+      "peak": {
+        "guests": 1,
+        "workerRssMiB": 17.39,
+        "largestGuestRssMiB": 496.53,
+        "totalRssMiB": 513.92,
+        "totalFootprintMiB": 461.94
+      },
+      "queueMs": 263,
+      "claimMs": 6,
+      "executionMs": 2704,
+      "publishMs": 3,
+      "guest": {
+        "bootMs": 52,
+        "commandMs": 1859,
+        "compileMs": 19,
+        "firstWorkspaceMs": 358,
+        "spawnUs": 16251,
+        "startupMs": 698,
+        "supervisedMs": 2697,
+        "toolBytesRead": 40276923,
+        "workspaceRequests": 59
+      },
+      "staging": {
+        "blobs_read": 5,
+        "bytes_read": 1668743,
+        "bytes_stored": 0,
+        "cache_hits": 1,
+        "manifests_read": 5,
+        "new_objects": 0
+      }
+    },
+    {
+      "run": "edit",
+      "project": "demo",
+      "coldWorker": false,
+      "exit": 0,
+      "attempt": 1,
+      "root": {
+        "digest": "ac93e90fe30f117b5b5ca72b6e44682bd3d2bccc5423f37b966129f89b3046cf",
+        "generation": 3
+      },
+      "diff": [
+        {
+          "executable": false,
+          "path": "src/protocol.mjs",
+          "size": 6628,
+          "status": "modified"
+        }
+      ],
+      "wallMs": 1358,
+      "admissionMs": 2,
+      "peak": {
+        "guests": 1,
+        "workerRssMiB": 18.17,
+        "largestGuestRssMiB": 403.89,
+        "totalRssMiB": 421.31,
+        "totalFootprintMiB": 368.32
+      },
+      "queueMs": 310,
+      "claimMs": 3,
+      "executionMs": 1008,
+      "publishMs": 2,
+      "guest": {
+        "bootMs": 26,
+        "commandMs": 274,
+        "compileMs": 13,
+        "firstWorkspaceMs": 293,
+        "spawnUs": 1551,
+        "startupMs": 673,
+        "supervisedMs": 1001,
+        "toolBytesRead": 0,
+        "workspaceRequests": 28
+      },
+      "staging": {
+        "blobs_read": 1,
+        "bytes_read": 6628,
+        "bytes_stored": 7363,
+        "cache_hits": 3,
+        "manifests_read": 2,
+        "new_objects": 3
+      }
+    },
+    {
+      "run": "broken",
+      "project": "demo",
+      "coldWorker": false,
+      "exit": 1,
+      "attempt": 1,
+      "root": {
+        "digest": "ac93e90fe30f117b5b5ca72b6e44682bd3d2bccc5423f37b966129f89b3046cf",
+        "generation": 4
+      },
+      "diff": [],
+      "wallMs": 3976,
+      "admissionMs": 2,
+      "peak": {
+        "guests": 1,
+        "workerRssMiB": 18.25,
+        "largestGuestRssMiB": 502.66,
+        "totalRssMiB": 520.91,
+        "totalFootprintMiB": 467.96
+      },
+      "queueMs": 480,
+      "claimMs": 5,
+      "executionMs": 3408,
+      "publishMs": 3,
+      "passed": 5,
+      "guest": {
+        "bootMs": 23,
+        "commandMs": 2666,
+        "compileMs": 12,
+        "firstWorkspaceMs": 292,
+        "spawnUs": 1582,
+        "startupMs": 672,
+        "supervisedMs": 3403,
+        "toolBytesRead": 40241014,
+        "workspaceRequests": 20
+      },
+      "staging": {
+        "blobs_read": 2,
+        "bytes_read": 9922,
+        "bytes_stored": 0,
+        "cache_hits": 2,
+        "manifests_read": 3,
+        "new_objects": 0
+      }
+    },
+    {
+      "run": "repair",
+      "project": "demo",
+      "coldWorker": false,
+      "exit": 0,
+      "attempt": 1,
+      "root": {
+        "digest": "d45291bd95679457ab26850166fd726ce7a82c80ea2bcda8d2d0460d052645e3",
+        "generation": 5
+      },
+      "diff": [
+        {
+          "executable": false,
+          "path": "src/protocol.mjs",
+          "size": 6628,
+          "status": "modified"
+        }
+      ],
+      "wallMs": 1118,
+      "admissionMs": 3,
+      "peak": {
+        "guests": 1,
+        "workerRssMiB": 18.34,
+        "largestGuestRssMiB": 392.72,
+        "totalRssMiB": 411.06,
+        "totalFootprintMiB": 357.91
+      },
+      "queueMs": 47,
+      "claimMs": 3,
+      "executionMs": 1015,
+      "publishMs": 2,
+      "guest": {
+        "bootMs": 24,
+        "commandMs": 274,
+        "compileMs": 11,
+        "firstWorkspaceMs": 290,
+        "spawnUs": 3289,
+        "startupMs": 661,
+        "supervisedMs": 1008,
+        "toolBytesRead": 0,
+        "workspaceRequests": 28
+      },
+      "staging": {
+        "blobs_read": 1,
+        "bytes_read": 6628,
+        "bytes_stored": 0,
+        "cache_hits": 3,
+        "manifests_read": 2,
+        "new_objects": 0
+      }
+    },
+    {
+      "run": "fixed",
+      "project": "demo",
+      "coldWorker": false,
+      "exit": 0,
+      "attempt": 1,
+      "root": {
+        "digest": "d45291bd95679457ab26850166fd726ce7a82c80ea2bcda8d2d0460d052645e3",
+        "generation": 6
+      },
+      "diff": [],
+      "wallMs": 3719,
+      "admissionMs": 2,
+      "peak": {
+        "guests": 1,
+        "workerRssMiB": 18.55,
+        "largestGuestRssMiB": 502.56,
+        "totalRssMiB": 521.11,
+        "totalFootprintMiB": 468.21
+      },
+      "queueMs": 459,
+      "claimMs": 4,
+      "executionMs": 3212,
+      "publishMs": 2,
+      "passed": 6,
+      "guest": {
+        "bootMs": 24,
+        "commandMs": 2461,
+        "compileMs": 11,
+        "firstWorkspaceMs": 275,
+        "spawnUs": 6255,
+        "startupMs": 670,
+        "supervisedMs": 3205,
+        "toolBytesRead": 40220534,
+        "workspaceRequests": 20
+      },
+      "staging": {
+        "blobs_read": 2,
+        "bytes_read": 9922,
+        "bytes_stored": 0,
+        "cache_hits": 5,
+        "manifests_read": 3,
+        "new_objects": 0
+      }
+    },
+    {
+      "run": "warm",
+      "project": "demo",
+      "coldWorker": false,
+      "exit": 0,
+      "attempt": 1,
+      "root": {
+        "digest": "d45291bd95679457ab26850166fd726ce7a82c80ea2bcda8d2d0460d052645e3",
+        "generation": 7
+      },
+      "diff": [],
+      "wallMs": 3671,
+      "admissionMs": 2,
+      "peak": {
+        "guests": 1,
+        "workerRssMiB": 18.58,
+        "largestGuestRssMiB": 507.58,
+        "totalRssMiB": 526.16,
+        "totalFootprintMiB": 473.24
+      },
+      "queueMs": 300,
+      "claimMs": 5,
+      "executionMs": 3341,
+      "publishMs": 5,
+      "passed": 6,
+      "guest": {
+        "bootMs": 23,
+        "commandMs": 2584,
+        "compileMs": 11,
+        "firstWorkspaceMs": 291,
+        "spawnUs": 5906,
+        "startupMs": 664,
+        "supervisedMs": 3333,
+        "toolBytesRead": 40220534,
+        "workspaceRequests": 20
+      },
+      "staging": {
+        "blobs_read": 2,
+        "bytes_read": 9922,
+        "bytes_stored": 0,
+        "cache_hits": 5,
+        "manifests_read": 3,
+        "new_objects": 0
+      }
+    },
+    {
+      "run": "build",
+      "project": "peer",
+      "coldWorker": false,
+      "exit": 0,
+      "attempt": 1,
+      "root": {
+        "digest": "b2775fbe4ea8d29326ce8175119b9e38f80f9346878811d0f4139f69f0192af2",
+        "generation": 1
+      },
+      "diff": [
+        {
+          "executable": false,
+          "path": "dist/version.txt",
+          "size": 30,
+          "status": "added"
+        }
+      ],
+      "wallMs": 2819,
+      "admissionMs": 1,
+      "peak": {
+        "guests": 1,
+        "workerRssMiB": 19.03,
+        "largestGuestRssMiB": 500.08,
+        "totalRssMiB": 518.92,
+        "totalFootprintMiB": 464.65
+      },
+      "queueMs": 190,
+      "claimMs": 3,
+      "executionMs": 2557,
+      "publishMs": 2,
+      "guest": {
+        "bootMs": 24,
+        "commandMs": 1799,
+        "compileMs": 11,
+        "firstWorkspaceMs": 294,
+        "spawnUs": 3221,
+        "startupMs": 674,
+        "supervisedMs": 2548,
+        "toolBytesRead": 40002491,
+        "workspaceRequests": 74
+      },
+      "staging": {
+        "blobs_read": 5,
+        "bytes_read": 1668712,
+        "bytes_stored": 515,
+        "cache_hits": 16,
+        "manifests_read": 5,
+        "new_objects": 3
+      }
+    },
+    {
+      "run": "restart",
+      "project": "demo",
+      "coldWorker": true,
+      "exit": 0,
+      "attempt": 1,
+      "root": {
+        "digest": "d45291bd95679457ab26850166fd726ce7a82c80ea2bcda8d2d0460d052645e3",
+        "generation": 8
+      },
+      "diff": [],
+      "wallMs": 3751,
+      "admissionMs": 2,
+      "peak": {
+        "guests": 1,
+        "workerRssMiB": 17.41,
+        "largestGuestRssMiB": 492.34,
+        "totalRssMiB": 509.75,
+        "totalFootprintMiB": 453.41
+      },
+      "queueMs": 516,
+      "claimMs": 2,
+      "executionMs": 3199,
+      "publishMs": 2,
+      "passed": 6,
+      "guest": {
+        "bootMs": 24,
+        "commandMs": 2490,
+        "compileMs": 11,
+        "firstWorkspaceMs": 285,
+        "spawnUs": 1579,
+        "startupMs": 648,
+        "supervisedMs": 3193,
+        "toolBytesRead": 40220534,
+        "workspaceRequests": 20
+      },
+      "staging": {
+        "blobs_read": 2,
+        "bytes_read": 9922,
+        "bytes_stored": 0,
+        "cache_hits": 0,
+        "manifests_read": 3,
+        "new_objects": 0
+      }
+    },
+    {
+      "run": "rebuild",
+      "project": "peer",
+      "coldWorker": false,
+      "exit": 0,
+      "attempt": 1,
+      "root": {
+        "digest": "b2775fbe4ea8d29326ce8175119b9e38f80f9346878811d0f4139f69f0192af2",
+        "generation": 2
+      },
+      "diff": [],
+      "wallMs": 2970,
+      "admissionMs": 2,
+      "peak": {
+        "guests": 1,
+        "workerRssMiB": 21.34,
+        "largestGuestRssMiB": 503.52,
+        "totalRssMiB": 524.84,
+        "totalFootprintMiB": 469.15
+      },
+      "queueMs": 310,
+      "claimMs": 4,
+      "executionMs": 2575,
+      "publishMs": 2,
+      "guest": {
+        "bootMs": 24,
+        "commandMs": 1810,
+        "compileMs": 11,
+        "firstWorkspaceMs": 294,
+        "spawnUs": 6732,
+        "startupMs": 677,
+        "supervisedMs": 2567,
+        "toolBytesRead": 40002491,
+        "workspaceRequests": 72
+      },
+      "staging": {
+        "blobs_read": 5,
+        "bytes_read": 1668712,
+        "bytes_stored": 0,
+        "cache_hits": 0,
+        "manifests_read": 6,
+        "new_objects": 0
+      }
+    },
+    {
+      "run": "private",
+      "project": "demo",
+      "coldWorker": false,
+      "exit": 0,
+      "attempt": 1,
+      "root": {
+        "digest": "9e7d83b8c765135d96ed174d3e0797bde1e8b2b6724a61f27ecda6eb8c9532e0",
+        "generation": 9
+      },
+      "diff": [
+        {
+          "executable": false,
+          "path": "node_modules/unkernel/package.json",
+          "size": 7,
+          "status": "modified"
+        }
+      ],
+      "wallMs": 1444,
+      "admissionMs": 3,
+      "peak": {
+        "guests": 1,
+        "workerRssMiB": 22.58,
+        "largestGuestRssMiB": 384.61,
+        "totalRssMiB": 406.08,
+        "totalFootprintMiB": 349.5
+      },
+      "queueMs": 376,
+      "claimMs": 5,
+      "executionMs": 994,
+      "publishMs": 2,
+      "guest": {
+        "bootMs": 24,
+        "commandMs": 259,
+        "compileMs": 11,
+        "firstWorkspaceMs": 286,
+        "spawnUs": 5204,
+        "startupMs": 659,
+        "supervisedMs": 984,
+        "toolBytesRead": 0,
+        "workspaceRequests": 14
+      },
+      "staging": {
+        "blobs_read": 0,
+        "bytes_read": 0,
+        "bytes_stored": 1473,
+        "cache_hits": 3,
+        "manifests_read": 3,
+        "new_objects": 4
+      }
+    },
+    {
+      "run": "peer",
+      "project": "peer",
+      "coldWorker": false,
+      "exit": 0,
+      "attempt": 1,
+      "root": {
+        "digest": "b2775fbe4ea8d29326ce8175119b9e38f80f9346878811d0f4139f69f0192af2",
+        "generation": 3
+      },
+      "diff": [],
+      "wallMs": 3059,
+      "admissionMs": 2,
+      "peak": {
+        "guests": 1,
+        "workerRssMiB": 22.64,
+        "largestGuestRssMiB": 493.94,
+        "totalRssMiB": 516.58,
+        "totalFootprintMiB": 460.83
+      },
+      "queueMs": 460,
+      "claimMs": 4,
+      "executionMs": 2539,
+      "publishMs": 2,
+      "guest": {
+        "bootMs": 24,
+        "commandMs": 1783,
+        "compileMs": 11,
+        "firstWorkspaceMs": 288,
+        "spawnUs": 7713,
+        "startupMs": 673,
+        "supervisedMs": 2531,
+        "toolBytesRead": 40002491,
+        "workspaceRequests": 72
+      },
+      "staging": {
+        "blobs_read": 5,
+        "bytes_read": 1668712,
+        "bytes_stored": 0,
+        "cache_hits": 19,
+        "manifests_read": 6,
+        "new_objects": 0
+      }
+    },
+    {
+      "run": "corrupt",
+      "project": "demo",
+      "coldWorker": true,
+      "exit": 125,
+      "attempt": 1,
+      "root": {
+        "digest": "9e7d83b8c765135d96ed174d3e0797bde1e8b2b6724a61f27ecda6eb8c9532e0",
+        "generation": 10
+      },
+      "diff": [],
+      "wallMs": 1553,
+      "admissionMs": 4,
+      "peak": {
+        "guests": 1,
+        "workerRssMiB": 17.28,
+        "largestGuestRssMiB": 388.5,
+        "totalRssMiB": 405.7,
+        "totalFootprintMiB": 349.25
+      },
+      "queueMs": 537,
+      "claimMs": 2,
+      "executionMs": 969,
+      "publishMs": 2,
+      "guest": {
+        "bootMs": 24,
+        "commandMs": 258,
+        "compileMs": 11,
+        "firstWorkspaceMs": 286,
+        "spawnUs": 1513,
+        "startupMs": 647,
+        "supervisedMs": 963,
+        "toolBytesRead": 0,
+        "workspaceRequests": 10
+      }
+    },
+    {
+      "run": "tampered-node",
+      "project": "demo",
+      "coldWorker": false,
+      "exit": 125,
+      "attempt": 1,
+      "root": {
+        "digest": "9e7d83b8c765135d96ed174d3e0797bde1e8b2b6724a61f27ecda6eb8c9532e0",
+        "generation": 11
+      },
+      "diff": [],
+      "wallMs": 1025,
+      "admissionMs": 2,
+      "peak": {
+        "guests": 1,
+        "workerRssMiB": 17.36,
+        "largestGuestRssMiB": 157.86,
+        "totalRssMiB": 175.22,
+        "totalFootprintMiB": 139.72
+      },
+      "queueMs": 515,
+      "claimMs": 5,
+      "executionMs": 448,
+      "publishMs": 2
+    },
+    {
+      "run": "tampered-debian",
+      "project": "demo",
+      "coldWorker": false,
+      "exit": 125,
+      "attempt": 1,
+      "root": {
+        "digest": "9e7d83b8c765135d96ed174d3e0797bde1e8b2b6724a61f27ecda6eb8c9532e0",
+        "generation": 12
+      },
+      "diff": [],
+      "wallMs": 1266,
+      "admissionMs": 2,
+      "peak": {
+        "guests": 1,
+        "workerRssMiB": 17.38,
+        "largestGuestRssMiB": 232.14,
+        "totalRssMiB": 249.52,
+        "totalFootprintMiB": 214.1
+      },
+      "queueMs": 503,
+      "claimMs": 5,
+      "executionMs": 671,
+      "publishMs": 2
+    },
+    {
+      "run": "restored",
+      "project": "demo",
+      "coldWorker": false,
+      "exit": 0,
+      "attempt": 1,
+      "root": {
+        "digest": "9e7d83b8c765135d96ed174d3e0797bde1e8b2b6724a61f27ecda6eb8c9532e0",
+        "generation": 13
+      },
+      "diff": [],
+      "wallMs": 1361,
+      "admissionMs": 2,
+      "peak": {
+        "guests": 1,
+        "workerRssMiB": 17.45,
+        "largestGuestRssMiB": 419.22,
+        "totalRssMiB": 436.67,
+        "totalFootprintMiB": 380.07
+      },
+      "queueMs": 256,
+      "claimMs": 6,
+      "executionMs": 1042,
+      "publishMs": 2,
+      "guest": {
+        "bootMs": 24,
+        "commandMs": 315,
+        "compileMs": 11,
+        "firstWorkspaceMs": 277,
+        "spawnUs": 3967,
+        "startupMs": 661,
+        "supervisedMs": 1035,
+        "toolBytesRead": 14099387,
+        "workspaceRequests": 2
+      },
+      "staging": {
+        "blobs_read": 0,
+        "bytes_read": 0,
+        "bytes_stored": 0,
+        "cache_hits": 1,
+        "manifests_read": 1,
+        "new_objects": 0
+      }
+    }
+  ],
+  "manifestSha256": "f0ac8fc6e0ced34638598eadbe6e3f7164cc21533e7f560dff0d06244a150b67",
+  "guestSha256": "bd3df3bc80a73fe6324508be8839d119e315debf59599d41f97729e1681d3d5f",
+  "workerSha256": "6e45a6188b999eedf69324f5ccbeb9074c9df283782fcb727873fc2cf5962624",
+  "source": "1f8ed3f5cec95e286ade29368c87ee4461681263",
+  "branch": "feat/durable-offline-node",
+  "macosIsolation": {
+    "rss_limit_mib": 768
+  },
+  "callsPerGuest": 1,
+  "machine": "arm64",
+  "os": "macOS-26.0.1-arm64-arm-64bit-Mach-O",
+  "compiler": "tiered",
+  "arm64Jit": true,
+  "skipped": [
+    "unkernel/dist/unkernel.wasm"
+  ],
+  "layer": {
+    "artifacts": {
+      "blobs_read": 0,
+      "bytes_read": 0,
+      "bytes_stored": 5253440,
+      "cache_hits": 0,
+      "manifests_read": 0,
+      "new_objects": 47
+    },
+    "digest": "d4373b46f71b7eaddb200a5beffa7ed57af43e3f1852d0ef475d13b12dcad01e"
+  },
+  "demo": {
+    "artifacts": {
+      "blobs_read": 0,
+      "bytes_read": 0,
+      "bytes_stored": 12097,
+      "cache_hits": 0,
+      "manifests_read": 1,
+      "new_objects": 7
+    },
+    "workspace": {
+      "digest": "d45291bd95679457ab26850166fd726ce7a82c80ea2bcda8d2d0460d052645e3",
+      "generation": 0
+    }
+  },
+  "peer": {
+    "artifacts": {
+      "blobs_read": 0,
+      "bytes_read": 0,
+      "bytes_stored": 675,
+      "cache_hits": 0,
+      "manifests_read": 1,
+      "new_objects": 2
+    },
+    "workspace": {
+      "digest": "a82c2b3442c740b6e54d8db93f3857609b77c02859fdef3b685191580bd50ab8",
+      "generation": 0
+    }
+  },
+  "image": "b9f0279d26da2e0327b437da2be51510ccc27f7adee31a75e16e569a88802b65",
+  "recovery": {
+    "retryAttempts": 2,
+    "publishedAppends": 1,
+    "lateResultsRejected": 3,
+    "busyboxImage": "e899f40f5c8cf92a3e3576b6b60591585ec1e4423989b787ebc32e1b4d08ae55",
+    "busyboxToNodeRetry": "cancelled",
+    "sharedDependencyUnchanged": true
+  },
+  "idle": {
+    "guests": 0,
+    "workerRssMiB": 17.27,
+    "largestGuestRssMiB": 0.0,
+    "totalRssMiB": 17.27,
+    "totalFootprintMiB": 7.52
+  },
+  "coldWorker": {
+    "successfulTestRuns": 2,
+    "medianMs": 3786.0,
+    "p95Ms": 3821
+  },
+  "warmWorker": {
+    "successfulTestRuns": 2,
+    "medianMs": 3695.0,
+    "p95Ms": 3719
+  }
+}

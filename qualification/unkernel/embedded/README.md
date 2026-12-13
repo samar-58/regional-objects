@@ -12,6 +12,8 @@ The worker retains the JSON pipe, cancellation checks, parent deadline, Unix CPU
 
 ## Build and exercise
 
+For the experimental Debian and Node profile, follow the [durable project drill](../durable-node.md). The same binary verifies the two extra images against a [bundled manifest](src/node-toolchain.json) before enabling isolation or reading the command. The BusyBox build and commands below require neither image.
+
 From the repository root, use the npm lockfile to populate build inputs. The separate Cargo workspace keeps V8 out of ordinary builds. Tested on Apple silicon with Rust 1.100.0. The V8 crate downloads its platform-specific static library during the build.
 
 ```sh
