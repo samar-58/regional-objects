@@ -272,6 +272,19 @@ fn run() -> Result<()> {
     let db = PathBuf::from(env::var_os("REGIONAL_DB").unwrap_or_else(|| "authority.sqlite".into()));
     let args: Vec<_> = env::args().skip(1).collect();
     if let [op, tenant, source] = args.as_slice() {
+        #[cfg(feature = "s3")]
+        if op == "migrate-workspace-artifacts" {
+            let cfg =
+                guest::Config::load(service()?.as_ref())?.ok_or("missing guest configuration")?;
+            if !cfg.tenants.contains(tenant) {
+                return Err("migration requires a guest grant for this tenant".into());
+            }
+            let stats = cfg
+                .artifacts()?
+                .migrate_sqlite(std::path::Path::new(source), tenant)?;
+            println!("{}", serde_json::json!({"tenant":tenant,"artifacts":stats}));
+            return Ok(());
+        }
         if op == "import-layer" {
             let cfg =
                 guest::Config::load(service()?.as_ref())?.ok_or("missing guest configuration")?;
@@ -319,7 +332,7 @@ fn run() -> Result<()> {
     }
     if !args.is_empty() {
         return Err(
-            "usage: regional-worker [import-layer TENANT DIR | import-workspace agent/TENANT/NAME [DIR [--layer NAME DIGEST]...] | mark-unknown agent/TENANT/NAME CALL_ID ACTOR REASON | recover-github-pr agent/TENANT/NAME CALL_ID]".into(),
+            "usage: regional-worker [migrate-workspace-artifacts TENANT SQLITE | import-layer TENANT DIR | import-workspace agent/TENANT/NAME [DIR [--layer NAME DIGEST]...] | mark-unknown agent/TENANT/NAME CALL_ID ACTOR REASON | recover-github-pr agent/TENANT/NAME CALL_ID]".into(),
         );
     }
     let stop = Arc::new(AtomicBool::new(false));

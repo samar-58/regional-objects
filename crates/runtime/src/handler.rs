@@ -185,7 +185,16 @@ pub struct AgentHandler {
 
 #[cfg(feature = "agent")]
 fn admit_regional_agent_public(command: &Value) -> Result<(), String> {
-    if regional_agent::is_internal(command) {
+    if regional_agent::is_internal(command)
+        || command["tools"].as_array().is_some_and(|tools| {
+            tools.iter().any(|t| {
+                matches!(
+                    t["op"].as_str(),
+                    Some("import_archive" | "changes" | "read_blob" | "write_blob")
+                )
+            })
+        })
+    {
         return Err("internal command is not allowed on public ingress".into());
     }
     Ok(())

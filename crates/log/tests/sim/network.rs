@@ -50,7 +50,7 @@ struct Link {
     crash_rounds: usize,
     partition_rounds: usize,
     history: VecDeque<Recorded>,
-    pause_seal: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    pause_seal: Option<(Epoch, mpsc::Sender<()>, mpsc::Receiver<()>)>,
 }
 
 impl Link {
@@ -101,12 +101,12 @@ impl Node {
         link.partition_rounds = 0;
     }
 
-    /// Pause delivery after the replica has captured its seal reply. Other RPCs
+    /// Pause this epoch’s seal result, including transport failures. Other RPCs
     /// keep running, so the test can choose the exact interleaving.
-    pub fn pause_next_seal_reply(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    pub fn pause_seal_reply(&self, epoch: Epoch) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
         let (reached, wait) = mpsc::channel();
         let (resume, paused) = mpsc::channel();
-        self.link.lock().unwrap().pause_seal = Some((reached, paused));
+        self.link.lock().unwrap().pause_seal = Some((epoch, reached, paused));
         (wait, resume)
     }
 
@@ -302,13 +302,18 @@ impl Node {
 
 impl Replica for Node {
     fn seal(&self, key: &str, epoch: Epoch) -> Result<SealReply, ReplicaError> {
-        let reply = self.call(None, |r| r.seal(key, epoch))?;
-        let pause = self.link.lock().unwrap().pause_seal.take();
-        if let Some((reached, resume)) = pause {
+        let reply = self.call(None, |r| r.seal(key, epoch));
+        let pause = self
+            .link
+            .lock()
+            .unwrap()
+            .pause_seal
+            .take_if(|(e, _, _)| *e == epoch);
+        if let Some((_, reached, resume)) = pause {
             reached.send(()).map_err(|_| unavailable())?;
             resume.recv().map_err(|_| unavailable())?;
         }
-        Ok(reply)
+        reply
     }
 
     fn append(&self, key: &str, req: &AppendRequest) -> Result<AppendReply, ReplicaError> {

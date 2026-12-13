@@ -68,6 +68,12 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn artifacts(&self) -> Result<&ArtifactCache> {
+        self.cache
+            .as_ref()
+            .ok_or_else(|| "embedded_v8 and workspace storage required".into())
+    }
+
     pub fn database(&self) -> Option<&std::path::Path> {
         match &self.engine {
             Engine::Embedded { workspace_db, .. } => workspace_db.as_deref(),
@@ -134,9 +140,10 @@ impl Config {
                 return Err("choose one exec backend per tenant".into());
             }
         }
-        config.cache = config
-            .database()
-            .map(|path| ArtifactCache::new(path.to_owned()));
+        config.cache = ArtifactCache::configured(config.database().map(ToOwned::to_owned))?;
+        if config.cache.is_some() && !matches!(config.engine, Engine::Embedded { .. }) {
+            return Err("tree workspaces require embedded_v8".into());
+        }
         config.image_digest = config
             .fingerprint()
             .map_err(|e| format!("offline guest deployment: {e}"))?;
@@ -448,7 +455,7 @@ impl Shell {
 
 impl WorkspaceShell for Shell {
     fn supports_tree(&self) -> bool {
-        self.config.database().is_some()
+        self.config.cache.is_some()
     }
 
     fn tree_tool(
@@ -492,7 +499,9 @@ impl WorkspaceShell for Shell {
                 _ => return Ok(failed("tree guest failed, no changes committed")),
             }
         } else {
-            match crate::tree::native(&mut tree, &tool) {
+            let key = self.key.clone();
+            let mut open = |digest: &str| cache.open(&key).and_then(|s| Tree::open(s, digest));
+            match crate::tree::native(&mut tree, &tool, &mut open) {
                 Ok(value) => value,
                 Err("ENOENT") => return Ok(failed("missing_file")),
                 Err(code) => return Ok(failed(code)),

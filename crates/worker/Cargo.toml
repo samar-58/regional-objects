@@ -19,12 +19,13 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 regional-store = { path = "../regional-store", optional = true, features = ["s3"] }
 sha2 = "0.10"
+base64 = "0.22"
 signal-hook = "0.3"
 getrandom = "0.3"
 
 [features]
 log = ["regional-runtime/replicated-log", "dep:regional-replica", "dep:url"]
-s3 = ["dep:regional-store", "regional-runtime/regional-store"]
+s3 = ["regional-workspace/s3", "dep:regional-store", "regional-runtime/regional-store"]
 http-model = ["agent-driver/http-model"]
 
 [dev-dependencies]

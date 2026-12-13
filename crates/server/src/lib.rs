@@ -2,6 +2,7 @@ mod backend;
 mod grants;
 mod internal;
 mod recovery;
+mod workspace;
 use axum::{
     extract::{DefaultBodyLimit, Extension, Path, Query, Request, State},
     http::{header::AUTHORIZATION, StatusCode},
@@ -247,6 +248,8 @@ struct Credential {
 }
 /// Shared owner runtime and admission state for one HTTP server.
 pub struct App {
+    workspaces: Option<regional_workspace::ArtifactCache>,
+    diffs: workspace::DiffCache,
     limits: Limits,
     runtime: Runtime,
     credentials: Vec<Credential>,
@@ -375,6 +378,8 @@ impl App {
             });
         }
         Ok(Arc::new(Self {
+            workspaces: None,
+            diffs: workspace::DiffCache::default(),
             runtime,
             credentials,
             worker_digest,
@@ -499,7 +504,12 @@ async fn dispatch(
         .map_err(|_| limited(&app))?;
     req.extensions_mut().insert(Arc::new((tenant, global)));
     app.admitted.fetch_add(1, Ordering::Relaxed);
-    tokio::time::timeout(Duration::from_secs(30), next.run(req))
+    let timeout = if req.uri().path().ends_with("/workspace/imports") {
+        180
+    } else {
+        30
+    };
+    tokio::time::timeout(Duration::from_secs(timeout), next.run(req))
         .await
         .map_err(|_| {
             ApiError::new(
@@ -819,6 +829,11 @@ async fn mark_unknown(
 /// Build the HTTP routes for this owner.
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
+        .route("/v1/agent/{name}/workspace", get(workspace::handle))
+        .route(
+            "/v1/agent/{name}/workspace/{*op}",
+            axum::routing::any(workspace::handle),
+        )
         .route("/v1/{kind}/{name}", get(inspect))
         .route("/v1/{kind}/{name}/events", post(send).get(events))
         .route("/v1/{kind}/{name}/receipts/{id}", get(receipt))
@@ -988,13 +1003,24 @@ async fn run_env(registry: Registry, limits: Limits) -> Result<(), Box<dyn std::
     let grants = optional_setting("REGIONAL_OBJECT_GRANTS")?;
     let worker_token = optional_setting("REGIONAL_WORKER_TOKEN")?;
     let runtime = tokio::task::spawn_blocking(move || open_env_runtime(registry, limits)).await??;
-    let app = App::new(
+    let mut app = App::new(
         runtime,
         entries,
         limits,
         grants.as_deref(),
         worker_token.as_deref(),
     )?;
+    let path = env::var_os("REGIONAL_WORKSPACE_DB").map(PathBuf::from);
+    if path
+        .as_ref()
+        .is_some_and(|p| !p.is_absolute() || !p.is_file())
+    {
+        return Err("expected absolute existing REGIONAL_WORKSPACE_DB".into());
+    }
+    let workspaces =
+        tokio::task::spawn_blocking(move || regional_workspace::ArtifactCache::configured(path))
+            .await??;
+    Arc::get_mut(&mut app).unwrap().workspaces = workspaces;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     serve(listener, app).await
 }

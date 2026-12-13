@@ -1985,3 +1985,273 @@ async fn offline_expiry_is_scheduler_only_and_operator_sees_automatic_recovery()
     assert_eq!(c["last_confirmed_stage"], "offline_claimed");
     assert!(!evidence.to_string().contains("echo private"));
 }
+
+fn workspace_fixture(dir: &FsPath) -> (Arc<App>, Router, String) {
+    let mut app = open_app(dir, None);
+    let path = dir.join("artifacts");
+    Arc::get_mut(&mut app).unwrap().workspaces =
+        Some(regional_workspace::ArtifactCache::new(path.clone()));
+    let mut base = String::new();
+    for key in ["agent/a/job", "agent/a/fork"] {
+        if app.runtime.inspect(key).unwrap().is_none() {
+            let mut tree = regional_workspace::Tree::empty(
+                regional_workspace::Store::open(&path, key).unwrap(),
+            );
+            tree.write_file("hello", b"original").unwrap();
+            base = tree.finish().unwrap().0;
+            app.runtime.send(key,"init",json!({"op":"import_tree","digest":base,"inline_digest":format!("{:x}",Sha256::digest([]))})).unwrap();
+        }
+    }
+    (app.clone(), router(app), base)
+}
+
+const WS: &str = "/v1/agent/job/workspace";
+async fn wjson(api: &Router, method: Method, url: &str, body: &str) -> Value {
+    response_json(call(api, method, url, A2, body).await, StatusCode::OK).await
+}
+
+#[tokio::test]
+async fn workspace_resumes_rejects_stale_uploads_and_forks_by_reference() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, api, base) = workspace_fixture(dir.path());
+    let query = format!("base={base}&generation=0");
+    for token in [A, B, O] {
+        assert_eq!(
+            call(&api, Method::GET, WS, token, "").await.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(wjson(&api, Method::GET, WS, "").await["empty"], false);
+    let cp = format!("{WS}/checkpoints?id=cp&name=original&{query}");
+    wjson(&api, Method::POST, &cp, "").await;
+    let data = "a".repeat(regional_workspace::CHUNK);
+    let sha = format!("{:x}", Sha256::digest(format!("{data}tail")));
+    let upload = format!("{WS}/uploads?id=u");
+    let begin = format!(
+        "{upload}&{query}&sha256={sha}&size={}&path=hello",
+        data.len() + 4
+    );
+    wjson(&api, Method::POST, &begin, "").await;
+    wjson(
+        &api,
+        Method::PATCH,
+        &format!("{upload}&offset={}", data.len()),
+        "tail",
+    )
+    .await;
+    let commit = format!("{WS}/uploads/commit?id=u");
+    assert_eq!(
+        call(&api, Method::POST, &commit, A2, "").await.status(),
+        400
+    );
+    assert_eq!(
+        wjson(&api, Method::GET, WS, "").await["workspace"]["digest"],
+        base
+    );
+    drop(api);
+    drop(app);
+    let (app, api, _) = workspace_fixture(dir.path());
+    assert_eq!(
+        wjson(&api, Method::GET, &upload, "").await["offsets"],
+        json!([data.len()])
+    );
+    wjson(&api, Method::PATCH, &upload, &data).await;
+    wjson(&api, Method::PATCH, &upload, &data).await;
+    assert_eq!(
+        call(&api, Method::PATCH, &upload, A2, &"b".repeat(data.len()))
+            .await
+            .status(),
+        409
+    );
+    let root = wjson(&api, Method::POST, &commit, "").await["workspace"].clone();
+    let head = root["digest"].as_str().unwrap();
+    assert_eq!(root["generation"], 1);
+    let receipt = wjson(&api, Method::GET, &format!("{WS}/receipts?id=u"), "").await;
+    assert_eq!(receipt["reply"]["workspace"], root);
+    assert!(
+        app.runtime
+            .inspect("agent/a/job")
+            .unwrap()
+            .unwrap()
+            .to_string()
+            .len()
+            < 2048
+    );
+    let put = format!("{WS}/files?id=stale&path=hello&{query}");
+    assert_eq!(
+        call(&api, Method::PUT, &put, A2, "stale").await.status(),
+        409
+    );
+    let fork = format!("/v1/agent/fork/workspace/fork?id=f&source=job&head={head}&{query}");
+    wjson(&api, Method::POST, &fork, "").await;
+    let restore = format!("{WS}/restore?id=back&base={head}&generation=1&name=original");
+    assert_eq!(
+        wjson(&api, Method::POST, &restore, "").await["workspace"]["digest"],
+        base
+    );
+    let res = api
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/agent/fork/workspace/files?path=hello")
+                .header(AUTHORIZATION, format!("Bearer {A2}"))
+                .header("Range", "bytes=262143-")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 206);
+    assert_eq!(&to_bytes(res.into_body(), 16).await.unwrap()[..], b"atail");
+    let res = call(&api, Method::GET, &format!("{WS}/files?path=hello"), A2, "").await;
+    assert_eq!(
+        &to_bytes(res.into_body(), 16).await.unwrap()[..],
+        b"original"
+    );
+    let diff = wjson(
+        &api,
+        Method::GET,
+        &format!("{WS}/diff?base={base}&head={head}"),
+        "",
+    )
+    .await;
+    assert_eq!(diff["total"], 1);
+    assert_eq!(diff["changes"][0]["path"], "hello");
+    assert_eq!(
+        call(
+            &api,
+            Method::GET,
+            &format!("{WS}/files?path=hello&head={}", "0".repeat(64)),
+            A2,
+            ""
+        )
+        .await
+        .status(),
+        409
+    );
+}
+
+#[tokio::test]
+async fn workspace_pages_all_ten_thousand_changes_across_new_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, api, base) = workspace_fixture(dir.path());
+    let mut tree = regional_workspace::Tree::open(
+        regional_workspace::Store::open(&dir.path().join("artifacts"), "agent/a/job").unwrap(),
+        &base,
+    )
+    .unwrap();
+    for i in 0..10000 {
+        tree.write_file(&format!("d{}/{i:05}", i / 1000), b"test")
+            .unwrap();
+    }
+    let head = tree.finish().unwrap().0;
+    app.runtime
+        .send(
+            "agent/a/job",
+            "publish",
+            json!({"op":"publish_workspace","base":{"generation":0,"digest":base},
+        "action":{"kind":"write","path":"test","bytes":4,"digest":head}}),
+        )
+        .unwrap();
+    let mut seen = HashSet::new();
+    let mut offset = 0;
+    loop {
+        let page = wjson(
+            &api,
+            Method::GET,
+            &format!("{WS}/diff?base={base}&head={head}&limit=512&offset={offset}"),
+            "",
+        )
+        .await;
+        assert_eq!(page["total"], 10000);
+        for change in page["changes"].as_array().unwrap() {
+            assert!(seen.insert(change["path"].as_str().unwrap().to_owned()));
+        }
+        if offset == 0 {
+            wjson(
+                &api,
+                Method::PUT,
+                &format!("{WS}/files?id=more&base={head}&generation=1&path=extra"),
+                "later",
+            )
+            .await;
+        }
+        let Some(next) = page["next"].as_u64() else {
+            break;
+        };
+        offset = next;
+    }
+    assert_eq!(seen.len(), 10000);
+    assert!(!seen.contains("extra"));
+}
+
+#[tokio::test]
+async fn workspace_rejects_corrupt_uploads_busy_agents_and_legacy_bulk_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, api, base) = workspace_fixture(dir.path());
+    let query = format!("base={base}&generation=0");
+    let upload = format!("{WS}/uploads?id=bad");
+    wjson(
+        &api,
+        Method::POST,
+        &format!(
+            "{upload}&{query}&path=hello&size=4&sha256={}",
+            "0".repeat(64)
+        ),
+        "",
+    )
+    .await;
+    wjson(&api, Method::PATCH, &upload, "oops").await;
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            &format!("{WS}/uploads/commit?id=bad"),
+            A2,
+            ""
+        )
+        .await
+        .status(),
+        400
+    );
+    wjson(&api, Method::DELETE, &upload, "").await;
+    assert_eq!(call(&api, Method::GET, &upload, A2, "").await.status(), 404);
+    for op in ["read_blob", "write_blob", "changes", "import_archive"] {
+        let cmd = json!({"op":"run_tools","run_id":"bulk","tools":[{"op":op}]});
+        assert_eq!(
+            call(
+                &api,
+                Method::POST,
+                "/v1/agent/job/events",
+                A2,
+                &json!({"event_id":"bulk","command":cmd}).to_string()
+            )
+            .await
+            .status(),
+            403
+        );
+    }
+    app.runtime
+        .send(
+            "agent/a/job",
+            "start",
+            json!({"op":"run_tools","run_id":"busy","tools":[{"op":"exec","command":"true"}]}),
+        )
+        .unwrap();
+    assert_eq!(
+        call(
+            &api,
+            Method::PUT,
+            &format!("{WS}/files?id=busy&path=hello&{query}"),
+            A2,
+            "oops"
+        )
+        .await
+        .status(),
+        409
+    );
+    assert_eq!(
+        wjson(&api, Method::GET, WS, "").await["workspace"],
+        json!({"generation":0,"digest":base})
+    );
+}

@@ -53,6 +53,9 @@ def build(work, name, old_ref=None):
         'serde_json = "1"\n',
         encoding="utf-8",
     )
+    # Seed the disposable crate with the versions cached by the locked workspace
+    # build. Fresh offline resolution can reject a subsequently yanked release.
+    shutil.copyfile(ROOT / "Cargo.lock", crate / "Cargo.lock")
     # Share dependency build artifacts while producing separate handler binaries.
     target = work / "target"
     run(["cargo", "build", "--offline", "--quiet", "--target-dir", target], cwd=crate)

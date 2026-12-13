@@ -33,6 +33,10 @@ Page through committed revisions with `GET /v1/{kind}/{name}/events?after=0&limi
 
 A lost or timed-out response may follow a committed write. Retry with the original event ID and identical command. The agent handler accepts public start, cancellation and approval-decision commands. A client credential with `"external_tools":true` may also submit a [model-independent tool batch](../../integrations/mcp/README.md) with `run_tools`. To resume a parked run, send `{"op":"decide_approval","call_id":"run1:2","approved":true}` using the call ID from inspection and a new event ID. Running model and sandbox calls requires a separate driver.
 
+## Workspace API
+
+Configure [shared S3 artifact storage](../../docs/workspace-s3.md) or set `REGIONAL_WORKSPACE_DB` to the absolute path of the existing worker artifact database to enable `/v1/agent/{name}/workspace` for credentials with `external_tools` and the corresponding object grant. The [workspace API guide](../../docs/workspace-api.md) covers upgrade order, streaming imports, upload resume, range reads, pinned diffs, checkpoints, forks and publication receipts.
+
 ## Internal worker API
 
 Set `REGIONAL_WORKER_TOKEN` on the server to enable these routes. Use a distinct secret of at least 32 printable, non-space ASCII bytes and send it as `Authorization: Bearer <token>`. An unset token leaves the routes unregistered (404). The server rejects a token reused in `REGIONAL_CREDENTIALS`. Tenant and operator credentials receive 401 on worker routes. The worker credential receives 401 on tenant and operator routes.

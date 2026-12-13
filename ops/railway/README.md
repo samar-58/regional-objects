@@ -2,6 +2,8 @@
 
 This service runs one trusted user's offline commands in the embedded Unkernel guest. It provides an authenticated HTTP API for `agent/owner/personal`. There is no model account, GitHub grant, interactive terminal or web dashboard in this image. A bearer token grants full access to that workspace. Keep it private.
 
+The launcher sets `REGIONAL_WORKSPACE_DB` to the worker artifact database after preparing all configured agents. The same token can import archives, replace files and fork between those workspaces. Review the [workspace API upgrade steps](../../docs/workspace-api.md) before updating existing installations. Client and reverse proxy limits may be lower than the runtime limits.
+
 ## Use the linked deployment
 
 From this repository on a computer signed into the linked Railway project, run
@@ -25,3 +27,5 @@ Run `ops/railway/deploy.sh` from the repository to upload only the committed sou
 The startup process prepares a private directory on the volume, drops root privileges, and runs one worker. The Docker build forces the Linux seccomp filter before the guest reads any command. It does not require writable cgroups. Memory and CPU are shared at service level. There is no independent kernel memory budget per guest. Limit this setup to trusted personal testing.
 
 Back up the entire volume, including both SQLite databases and any WAL files. Restore them together. Monitor volume usage because unpublished artifacts also occupy space. Never attach the same workspace to two independent owners.
+
+On the first upgrade from a SQLite artifact store without the workspace API, the launcher backs up the idle database pair under `/data/regional/before-workspace-api/` before starting the worker or server. It includes committed WAL pages, checks both copies and preserves them across restarts. This is a rollback copy on the same volume. It cannot recover a lost volume. To revert after a format upgrade, stop both processes, preserve the current data separately, then restore both copies into a clean data directory without stale WAL files before starting the previous image. A rollback discards subsequent writes.

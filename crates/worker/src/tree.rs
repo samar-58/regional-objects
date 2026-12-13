@@ -3,7 +3,9 @@
 use super::{event_id, guest, DriverRuntime, Object, Receipt, Result};
 use regional_agent::Tool;
 use regional_runtime::ObjectKey;
-use regional_workspace::{Store, Tree};
+#[cfg(test)]
+use regional_workspace::Store;
+use regional_workspace::Tree;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -32,11 +34,11 @@ pub(super) fn import_layer(config: &guest::Config, tenant: &str, source: &Path) 
     if !config.tenants.contains(tenant) {
         return Err("layer import requires a guest grant for this tenant".into());
     }
-    let path = config
-        .database()
-        .ok_or("embedded_v8 and workspace_db required")?;
-    check_source(path, source)?;
-    let (digest, stats) = Store::open_layers(path, tenant)?.import(source)?;
+    let artifacts = config.artifacts()?;
+    if let Some(path) = config.database() {
+        check_source(path, source)?;
+    }
+    let (digest, stats) = artifacts.open(&format!("layer/{tenant}"))?.import(source)?;
     println!("{}", json!({"digest":digest,"artifacts":stats}));
     Ok(())
 }
@@ -46,9 +48,7 @@ pub(super) fn import(object: &mut Object, config: &guest::Config, args: &[String
     if key.kind() != "agent" || !config.tenants.contains(key.tenant()) {
         return Err("workspace import requires a guest grant for this agent".into());
     }
-    let path = config
-        .database()
-        .ok_or("embedded_v8 and workspace_db required")?;
+    let artifacts = config.artifacts()?;
     let state = object
         .runtime
         .inspect(&object.key)?
@@ -64,7 +64,9 @@ pub(super) fn import(object: &mut Object, config: &guest::Config, args: &[String
             return Err("directory import requires an empty inline workspace".into());
         }
         let source = Path::new(source);
-        check_source(path, source)?;
+        if let Some(path) = config.database() {
+            check_source(path, source)?;
+        }
         let mut layers = Vec::new();
         for flag in flags.chunks(3) {
             match flag {
@@ -74,9 +76,11 @@ pub(super) fn import(object: &mut Object, config: &guest::Config, args: &[String
                 _ => return Err("expected --layer NAME DIGEST after source directory".into()),
             }
         }
-        Store::open(path, &object.key)?.import_with_layers(source, &layers)?
+        artifacts
+            .open(&object.key)?
+            .import_with_layers(source, &layers)?
     } else {
-        let mut tree = Tree::empty(Store::open(path, &object.key)?);
+        let mut tree = Tree::empty(artifacts.open(&object.key)?);
         for (name, content) in files {
             tree.write_file(&name, content.as_bytes())?;
         }
@@ -95,8 +99,47 @@ pub(super) fn import(object: &mut Object, config: &guest::Config, args: &[String
 
 // Native file tools operate on the same private view as /work. Preserve the
 // existing bounded text and unique-match semantics for reads and edits.
-pub(super) fn native(tree: &mut Tree, tool: &Tool) -> regional_workspace::Result<Value> {
+pub(super) fn native(
+    tree: &mut Tree,
+    tool: &Tool,
+    open: &mut dyn FnMut(&str) -> regional_workspace::Result<Tree>,
+) -> regional_workspace::Result<Value> {
     Ok(match tool {
+        Tool::ImportArchive { .. } => return Err("use_workspace_import"),
+        Tool::Changes { base } => {
+            let mut old = open(base)?;
+            let changes = match tree.diff(&mut old, 5000) {
+                Ok(changes) => changes,
+                Err("EFBIG") => return Ok(json!({"ok":false,"error":"too_many_changes"})),
+                Err(e) => return Err(e),
+            };
+            let result = json!({"ok":true,"total":changes.len(),"changes":changes});
+            if result.to_string().len() > 30 * 1024 {
+                return Err("too_many_changes");
+            }
+            result
+        }
+        Tool::WriteBlob {
+            path,
+            offset,
+            data,
+            truncate,
+        } => {
+            use base64::Engine;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .map_err(|_| "EINVAL")?;
+            let size = tree.write_at(path, *offset as usize, &bytes, *truncate)?;
+            json!({"ok":true,"size":size})
+        }
+        Tool::ReadBlob { path, offset } => {
+            use base64::Engine;
+            let data = tree.read_file(path)?;
+            let start = (*offset as usize).min(data.len());
+            let end = (start + BLOB_CHUNK).min(data.len());
+            json!({"ok":true,"size":data.len(),"offset":start,"eof":end == data.len(),
+                   "data":base64::engine::general_purpose::STANDARD.encode(&data[start..end])})
+        }
         Tool::ListFiles {} => {
             let paths = tree.list_files(1024)?;
             let result = json!({"ok":true,"paths":paths});
@@ -138,6 +181,9 @@ pub(super) fn native(tree: &mut Tree, tool: &Tool) -> regional_workspace::Result
         _ => return Err("EINVAL"),
     })
 }
+
+// A base64 chunk plus envelope stays under the owner's 32 KiB result bound.
+const BLOB_CHUNK: usize = 20 * 1024;
 
 fn invalid() -> std::io::Error {
     std::io::ErrorKind::InvalidData.into()
@@ -194,4 +240,66 @@ pub(super) fn serve(
         input.write_all(b"\n")?;
     }
     Err(invalid())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_changes_and_chunked_reads_see_edits_since_the_import() {
+        use base64::Engine;
+        use regional_agent::Tool;
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("artifacts");
+        let store = || Store::open(&db, "agent/acme/a").unwrap();
+
+        let mut tree = Tree::empty(store());
+        tree.write_file("README.md", b"# Site\n").unwrap();
+        let (base, _) = tree.finish().unwrap();
+        let mut tree = Tree::open(store(), &base).unwrap();
+        let big: Vec<u8> = (0..50_000u32).map(|i| (i % 251) as u8).collect();
+        tree.write_file("src/app/[slug]/page.tsx", &big).unwrap();
+        tree.delete_file("README.md").unwrap();
+        let (head, _) = tree.finish().unwrap();
+        let mut open = |d: &str| Tree::open(store(), d);
+        let mut tree = Tree::open(store(), &head).unwrap();
+        let changes =
+            crate::tree::native(&mut tree, &Tool::Changes { base: base.clone() }, &mut open)
+                .unwrap();
+        assert_eq!(changes["total"], 2);
+        assert_eq!(changes["changes"][0]["path"], "README.md");
+        assert_eq!(changes["changes"][0]["status"], "deleted");
+        assert_eq!(changes["changes"][1]["size"], 50_000);
+        let mut read = Vec::new();
+        loop {
+            let tool = Tool::ReadBlob {
+                path: "src/app/[slug]/page.tsx".into(),
+                offset: read.len() as u64,
+            };
+            let chunk = crate::tree::native(&mut tree, &tool, &mut open).unwrap();
+            assert!(chunk.to_string().len() < 32 * 1024);
+            let data = chunk["data"].as_str().unwrap();
+            read.extend(
+                base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .unwrap(),
+            );
+            if chunk["eof"] == true {
+                break;
+            }
+        }
+        assert_eq!(read, big);
+        let write = |offset: u64, data: &[u8], truncate: bool| Tool::WriteBlob {
+            path: "notes/new.md".into(),
+            offset,
+            data: base64::engine::general_purpose::STANDARD.encode(data),
+            truncate,
+        };
+        crate::tree::native(&mut tree, &write(0, b"hello ", true), &mut open).unwrap();
+        let done = crate::tree::native(&mut tree, &write(6, b"world", false), &mut open).unwrap();
+        assert_eq!(done["size"], 11);
+        assert_eq!(tree.read_file("notes/new.md").unwrap(), b"hello world");
+        crate::tree::native(&mut tree, &write(0, b"hi", true), &mut open).unwrap();
+        assert_eq!(tree.read_file("notes/new.md").unwrap(), b"hi");
+    }
 }
