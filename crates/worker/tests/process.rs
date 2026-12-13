@@ -7,6 +7,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn file_batch() -> serde_json::Value {
+    json!({"op":"run_tools","run_id":"run","tools":[
+        {"op":"write_file","path":"demo.txt","content":"hello"},
+        {"op":"read_file","path":"demo.txt"}
+    ]})
+}
+
 struct Worker(Child);
 impl Drop for Worker {
     fn drop(&mut self) {
@@ -14,6 +21,31 @@ impl Drop for Worker {
         let _ = self.0.wait();
     }
 }
+#[cfg(not(feature = "scripted-model"))]
+#[test]
+fn scripted_model_requires_the_demo_feature() {
+    let result = Command::new(env!("CARGO_BIN_EXE_regional-worker"))
+        .env_clear()
+        .env("REGIONAL_MODEL", "scripted")
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("requires the scripted-model feature"));
+}
+
+#[cfg(not(feature = "github"))]
+#[test]
+fn disabled_github_integration_rejects_grants_at_startup() {
+    let result = Command::new(env!("CARGO_BIN_EXE_regional-worker"))
+        .env_clear()
+        .env("REGIONAL_MODEL", "external")
+        .env("REGIONAL_GITHUB_CONFIG", "grants.json")
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("requires the github feature"));
+}
+
 #[test]
 fn paused_worker_resumes_and_drains() {
     let dir = tempfile::tempdir().unwrap();
@@ -22,21 +54,15 @@ fn paused_worker_resumes_and_drains() {
     std::fs::write(&pause, []).unwrap();
     let r = Runtime::open(&db).unwrap();
     let key = "agent/tenant/demo";
-    r.send(
-        key,
-        "start",
-        json!({"op":"start","run_id":"run","prompt":"demo:file"}),
-    )
-    .unwrap();
+    r.send(key, "start", file_batch()).unwrap();
     let mut child = Worker(
         Command::new(env!("CARGO_BIN_EXE_regional-worker"))
             .env("REGIONAL_DB", &db)
             .env("REGIONAL_BACKEND", "sqlite")
-            .env("REGIONAL_MODEL", "scripted")
+            .env("REGIONAL_MODEL", "external")
             .env("REGIONAL_PAUSE_FILE", &pause)
             .env_remove("REGIONAL_RUNTIME_URL")
             .env_remove("REGIONAL_WORKER_TOKEN")
-            .env_remove("REGIONAL_DAYTONA_CONFIG")
             .spawn()
             .unwrap(),
     );
@@ -171,8 +197,7 @@ fn http_model_configuration_is_tenant_scoped_and_validated_at_startup() {
         cmd.env("REGIONAL_DB", dir.path().join("db.sqlite"))
             .env("REGIONAL_MODEL", "http")
             .env_remove("REGIONAL_RUNTIME_URL")
-            .env_remove("REGIONAL_WORKER_TOKEN")
-            .env_remove("REGIONAL_DAYTONA_CONFIG");
+            .env_remove("REGIONAL_WORKER_TOKEN");
         for k in [
             "REGIONAL_MODEL_CONFIG",
             "REGIONAL_MODEL_ENDPOINT",
@@ -297,7 +322,7 @@ async fn remote_worker_run(runtime: Runtime, dir: &std::path::Path) {
     use serde_json::Value;
     const OPERATOR: &str = "oooooooooooooooooooooooooooooooo";
     let entries = serde_json::from_value(json!([
-        {"tenant":"tenant","token":TENANT_TOKEN},
+        {"tenant":"tenant","token":TENANT_TOKEN,"external_tools":true},
         {"tenant":"tenant","token":OPERATOR,"operator":true,"actor":"ops"}
     ]))
     .unwrap();
@@ -314,9 +339,15 @@ async fn remote_worker_run(runtime: Runtime, dir: &std::path::Path) {
     let server = tokio::spawn(async move { axum::serve(listener, router(app)).await.unwrap() });
     let client = reqwest::Client::new();
     let object = format!("{url}/v1/agent/demo");
-    client.post(format!("{object}/events")).bearer_auth(TENANT_TOKEN)
-        .json(&json!({"event_id":"start","command":{"op":"start","run_id":"run","prompt":"demo:file"}}))
-        .send().await.unwrap().error_for_status().unwrap();
+    client
+        .post(format!("{object}/events"))
+        .bearer_auth(TENANT_TOKEN)
+        .json(&json!({"event_id":"start","command":file_batch()}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
 
     // There is exactly one object in this runtime, so the process histogram
     // measures acquisitions for this agent alone. Public ingress took it once.
@@ -348,7 +379,7 @@ async fn remote_worker_run(runtime: Runtime, dir: &std::path::Path) {
             .env_clear()
             .env("REGIONAL_RUNTIME_URL", &url)
             .env("REGIONAL_WORKER_TOKEN", WORKER_TOKEN)
-            .env("REGIONAL_MODEL", "scripted")
+            .env("REGIONAL_MODEL", "external")
             .env("REGIONAL_BACKEND", "must-never-open")
             .env("REGIONAL_DB", &db)
             .spawn()
@@ -379,7 +410,7 @@ async fn remote_worker_run(runtime: Runtime, dir: &std::path::Path) {
         }
     })
     .await
-    .expect("remote worker did not finish the scripted run");
+    .expect("remote worker did not finish the tool batch");
     assert_eq!(
         acquisitions().await,
         1,
@@ -391,14 +422,14 @@ async fn remote_worker_run(runtime: Runtime, dir: &std::path::Path) {
 }
 
 #[tokio::test]
-async fn remote_worker_completes_scripted_run_on_sqlite() {
+async fn remote_worker_completes_tool_batch_on_sqlite() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = Runtime::open(&dir.path().join("owner.sqlite")).unwrap();
     remote_worker_run(runtime, dir.path()).await;
 }
 
 #[tokio::test]
-async fn remote_worker_completes_scripted_run_on_log_with_one_takeover() {
+async fn remote_worker_completes_tool_batch_on_log_with_one_takeover() {
     use regional_runtime::{LogBackend, SqliteAuthority};
     use std::sync::Arc;
     let dir = tempfile::tempdir().unwrap();

@@ -1,3 +1,4 @@
+#![cfg(feature = "scripted-model")]
 //! The scripted `demo:approval` run parks across a worker replacement and
 //! resumes only after the public decision.
 use regional_runtime::Runtime;
@@ -25,7 +26,6 @@ fn spawn(db: &Path) -> Worker {
             .env_remove("REGIONAL_PAUSE_FILE")
             .env_remove("REGIONAL_RUNTIME_URL")
             .env_remove("REGIONAL_WORKER_TOKEN")
-            .env_remove("REGIONAL_DAYTONA_CONFIG")
             .spawn()
             .unwrap(),
     )

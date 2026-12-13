@@ -84,13 +84,10 @@ fn replay_and_active_claim_are_inert() {
     ));
     r.send("claim", json!({"op":"claim","call_id":"r:1"}))
         .unwrap();
-    let svc = Arc::new(Daytona::new(HashMap::new()).unwrap());
     turn(
         &r.runtime,
         key,
         &Mode::Demo,
-        svc,
-        &CleanupRetries::default(),
         NativeTools::default(),
         Default::default(),
     )
@@ -127,14 +124,11 @@ fn denied_tenant_finishes_without_scheduling_sandbox() {
         json!({"op":"start","run_id":"r","prompt":"demo:sandbox"}),
     )
     .unwrap();
-    let svc = Arc::new(Daytona::new(HashMap::new()).unwrap());
     for _ in 0..3 {
         turn(
             &r.runtime,
             key,
             &Mode::Demo,
-            svc.clone(),
-            &CleanupRetries::default(),
             NativeTools::default(),
             Default::default(),
         )
@@ -196,7 +190,6 @@ fn revoked_capability_cancels_queued_exec_before_claim() {
     driver.start("r", "demo:sandbox").unwrap();
     assert_eq!(driver.step().unwrap(), Step::Model);
     let runtime = &driver.runtime.runtime;
-    let service = Arc::new(Daytona::new(HashMap::new()).unwrap());
     // A worker without an assignment cannot infer a revocation from its own
     // missing grant. The selected pool can enforce the same policy.
     let pending = driver.runtime.clone().inspect().unwrap();
@@ -204,8 +197,6 @@ fn revoked_capability_cancels_queued_exec_before_claim() {
         runtime,
         key,
         &Mode::Demo,
-        service.clone(),
-        &Default::default(),
         NativeTools::default(),
         Default::default(),
     )
@@ -215,8 +206,6 @@ fn revoked_capability_cancels_queued_exec_before_claim() {
         runtime,
         key,
         &Mode::Demo,
-        service,
-        &Default::default(),
         NativeTools {
             assigned: true,
             ..Default::default()
@@ -251,95 +240,6 @@ fn busy_tenant_preserves_other_tenants_progress_and_its_own_cursor() {
     assert_eq!(schedule.batch(keys.to_vec(), 1, |_| false), ["agent/a/two"]);
 }
 
-#[test]
-fn ambiguous_absence_requires_full_ttl_and_visibility_grace() {
-    let retries = CleanupRetries::default();
-    let key = "agent/t/demo";
-    assert!(!retries.observation_expired(key, "a"));
-    let slot = (key.to_owned(), "a".to_owned());
-    retries
-        .observed_since
-        .lock()
-        .unwrap()
-        .insert(slot.clone(), Instant::now() - Duration::from_secs(359));
-    assert!(!retries.observation_expired(key, "a"));
-    retries
-        .observed_since
-        .lock()
-        .unwrap()
-        .insert(slot, Instant::now() - Duration::from_secs(361));
-    assert!(retries.observation_expired(key, "a"));
-    assert!(!retries.observation_expired(key, "b"));
-}
-
-#[test]
-fn reconciles_lost_submit_reply_before_cleanup_even_after_cancellation() {
-    use regional_sandbox::Outcome;
-    for cancelled in [false, true] {
-        let dir = tempdir().unwrap();
-        let key = "agent/t/recovery";
-        let object = Object::open(&dir.path().join("authority.sqlite"), key).unwrap();
-        let mut driver = Driver::new(
-            object.clone(),
-            Mode::Demo.model("t", true, false).unwrap(),
-            16,
-            Duration::from_secs(10),
-        )
-        .with_sandbox(Fixture);
-        driver.start("r", "demo:sandbox").unwrap();
-        driver.step().unwrap();
-        let mut remote = Remote {
-            object,
-            tenant: "t".into(),
-            service: Arc::new(Daytona::new(HashMap::new()).unwrap()),
-            shutdown: Default::default(),
-        };
-        for cmd in [
-            json!({"op":"claim","call_id":"r:2"}),
-            json!({"op":"sandbox_plan","call_id":"r:2","execution":{"tenant":"t","name":"ro-0123456789abcdef0123456789abcdef"}}),
-            json!({"op":"sandbox_submit_attempt","call_id":"r:2","sandbox_id":"s"}),
-        ] {
-            remote.object.send(&event_id().unwrap(), cmd).unwrap();
-        }
-        if cancelled {
-            driver.cancel("r").unwrap();
-        } else {
-            driver.mark_unknown("r:2").unwrap();
-        }
-        let call = &remote.object.inspect().unwrap()["calls"][1];
-        assert!(call["command_id"].is_null());
-        assert!(!remote
-            .reconcile("r:2", call, Outcome::Running("c".into()), |_| panic!(
-                "running"
-            ))
-            .unwrap());
-        let call = &remote.object.inspect().unwrap()["calls"][1];
-        assert_eq!(call["command_id"], "c");
-        assert!(remote
-            .reconcile(
-                "r:2",
-                call,
-                Outcome::Finished {
-                    command_id: "c".into(),
-                    exit_code: 7
-                },
-                |h| {
-                    assert_eq!(h, "c");
-                    Ok(b"partial".to_vec())
-                }
-            )
-            .unwrap());
-        let state = remote.object.inspect().unwrap();
-        assert_eq!(state["calls"][1]["result"]["text"], "partial");
-        assert_eq!(state["calls"][1]["result"]["exit_code"], 7);
-        assert_eq!(state["calls"][1]["resolution"]["actor"], "regional-worker");
-        assert_eq!(state["calls"][1]["cleanup_pending"], true);
-        if cancelled {
-            assert_eq!(state["runs"][0]["status"], "cancelled");
-        }
-    }
-}
-
 #[cfg(feature = "http-model")]
 mod tenant_models {
     use super::*;
@@ -372,15 +272,12 @@ mod tenant_models {
                 .send("start", json!({"op":"start","run_id":run,"prompt":"hello"}))
                 .unwrap();
         }
-        let svc = Arc::new(Daytona::new(HashMap::new()).unwrap());
         // A missing model on an unassigned worker leaves the key ready.
         let before = stranger.inspect().unwrap();
         turn(
             &stranger.runtime,
             other,
             &mode,
-            svc.clone(),
-            &CleanupRetries::default(),
             NativeTools::default(),
             Default::default(),
         )
@@ -390,8 +287,6 @@ mod tenant_models {
             &stranger.runtime,
             other,
             &mode,
-            svc.clone(),
-            &CleanupRetries::default(),
             NativeTools {
                 assigned: true,
                 ..Default::default()
@@ -412,8 +307,6 @@ mod tenant_models {
             &stranger.runtime,
             other,
             &mode,
-            svc,
-            &CleanupRetries::default(),
             NativeTools::default(),
             Default::default(),
         )
@@ -428,52 +321,6 @@ mod tenant_models {
         assert_eq!(state["runs"][0]["status"], "active");
         assert_eq!(state["calls"][0]["status"], "pending");
         assert!(ready.iter().any(|k| k == acme));
-    }
-
-    #[test]
-    fn unconfigured_tenant_still_attempts_sandbox_cleanup() {
-        let dir = tempdir().unwrap();
-        let key = "agent/other/cleanup";
-        let object = Object::open(&dir.path().join("authority.sqlite"), key).unwrap();
-        let mut driver = Driver::new(
-            object.clone(),
-            Mode::Demo.model("other", true, false).unwrap(),
-            16,
-            Duration::from_secs(10),
-        )
-        .with_sandbox(Fixture);
-        driver.start("r", "demo:sandbox").unwrap();
-        driver.step().unwrap();
-        let mut writer = object.clone();
-        for cmd in [
-            json!({"op":"claim","call_id":"r:2"}),
-            json!({"op":"sandbox_plan","call_id":"r:2","execution":{"tenant":"other","name":"ro-0123456789abcdef0123456789abcdef"}}),
-        ] {
-            writer.send(&event_id().unwrap(), cmd).unwrap();
-        }
-        driver.cancel("r").unwrap();
-        assert_eq!(
-            writer.inspect().unwrap()["calls"][1]["cleanup_pending"],
-            true
-        );
-        let retries = CleanupRetries::default();
-        turn(
-            &object.runtime,
-            key,
-            &http_mode("https://127.0.0.1:9/v1/chat/completions"),
-            Arc::new(Daytona::new(HashMap::new()).unwrap()),
-            &retries,
-            NativeTools::default(),
-            Default::default(),
-        )
-        .unwrap();
-        // The cleanup attempt was admitted (and backs off) regardless of the
-        // missing model capability.
-        assert!(retries
-            .retry
-            .lock()
-            .unwrap()
-            .contains_key(&(key.to_owned(), "r:2".to_owned())));
     }
 
     #[test]
@@ -576,7 +423,7 @@ fn oversized_offline_patch_cannot_complete_a_replacement_attempt() {
 }
 
 #[test]
-fn changed_grants_never_route_a_pinned_retry_to_daytona() {
+fn changed_grants_keep_pinned_retries_pending_for_the_original_guest() {
     for remote in [true, false] {
         let dir = tempdir().unwrap();
         let mut object = Object::open(&dir.path().join("worker"), "agent/t/demo").unwrap();
@@ -617,8 +464,6 @@ fn changed_grants_never_route_a_pinned_retry_to_daytona() {
             &driver.runtime.runtime,
             "agent/t/demo",
             &Mode::Demo,
-            Arc::new(Daytona::new(HashMap::new()).unwrap()),
-            &Default::default(),
             NativeTools {
                 assigned: true,
                 ..Default::default()

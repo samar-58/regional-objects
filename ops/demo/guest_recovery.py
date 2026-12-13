@@ -4,7 +4,7 @@
 From the repository root, with Node 24.6+ and Python 3 on Unix, run
 
     npm ci --prefix guest-shell
-    cargo build --locked -p regional-server -p regional-worker -p regional-replica
+    cargo build --locked -p regional-server -p regional-worker -p regional-replica --features regional-worker/scripted-model
     python3 ops/demo/guest_recovery.py
     python3 ops/demo/guest_recovery.py --backend log
 

@@ -2,6 +2,7 @@
 #[path = "../../server/src/backend.rs"]
 mod backend;
 mod effects;
+#[cfg(feature = "github")]
 mod github;
 mod guest;
 #[cfg(target_os = "linux")]
@@ -9,24 +10,24 @@ mod linux;
 mod routing;
 mod runtime;
 mod schedule;
+#[cfg(any(test, feature = "scripted-model"))]
+mod scripted_model;
 #[cfg(test)]
 mod tests;
 mod toolchain_image;
 mod tree;
 
 use agent_driver::{Driver, Receipt, Result, Runtime as DriverRuntime};
-use effects::{Mode, Remote};
-use regional_sandbox::{Daytona, Deployment};
+use effects::Mode;
 use runtime::{RuntimeConfig, WorkerRuntime};
-use serde::Deserialize;
 use serde_json::Value;
 use std::{
-    collections::{HashMap, HashSet},
-    env, fs,
+    collections::HashMap,
+    env,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -80,71 +81,10 @@ impl DriverRuntime for Object {
         })
     }
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Capability {
-    api: String,
-    toolbox: String,
-    snapshot: String,
-    target: String,
-    token_env: String,
-}
-fn service() -> Result<Arc<Daytona>> {
-    let mut deployments = HashMap::new();
-    if let Some(path) = env::var_os("REGIONAL_DAYTONA_CONFIG") {
-        let config: HashMap<String, Capability> =
-            serde_json::from_reader(fs::File::open(path).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
-        for (tenant, c) in config {
-            deployments.insert(
-                tenant,
-                Deployment {
-                    api: c.api,
-                    toolbox: c.toolbox,
-                    snapshot: c.snapshot,
-                    target: c.target,
-                    token: effects::setting(&c.token_env)?,
-                },
-            );
-        }
-    }
-    Daytona::new(deployments)
-        .map(Arc::new)
-        .map_err(|e| format!("{e:?}"))
-}
-type Timers = Mutex<HashMap<(String, String), Instant>>;
-#[derive(Default)]
-struct CleanupRetries {
-    retry: Timers,
-    observed_since: Timers,
-}
-impl CleanupRetries {
-    fn observation_expired(&self, key: &str, id: &str) -> bool {
-        // Five-minute provider TTL plus one minute for allocation visibility.
-        self.observed_since
-            .lock()
-            .unwrap()
-            .entry((key.into(), id.into()))
-            .or_insert_with(Instant::now)
-            .elapsed()
-            >= Duration::from_secs(360)
-    }
-
-    fn admit(&self, key: &str, id: &str) -> bool {
-        let mut retries = self.retry.lock().unwrap();
-        let now = Instant::now();
-        retries.retain(|_, after| *after > now);
-        let slot = (key.to_owned(), id.to_owned());
-        if retries.contains_key(&slot) {
-            return false;
-        }
-        retries.insert(slot, now + Duration::from_secs(30));
-        true
-    }
-}
 #[derive(Default, Clone, Copy)]
 struct NativeTools<'a> {
     guest: Option<&'a guest::Config>,
+    #[cfg(feature = "github")]
     github: Option<&'a Arc<regional_github::Github>>,
     assigned: bool,
 }
@@ -152,73 +92,32 @@ fn turn(
     runtime: &Arc<dyn WorkerRuntime>,
     key: &str,
     mode: &Mode,
-    service: Arc<Daytona>,
-    retries: &CleanupRetries,
     tools: NativeTools,
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
-    let tenant = key
-        .split('/')
-        .nth(1)
-        .ok_or("invalid object key")?
-        .to_owned();
+    let tenant = key.split('/').nth(1).ok_or("invalid object key")?;
     let mut object = Object {
         runtime: runtime.clone(),
         key: key.into(),
     };
-    let guest = tools.guest.filter(|cfg| cfg.tenants.contains(&tenant));
-    // An explicitly routed guest must never fall back to a remote executor.
-    let remote_allowed = (!tools.assigned || tools.guest.is_none()) && service.authorized(&tenant);
-    let authorized = remote_allowed || guest.is_some();
-    let mut remote = Remote {
-        object: object.clone(),
-        tenant,
-        service,
-        shutdown: shutdown.clone(),
-    };
-
+    let guest = tools.guest.filter(|cfg| cfg.tenants.contains(tenant));
     let state = object.inspect()?;
-    for c in state["calls"].as_array().ok_or("missing calls")? {
-        if c["cleanup_pending"] == true
-            && matches!(
-                c["status"].as_str(),
-                Some("completed" | "unknown" | "cancelled")
-            )
-        {
-            let id = c["call_id"].as_str().ok_or("missing id")?;
-            if !retries.admit(key, id) {
-                continue;
-            }
-            let e = serde_json::from_value(c["execution"].clone())
-                .map_err(|_| "invalid execution identity")?;
-            let cancelled = state["runs"]
-                .as_array()
-                .ok_or("missing runs")?
-                .iter()
-                .any(|run| run["run_id"] == c["run_id"] && run["status"] == "cancelled");
-            if let Err(err) = remote.cleanup(id, &e, c, cancelled, retries) {
-                eprintln!("sandbox cleanup pending for {key}: {err}");
-            } else {
-                retries
-                    .observed_since
-                    .lock()
-                    .unwrap()
-                    .remove(&(key.into(), id.into()));
-            }
-            break;
-        }
-    }
     if shutdown.load(Ordering::Acquire) {
         return Ok(());
     }
     // Select the model capability by tenant before any claim.
-    let capability = mode.capability(&remote.tenant);
+    let capability = mode.capability(tenant);
     let (max_requests, sandbox_budget) = capability
         .as_ref()
         .map_or((0, None), |c| (c.max_requests, c.max_sandbox_calls));
-    let mut model = mode.model(&remote.tenant, authorized, tools.github.is_some())?;
+    #[cfg(feature = "github")]
+    let github_enabled = tools.github.is_some();
+    #[cfg(not(feature = "github"))]
+    let github_enabled = false;
+    let mut model = mode.model(tenant, guest.is_some(), github_enabled)?;
     model.shutdown = shutdown.clone();
     let mut driver = Driver::new(object.clone(), model, max_requests, Duration::from_secs(90));
+    #[cfg(feature = "github")]
     if let Some(client) = tools.github {
         driver = driver.with_github(github::Bound {
             object,
@@ -230,8 +129,6 @@ fn turn(
     }
     if let Some(config) = guest {
         driver = driver.with_workspace_shell(guest::Shell::new(config, key, shutdown.clone()));
-    } else if authorized {
-        driver = driver.with_sandbox(remote);
     }
     // Count the first file operation against the budget. Every subsequent
     // operation still inspects committed state and makes its own fenced claim.
@@ -283,9 +180,8 @@ fn turn(
         // Workers with a grant still enforce the corresponding run budget.
         let granted = match call["kind"].as_str() {
             Some("model") => capability.is_some(),
-            Some("github") => tools.github.is_some(),
-            Some("sandbox") if tree || pin.is_object() => guest.is_some() && storage_ready,
-            Some("sandbox") => authorized,
+            Some("github") => github_enabled,
+            Some("sandbox") => guest.is_some() && storage_ready,
             _ => false,
         };
         if tools.assigned || granted {
@@ -307,8 +203,7 @@ fn run() -> Result<()> {
     if let [op, tenant, source] = args.as_slice() {
         #[cfg(feature = "s3")]
         if op == "migrate-workspace-artifacts" {
-            let cfg =
-                guest::Config::load(service()?.as_ref())?.ok_or("missing guest configuration")?;
+            let cfg = guest::Config::load()?.ok_or("missing guest configuration")?;
             if !cfg.tenants.contains(tenant) {
                 return Err("migration requires a guest grant for this tenant".into());
             }
@@ -319,15 +214,13 @@ fn run() -> Result<()> {
             return Ok(());
         }
         if op == "import-layer" {
-            let cfg =
-                guest::Config::load(service()?.as_ref())?.ok_or("missing guest configuration")?;
+            let cfg = guest::Config::load()?.ok_or("missing guest configuration")?;
             return tree::import_layer(&cfg, tenant, std::path::Path::new(source));
         }
     }
     if let [op, key, rest @ ..] = args.as_slice() {
         if op == "import-workspace" {
-            let cfg =
-                guest::Config::load(service()?.as_ref())?.ok_or("missing guest configuration")?;
+            let cfg = guest::Config::load()?.ok_or("missing guest configuration")?;
             let mut object = Object {
                 runtime: runtime_config.open(&db)?,
                 key: key.clone(),
@@ -335,6 +228,7 @@ fn run() -> Result<()> {
             return tree::import(&mut object, &cfg, rest);
         }
     }
+    #[cfg(feature = "github")]
     if let [op, key, call] = args.as_slice() {
         if op != "recover-github-pr" {
             return Err("unknown subcommand".into());
@@ -363,9 +257,13 @@ fn run() -> Result<()> {
         }
         return Ok(());
     }
+    #[cfg(not(feature = "github"))]
+    if args.first().is_some_and(|op| op == "recover-github-pr") {
+        return Err("recover-github-pr requires the github feature".into());
+    }
     if !args.is_empty() {
         return Err(
-            "usage: regional-worker [migrate-workspace-artifacts TENANT SQLITE | import-layer TENANT DIR | import-workspace agent/TENANT/NAME [DIR [--layer NAME DIGEST]...] | mark-unknown agent/TENANT/NAME CALL_ID ACTOR REASON | recover-github-pr agent/TENANT/NAME CALL_ID]".into(),
+            "usage: regional-worker [migrate-workspace-artifacts TENANT SQLITE | import-layer TENANT DIR | import-workspace agent/TENANT/NAME [DIR [--layer NAME DIGEST]...] | mark-unknown agent/TENANT/NAME CALL_ID ACTOR REASON]".into(),
         );
     }
     let stop = Arc::new(AtomicBool::new(false));
@@ -381,12 +279,15 @@ fn run() -> Result<()> {
     }
     let pause = env::var_os("REGIONAL_PAUSE_FILE").map(PathBuf::from);
     let mode = Mode::load()?;
-    let service = service()?;
-    let guest = guest::Config::load(&service)?;
+    let guest = guest::Config::load()?;
     let routes = routing::Routes::load(guest.as_ref())?;
+    #[cfg(feature = "github")]
     let github = github::load()?;
+    #[cfg(not(feature = "github"))]
+    if env::var_os("REGIONAL_GITHUB_CONFIG").is_some() {
+        return Err("REGIONAL_GITHUB_CONFIG requires the github feature".into());
+    }
     let runtime = runtime_config.open(&db)?;
-    let retries = CleanupRetries::default();
     let mut scheduler = schedule::Schedule::default();
     thread::scope(|scope| -> Result<()> {
         let mut active = HashMap::<String, thread::ScopedJoinHandle<'_, ()>>::new();
@@ -406,19 +307,6 @@ fn run() -> Result<()> {
                         if let Some(routes) = &routes {
                             keys.retain(|key| routes.selects(key));
                         }
-                        // Another worker can finish cleanup between discovery passes.
-                        let ready: HashSet<_> = keys.iter().map(String::as_str).collect();
-                        retries
-                            .observed_since
-                            .lock()
-                            .unwrap()
-                            .retain(|(key, _), _| ready.contains(key.as_str()));
-                        retries
-                            .retry
-                            .lock()
-                            .unwrap()
-                            .retain(|_, until| *until > Instant::now());
-
                         for key in scheduler
                             .batch(keys, parallel - active.len(), |t| active.contains_key(t))
                         {
@@ -426,10 +314,10 @@ fn run() -> Result<()> {
                                 break;
                             }
                             let tenant = key.split('/').nth(1).unwrap().to_owned();
-                            let (runtime, mode, service, retries) =
-                                (&runtime, &mode, service.clone(), &retries);
+                            let (runtime, mode) = (&runtime, &mode);
                             let tools = NativeTools {
                                 guest: guest.as_ref(),
+                                #[cfg(feature = "github")]
                                 github: github.get(&key),
                                 assigned: routes.is_some(),
                             };
@@ -437,9 +325,7 @@ fn run() -> Result<()> {
                             active.insert(
                                 tenant,
                                 scope.spawn(move || {
-                                    if let Err(e) =
-                                        turn(runtime, &key, mode, service, retries, tools, shutdown)
-                                    {
+                                    if let Err(e) = turn(runtime, &key, mode, tools, shutdown) {
                                         eprintln!("worker turn {key}: {e}");
                                     }
                                 }),

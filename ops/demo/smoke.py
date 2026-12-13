@@ -279,7 +279,7 @@ def main():
         target = workdir / "target"
         env = {name: value for name, value in os.environ.items() if not name.startswith("REGIONAL_")}
         run(["cargo", "build", "--locked", "--target-dir", target,
-             "-p", "regional-server", "-p", "regional-worker"],
+             "-p", "regional-server", "-p", "regional-worker", "--features", "regional-worker/scripted-model"],
             ROOT, "server and worker build", 600, env=env)
         smoke(workdir, target / "debug/regional-server", target / "debug/regional-worker")
 

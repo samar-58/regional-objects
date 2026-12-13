@@ -1,12 +1,12 @@
 """Drive the real worker's HTTP ChatModel against a loopback TLS completions fixture."""
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, HTTPServer
-import importlib.util
 import json
 import os
 from pathlib import Path
 import secrets
 import sqlite3
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -18,14 +18,25 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / "ops/demo"))
 import smoke
 
-spec = importlib.util.spec_from_file_location("sandbox_drill", ROOT / "ops/sandbox-drill/drill.py")
-sandbox_drill = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(sandbox_drill)
-
 PATH = "/v1/chat/completions"
 MODEL = "drill-model"
 NOTE = "notes/current.txt"
 INDEX = "index.txt"
+
+
+def certs(d):
+    def openssl(*args):
+        subprocess.run(["openssl", *args], cwd=d, check=True, capture_output=True)
+
+    openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=drill CA",
+            "-addext", "basicConstraints=critical,CA:TRUE", "-keyout", "ca.key", "-out", "ca.pem")
+    openssl("req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=loopback", "-keyout", "key", "-out", "csr")
+    (d / "ext").write_text("subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n")
+    openssl("x509", "-req", "-in", "csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial",
+            "-days", "1", "-extfile", "ext", "-out", "cert")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(d / "cert", d / "key")
+    return ctx
 
 
 class Fixture(BaseHTTPRequestHandler):
@@ -112,7 +123,7 @@ def serve(stack, handler, ctx):
 
 def drill(d, target):
     with ExitStack() as stack:
-        ctx = sandbox_drill.certs(d)
+        ctx = certs(d)
         fixture, decoy = serve(stack, Fixture, ctx), serve(stack, Decoy, ctx)
         decoy.hits = 0
         fixture.origin = f"127.0.0.1:{fixture.server_port}"

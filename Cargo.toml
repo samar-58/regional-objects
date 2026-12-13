@@ -12,3 +12,5 @@ tempfile = "3"
 [workspace]
 resolver = "2"
 members = ["crates/*", "examples/*"]
+# Previous checkouts may still contain ignored build artifacts here.
+exclude = ["crates/sandbox"]

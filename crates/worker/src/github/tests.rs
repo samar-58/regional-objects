@@ -1,5 +1,5 @@
 use super::*;
-use crate::{turn, CleanupRetries, Mode, NativeTools};
+use crate::{turn, Mode, NativeTools};
 use agent_driver::{Driver, Reply, Scripted};
 use axum::{
     body::Bytes,
@@ -8,7 +8,6 @@ use axum::{
     Json, Router,
 };
 use regional_runtime::{Config, Runtime as Host};
-use regional_sandbox::Daytona;
 use std::{
     net::TcpListener,
     sync::{atomic::AtomicBool, Mutex},
@@ -101,14 +100,11 @@ fn model_workflow_recovers_existing_pr_after_reopen_without_a_sandbox() {
         )),
         key: KEY.into(),
     };
-    let denied = Arc::new(Daytona::new(HashMap::new()).unwrap());
     let advance = |object: &Object| {
         turn(
             &object.runtime,
             KEY,
             &Mode::Demo,
-            denied.clone(),
-            &CleanupRetries::default(),
             NativeTools {
                 github: Some(&client),
                 ..Default::default()

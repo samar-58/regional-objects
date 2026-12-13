@@ -1,7 +1,6 @@
 //! Tenant-scoped, offline workspace shells. Only the trusted runner sees this protocol.
 use crate::toolchain_image::Profile;
 use agent_driver::{Result, ShellResult, TreeResult, WorkspaceShell};
-use regional_sandbox::Daytona;
 use regional_workspace::{ArtifactCache, Tree};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -154,7 +153,7 @@ impl Config {
         }
     }
 
-    pub fn load(daytona: &Daytona) -> Result<Option<Self>> {
+    pub fn load() -> Result<Option<Self>> {
         let Some(path) = env::var_os("REGIONAL_GUEST_CONFIG") else {
             return Ok(None);
         };
@@ -209,9 +208,6 @@ impl Config {
                     .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
             {
                 return Err("invalid guest tenant".into());
-            }
-            if daytona.authorized(name) {
-                return Err("choose one exec backend per tenant".into());
             }
         }
         config.cache = ArtifactCache::configured(config.database().map(ToOwned::to_owned))?;
