@@ -167,6 +167,9 @@ class Drill:
     def state(self, name):
         return request(self.port, agent(name), self.token)
 
+    def sample_usage(self):
+        return sample(self.lib, self.process.pid) if self.lib else {}
+
     def upload(self, *args):
         return json.loads(subprocess.check_output([self.binary, *args], env=self.env(), cwd=self.work))
 
@@ -228,9 +231,8 @@ class Drill:
         while True:
             require(self.process.poll() is None and time.monotonic() - start < 40,
                     f"stalled {run}: {self.log.read_text()}")
-            if self.lib:
-                for key, value in sample(self.lib, self.process.pid).items():
-                    peaks[key] = round(max(peaks.get(key, 0), value), 2)
+            for key, value in self.sample_usage().items():
+                peaks[key] = round(max(peaks.get(key, 0), value), 2)
             state = self.state(name)
             call = state["calls"][-1]
             if state["runs"][-1]["status"] != "active":
