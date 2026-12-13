@@ -9,6 +9,7 @@ default = ["s3", "log"]
 s3 = ["regional-workspace/s3", "regional-runtime/regional-store", "dep:regional-store"]
 
 [dependencies]
+regional-verification = { path = "../verification" }
 regional-workspace = { path = "../workspace" }
 futures-util = "0.3"
 regional-replica = { path = "../replica", optional = true }

@@ -3,24 +3,10 @@
 use super::*;
 use regional_workspace::ArtifactCache;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Target {
-    tenant: String,
-    agent: String,
-    bun_cache: Option<Cache>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Cache {
-    layer: String,
-    lock_sha256: String,
-    package_sha256: String,
-}
+use regional_verification::{Check, Error, Target};
 
 #[derive(Default)]
-pub(crate) struct Verifiers(HashMap<String, Option<Cache>>);
+pub(crate) struct Verifiers(HashMap<String, Target>);
 
 impl Verifiers {
     pub(crate) fn parse(json: &str) -> io::Result<Self> {
@@ -31,31 +17,14 @@ impl Verifiers {
             if !valid(&t.tenant) || !valid(&t.agent) {
                 return Err(io::Error::other("invalid verification target"));
             }
-            if let Some(cache) = &t.bun_cache {
-                for hash in [&cache.layer, &cache.lock_sha256, &cache.package_sha256] {
-                    if hash.len() != 64
-                        || !hash
-                            .bytes()
-                            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-                    {
-                        return Err(io::Error::other("invalid verification cache digest"));
-                    }
-                }
-            }
+            t.validate().map_err(io::Error::other)?;
             let key = format!("agent/{}/{}", t.tenant, t.agent);
-            if configured.0.insert(key, t.bun_cache).is_some() {
+            if configured.0.insert(key, t).is_some() {
                 return Err(io::Error::other("duplicate verification target"));
             }
         }
         Ok(configured)
     }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Check {
-    command: String,
-    install: String,
 }
 
 fn unsupported(message: &str) -> ApiError {
@@ -67,40 +36,13 @@ fn unsupported(message: &str) -> ApiError {
     )
 }
 
-impl Cache {
-    fn check(&self, tree: &mut Tree) -> Api<()> {
-        for (name, hash) in [
-            ("bun.lock", &self.lock_sha256),
-            ("package.json", &self.package_sha256),
-        ] {
-            let bytes = tree.read_file(name).map_err(|e| match e {
-                "ENOENT" | "EISDIR" => unsupported("regular bun.lock and package.json required"),
-                _ => fs_err(e),
-            })?;
-            if format!("{:x}", Sha256::digest(bytes)) != *hash {
-                return Err(unsupported(
-                    "no verified cache for this manifest and lockfile",
-                ));
-            }
-        }
-        for name in ["node_modules", ".bun-cache", "bunfig.toml", ".npmrc"] {
-            match tree.file_info(name) {
-                Err("ENOENT") => (),
-                Ok(_) | Err("EISDIR") => {
-                    return Err(unsupported(
-                        "install requires clean dependency and configuration paths",
-                    ))
-                }
-                Err(e) => return Err(fs_err(e)),
-            }
-        }
-        Ok(())
+fn policy_error(error: Error) -> ApiError {
+    match error {
+        Error::Invalid(message) => ApiError::bad_request(message),
+        Error::Unsupported(message) => unsupported(message),
+        Error::Workspace(code) => fs_err(code),
     }
 }
-
-// The install runs first in the same offline guest. Never evaluate any of the
-// caller's command if the pinned dependency install fails.
-const INSTALL: &str = "/opt/tool/bin/bun install --frozen-lockfile --ignore-scripts --backend=copyfile --cache-dir /work/.bun-cache --registry=http://127.0.0.1:1 --silent || exit $?\n";
 
 pub(super) fn submit(
     app: &App,
@@ -123,49 +65,24 @@ pub(super) fn submit(
     }
     let check: Check = serde_json::from_slice(body)
         .map_err(|_| ApiError::bad_request("expected install and command"))?;
-    if check.command.trim().is_empty() || check.command.contains('\0') {
-        return Err(ApiError::bad_request("invalid verification command"));
-    }
-    let cache = match check.install.as_str() {
-        "none" => None,
-        "bun-frozen" => Some(
-            target
-                .as_ref()
-                .ok_or_else(|| unsupported("offline Bun cache unavailable"))?,
-        ),
-        _ => return Err(unsupported("unsupported install method")),
-    };
-    let command = if cache.is_some() {
-        format!("{INSTALL}{}", check.command)
-    } else {
-        check.command
-    };
-    if command.len() > 4096 {
-        return Err(ApiError::bad_request(
-            "verification command exceeds guest limit",
-        ));
-    }
     let rt = &app.runtime;
     let current = inspect(rt, source)?;
     if current["workspace"]["digest"] != q.head {
         return Err(conflict());
     }
-    if let Some(cache) = cache {
-        cache.check(
-            &mut Tree::open(artifacts.open(source).map_err(fs_err)?, &q.head).map_err(fs_err)?,
-        )?;
-    }
+    let mut tree = Tree::open(artifacts.open(source).map_err(fs_err)?, &q.head).map_err(fs_err)?;
+    let plan = target.plan(check, &mut tree).map_err(policy_error)?;
     artifacts
         .open(source)
         .map_err(fs_err)?
         .fork_into(&q.head, dest)
         .map_err(fs_err)?;
-    let digest = match cache {
+    let digest = match plan.mount {
         None => q.head.clone(),
-        Some(cache) => artifacts
+        Some((name, layer)) => artifacts
             .open(dest)
             .map_err(fs_err)?
-            .mount_layer(&q.head, ".bun-cache", &cache.layer)
+            .mount_layer(&q.head, name, layer)
             .map_err(fs_err)?,
     };
     let receipt = rt
@@ -174,7 +91,7 @@ pub(super) fn submit(
             &format!("ws:{}", q.id),
             json!({
                 "op":"verify_workspace", "base":base, "head":q.head, "source":q.source,
-                "digest":digest, "run_id":q.id, "command":command,
+                "digest":digest, "run_id":q.id, "command":plan.command,
             }),
         )
         .map_err(ApiError::from_runtime)?;
