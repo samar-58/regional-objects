@@ -1,10 +1,13 @@
 """One trusted test tenant. Keep both databases on one persistent volume."""
+from contextlib import closing
 import json
 import os
 from pathlib import Path
 import re
 import signal
+import sqlite3
 import subprocess
+import tempfile
 import time
 
 BIN = Path("/usr/local/bin")
@@ -17,6 +20,30 @@ AUTHORITY = DATA / "authority.sqlite"
 ARTIFACTS = DATA / "artifacts.sqlite"
 AGENT = "personal"
 TENANT = "owner"
+
+
+def backup_legacy_pair(authority, artifacts):
+    """Run under the exclusive volume mount before starting either writer."""
+    dest = authority.parent / "before-workspace-api"
+    if not authority.exists():
+        return
+    with closing(sqlite3.connect(artifacts.as_uri() + "?mode=ro", uri=True)) as db:
+        if db.execute("SELECT 1 FROM sqlite_schema WHERE name='workspace_uploads'").fetchone():
+            return
+    if dest.exists():
+        if not all((dest / src.name).is_file() for src in (authority, artifacts)):
+            raise SystemExit("Incomplete pre-upgrade backup")
+        return
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        for src in (authority, artifacts):
+            with closing(sqlite3.connect(src.as_uri() + "?mode=ro", uri=True)) as live, \
+                    closing(sqlite3.connect(Path(tmp) / src.name)) as copy:
+                live.backup(copy)
+                copy.execute("PRAGMA journal_mode=DELETE")
+                if copy.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                    raise SystemExit("Pre-upgrade database backup failed integrity check")
+        Path(tmp).rename(dest)
+    print("Verified pre-upgrade authority and artifact backups", flush=True)
 
 
 def prepare():
@@ -47,6 +74,7 @@ def prepare():
     result = json.loads(probe.stdout)
     if result["exit_code"] or result["text"] != "ready\n":
         raise SystemExit("Embedded guest failed its startup test")
+    backup_legacy_pair(AUTHORITY, ARTIFACTS)
     config = DATA / "guest.json"
     config.write_text(json.dumps(dict(embedded_v8=str(GUEST), workspace_db=str(ARTIFACTS),
                                       tenants=[TENANT], wasm_baseline_only=True)))

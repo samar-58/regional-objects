@@ -165,6 +165,10 @@ pub struct Tree {
 }
 
 impl Tree {
+    /// The root manifest of a directory with no entries is the JSON object {}.
+    pub fn empty_digest() -> String {
+        store::digest(Kind::Dir, b"{}")
+    }
     pub fn empty(store: Store) -> Self {
         let mut root = Node::cold(Entry::fresh(Kind::Dir, 0o755));
         root.children = Some(BTreeMap::new());

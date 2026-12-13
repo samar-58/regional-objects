@@ -15,7 +15,7 @@ Use `/v1/agent/{name}/workspace` as the prefix. Encode all parameters in the que
 
 | Method and suffix | Parameters and body | Result |
 | --- | --- | --- |
-| GET prefix | None | `workspace: {digest, generation}` and `versions` with recent roots, named checkpoints and repository origin when present |
+| GET prefix | None | `workspace: {digest, generation}`, `empty` indicating no root directory entries, and `versions` with recent roots, named checkpoints and repository origin when present |
 | GET `/files` | `path`, optional `head`. Accepts one `Range: bytes=start-end` or `bytes=start-` | Raw bytes with `x-file-size` and `x-workspace-root`. A satisfiable range returns 206. A range starting at EOF returns 416 with `Content-Range: bytes */size` |
 | PUT `/files` | `id, base, generation, path` and up to 8 MiB of raw bytes | Atomic replacement with a new root |
 | POST `/uploads` | `id, base, generation, path, size, sha256` with lowercase whole-file SHA-256 | Session ID and part size of 262144 bytes |

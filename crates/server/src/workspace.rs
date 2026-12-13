@@ -285,7 +285,8 @@ pub(super) async fn handle(
         };
         match (method.as_str(), op.as_str()) {
             ("GET", "") => Ok(result(
-                json!({"workspace":state["workspace"],"versions":state["versions"]}),
+                json!({"workspace":state["workspace"],"versions":state["versions"],
+                       "empty":state["workspace"]["digest"] == Tree::empty_digest()}),
             )),
             ("GET", "receipts") if valid(&q.id) => {
                 let receipt = rt

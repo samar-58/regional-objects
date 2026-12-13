@@ -2021,6 +2021,7 @@ async fn workspace_resumes_rejects_stale_uploads_and_forks_by_reference() {
             StatusCode::FORBIDDEN
         );
     }
+    assert_eq!(wjson(&api, Method::GET, WS, "").await["empty"], false);
     let cp = format!("{WS}/checkpoints?id=cp&name=original&{query}");
     wjson(&api, Method::POST, &cp, "").await;
     let data = "a".repeat(regional_workspace::CHUNK);
