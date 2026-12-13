@@ -4,6 +4,8 @@
 
 **Start here.** Give a named Regional Object a durable Linux workspace where an agent can run a project's tests, repair a failure, fork a working copy and recover on another worker. An idle project should require no running guest.
 
+**Ferry verification runs only on Regional Objects.** Do not integrate E2B or any other external sandbox provider, even as an optional fallback. Keep project execution inside the runtime's isolated workers. If a check needs an unavailable toolchain, dependency or browser, report it as unsupported. Never count a skipped check as a pass.
+
 - Milestones 1 and 2 cover the [offline Node drill](../qualification/unkernel/durable-node.md) and [verified image measurements](../qualification/unkernel/node-startup.md).
 - Milestone 3 covers [incremental edits](../qualification/unkernel/workspace-chunks.md), [recovery on a fresh Linux VM](../qualification/unkernel/workspace-recovery.md) and [storage inventory](../qualification/unkernel/workspace-gc.md). Keep live deletion disabled. Independent physical host recovery remains open.
 - Milestone 4 covers [Python](../qualification/unkernel/durable-python.md), [local Git](../qualification/unkernel/durable-git.md), [Bun](../qualification/unkernel/durable-bun.md), [frozen installs](../qualification/unkernel/bun-cache.md), [packed Git repositories](../qualification/unkernel/git-packs.md), [Linux resource limits](../qualification/unkernel/linux-toolchains.md), [two concurrent tenants](../qualification/unkernel/linux-neighbors.md) and [shared queue routing](../qualification/unkernel/worker-selection.md).
@@ -103,6 +105,8 @@ The [file implementation](../crates/workspace/src/file.rs) and [tests](../crates
 **Shared queues qualified locally on macOS arm64, 13 December 2026.** The baseline at `e1eff31` reproduced a delayed worker cancellation reaching a later call and ten arrivals overtaking a waiting job. At `8b97f6b` the [regression drill](../ops/demo/README.md#shared-queue-regression-drill) passed on [SQLite](../qualification/unkernel/worker-selection-sqlite.json) and the [three-replica log](../qualification/unkernel/worker-selection-log.json). A worker denial now checks the next pending call and previous attempt. A client can still cancel its run. Missing local grants defer without an assignment. Only a compatible worker can consume a pinned retry.
 
 Two workers with the same tenant grant ran Python and Bun on separate agents. The exact Bun route waited while only the tenant's Python pool was available. The [scheduler](../crates/worker/src/schedule.rs) admitted the waiting name second in both the tenant and object arrival tests. The [decision record](../qualification/unkernel/worker-selection.md) covers scope and rollout. Repeat under a Linux parent budget with one worker killed after a private write. Verify that the peer publishes, the replacement uses the pinned image and every guest exits.
+
+**Native project verification tested locally, 13 December 2026.** The [verification API](project-verification.md) queues a check on a fork of a pinned source in one destination transaction. The [offline Bun drill](../qualification/unkernel/verification.md) covered frozen installation, failure, repair, stale reports, cancellation and artifact retrieval on both authorities. The next dependency test should exercise a representative project with transitive packages, a missing archive and a changed manifest. Keep browser checks unsupported until they work in the runtime.
 
 ## Further engine experiments
 

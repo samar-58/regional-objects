@@ -35,7 +35,7 @@ A lost or timed-out response may follow a committed write. Retry with the origin
 
 ## Workspace API
 
-Configure [shared S3 artifact storage](../../docs/workspace-s3.md) or set `REGIONAL_WORKSPACE_DB` to the absolute path of the existing worker artifact database to enable `/v1/agent/{name}/workspace` for credentials with `external_tools` and the corresponding object grant. The [workspace API guide](../../docs/workspace-api.md) covers upgrade order, streaming imports, upload resume, range reads, pinned diffs, checkpoints, forks and publication receipts.
+Configure [shared S3 artifact storage](../../docs/workspace-s3.md) or set `REGIONAL_WORKSPACE_DB` to the absolute path of the existing worker artifact database to enable `/v1/agent/{name}/workspace` for credentials with `external_tools` and the corresponding object grant. The [workspace API guide](../../docs/workspace-api.md) covers upgrade order, streaming imports, upload resume, range reads, pinned diffs, checkpoints, forks and publication receipts. To enable [native project verification](../../docs/project-verification.md), set `REGIONAL_VERIFIERS` to the list of dedicated scratch agents and optional verified Bun caches. The list defaults to empty.
 
 ## Internal worker API
 

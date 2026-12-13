@@ -1,0 +1,29 @@
+# Native verification on a pinned fork
+
+**Local qualification, 13 December 2026.** The [public API](../../docs/project-verification.md) and [drill](verification.py) at `2d16ac9` on `feat/native-verification` used an embedded arm64 Bun 1.3.1 worker on macOS. [SQLite](verification-sqlite.json) and the [three-replica log](verification-log.json) agreed on all source and output digests, execution fingerprints, exit codes and freshness decisions. Both used local SQLite artifacts. This is a trusted synthetic workload.
+
+## Evidence
+
+The [preparation command](../../ops/prepare_bun_cache.py) verified a local `is-number@7.0.0` archive and created a tenant layer. The project had no cache or installed packages. Its manifest included a postinstall hook that would have created a marker. Each check required that marker and the previous bundle to be absent before running tests.
+
+1. A clean installation passed four tests and built a bundle. The bundle matched the independent [prepared dependency control](bun-cache.md) with SHA-256 `30a9c777a0618f0e21e45335e7f1aedf9d3641bbc16d266432db88609beaea22`.
+2. A second verification pinned the clean revision. Before worker startup, a source edit broke the zero boundary. The check still built the original bytes, but its report returned `source_current: false` and `ok: false`. After the scratch agent advanced, the earlier report returned no output root.
+3. Checking the broken revision produced exactly one failing test and exit 1. No build artifact was present at that output root.
+4. The repair was queued before restarting the owner. A fresh worker and owner reproduced the original tree and bundle. Each check completed on attempt one and left the source agent's entire inspection unchanged.
+5. A cancelled check returned no output or pass. Existing `node_modules` and changed lockfile bytes each produced HTTP 422 before publication. Reposting each original request with the stale scratch generation produced HTTP 409.
+
+Each backend ran four commands, each with a cold worker and a 192 MiB guest. The three successful executions per backend include the stale control. Worker startup through observed completion for those three had median / nearest-rank p95 of 1,824 / 1,831 ms on SQLite and 1,805 / 1,819 ms on the log. These timings exclude fork admission and include polling. The reports separate startup to claim, claim, execution and publication. The failure cases are recorded separately. There were no warm samples.
+
+The maximum sampled guest RSS was 264.52 MiB and maximum combined worker and guest RSS was 279.27 MiB. Sampling at report polls can miss peaks and double-count shared pages. No guest remained after each publication. The first build stored 12,809 new artifact bytes on each backend. The repeated clean and repaired builds stored zero new bytes. The reports include image reads, workspace reads and cache counters.
+
+## Reproduce
+
+Follow the [Bun preparation guide](durable-bun.md#reproduce) through creation of the release binaries and `$work/tools`. Use `--offline` on toolchain preparation with a populated cache. From the repository root run
+
+```sh
+python3 -B ops/test_prepare_bun_cache.py
+python3 -B qualification/unkernel/verification.py "$work/tools" --backend sqlite
+python3 -B qualification/unkernel/verification.py "$work/tools" --backend log
+```
+
+The drill uses temporary databases, random credentials, loopback and an offline guest. Keep verification opt-in. Before deployment test larger dependency graphs, actual deployment resource budgets and sustained verifier reuse. The verification agent retains history and storage. To roll back, disable new admissions, drain the queue and remove the verifier configuration. No production data or deployment settings changed.

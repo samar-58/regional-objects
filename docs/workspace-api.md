@@ -11,7 +11,7 @@ A tree-backed agent has a current root, identified by its SHA-256 digest and a g
 
 ## Requests
 
-Use `/v1/agent/{name}/workspace` as the prefix. Encode all parameters in the query string. Send no body unless specified. Mutations require a fresh `id` of 1–64 ASCII letters, digits, underscores or hyphens. Reuse a session ID for its upload parts and commit. Store the ID before sending a mutation. Read the current root before an edit and use its `base` digest and `generation` on publication. An active run or stale base causes HTTP 409. Re-read and reconcile before retrying.
+Use `/v1/agent/{name}/workspace` as the prefix. Encode all parameters in the query string. Send no body unless specified. The [verification guide](project-verification.md) covers isolated checks and deployment settings. Mutations require a fresh `id` of 1–64 ASCII letters, digits, underscores or hyphens. Reuse a session ID for its upload parts and commit. Store the ID before sending a mutation. Read the current root before an edit and use its `base` digest and `generation` on publication. An active run or stale base causes HTTP 409. Re-read and reconcile before retrying.
 
 | Method and suffix | Parameters and body | Result |
 | --- | --- | --- |
@@ -27,6 +27,8 @@ Use `/v1/agent/{name}/workspace` as the prefix. Encode all parameters in the que
 | POST `/checkpoints` | `id, base, generation, name` | Save the current root and its origin under an unused name |
 | POST `/restore` | `id, base, generation, name` | Restore a checkpoint at a new generation, including its origin |
 | POST `/fork` on destination | `id, base, generation, source, head`. Use the destination base and source head | Replace the destination with a private writable tree. Its manifests reference the original immutable data. GitHub publication settings are cleared |
+| POST `/verify` on a registered destination | `id, base, generation, source, head` and JSON containing `install` and `command` | Atomically replace the destination with the pinned fork and queue an offline check |
+| GET `/verify` on the destination | `id` | Current check result, original source digest, freshness and available artifact root |
 | GET `/receipts` | `id` | Look up the owner's publication decision in `reply`. A missing receipt can mean an in-flight request or expired history |
 
 Every page and file in one export should use the same head. Check the returned roots, counts and lengths. If a pin expires, discard the incomplete export. The owner retains the current root, the import origin, 64 previous distinct roots and up to 64 immutable named checkpoints. A checkpoint does not advance the generation. Its name accepts 1–64 ASCII letters, digits, periods, hyphens or underscores. A fork links reachable hashes in one transaction. Each destination can hold at most 250,000 links.

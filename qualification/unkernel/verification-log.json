@@ -1,0 +1,277 @@
+{
+  "backend": "log",
+  "calls": [
+    {
+      "id": "clean",
+      "head": "412488b2c1bbe700964fe9044f94b90b7217fd280b1bda5ba1afb311cb70bbf7",
+      "current": true,
+      "ok": true,
+      "exit": 0,
+      "output": "419a58700839ae9768a57f799e0599a904e6b00dd6abe4f37c43a5e33ded454f",
+      "attempt": 1,
+      "image": "b41a3334e2ce6660eeef3208ce34fb8d64e5f13a46f63eab5b4fce6c7d37aa30",
+      "elapsedMs": 1804,
+      "peak": {
+        "guests": 1,
+        "workerRssMiB": 17.25,
+        "largestGuestRssMiB": 264.52,
+        "totalRssMiB": 279.27,
+        "totalFootprintMiB": 224.85
+      },
+      "idle": {
+        "guests": 0,
+        "workerRssMiB": 15.06,
+        "largestGuestRssMiB": 0.0,
+        "totalRssMiB": 15.06,
+        "totalFootprintMiB": 7.47
+      },
+      "startToClaimMs": 520,
+      "claimMs": 2,
+      "executionMs": 1208,
+      "publishMs": 2,
+      "guest": {
+        "bootMs": 25,
+        "commandMs": 883,
+        "compileMs": 12,
+        "firstWorkspaceMs": 288,
+        "imageBytes": 83711744,
+        "imageRpcUs": 70467,
+        "indexedBytes": 175265536,
+        "prepareUs": 177920,
+        "spawnUs": 1857,
+        "startupMs": 64,
+        "supervisedMs": 1024,
+        "toWorkspaceUs": 535283,
+        "toolBytesRead": 36833024,
+        "workspaceRequests": 234,
+        "workspaceRpcUs": 3368
+      },
+      "staging": {
+        "blobs_read": 9,
+        "bytes_fetched": 11969,
+        "bytes_read": 10612,
+        "bytes_rechecked": 0,
+        "bytes_staged": 12809,
+        "bytes_stored": 12809,
+        "cache_hits": 0,
+        "manifests_read": 3,
+        "new_objects": 9
+      },
+      "bundleSha256": "30a9c777a0618f0e21e45335e7f1aedf9d3641bbc16d266432db88609beaea22"
+    },
+    {
+      "id": "stale",
+      "head": "412488b2c1bbe700964fe9044f94b90b7217fd280b1bda5ba1afb311cb70bbf7",
+      "current": false,
+      "ok": false,
+      "exit": 0,
+      "output": "419a58700839ae9768a57f799e0599a904e6b00dd6abe4f37c43a5e33ded454f",
+      "attempt": 1,
+      "image": "b41a3334e2ce6660eeef3208ce34fb8d64e5f13a46f63eab5b4fce6c7d37aa30",
+      "elapsedMs": 1805,
+      "peak": {
+        "guests": 1,
+        "workerRssMiB": 17.62,
+        "largestGuestRssMiB": 252.39,
+        "totalRssMiB": 269.92,
+        "totalFootprintMiB": 212.83
+      },
+      "idle": {
+        "guests": 0,
+        "workerRssMiB": 17.62,
+        "largestGuestRssMiB": 0.0,
+        "totalRssMiB": 17.62,
+        "totalFootprintMiB": 7.7
+      },
+      "startToClaimMs": 552,
+      "claimMs": 2,
+      "executionMs": 1184,
+      "publishMs": 2,
+      "guest": {
+        "bootMs": 24,
+        "commandMs": 888,
+        "compileMs": 12,
+        "firstWorkspaceMs": 283,
+        "imageBytes": 83842816,
+        "imageRpcUs": 72227,
+        "indexedBytes": 175265536,
+        "prepareUs": 165685,
+        "spawnUs": 1824,
+        "startupMs": 62,
+        "supervisedMs": 1013,
+        "toWorkspaceUs": 515805,
+        "toolBytesRead": 36833024,
+        "workspaceRequests": 234,
+        "workspaceRpcUs": 3624
+      },
+      "staging": {
+        "blobs_read": 9,
+        "bytes_fetched": 11969,
+        "bytes_read": 10612,
+        "bytes_rechecked": 12809,
+        "bytes_staged": 12809,
+        "bytes_stored": 0,
+        "cache_hits": 0,
+        "manifests_read": 3,
+        "new_objects": 0
+      },
+      "bundleSha256": "30a9c777a0618f0e21e45335e7f1aedf9d3641bbc16d266432db88609beaea22"
+    },
+    {
+      "id": "broken",
+      "head": "2cd453cb0d9d4b79a9b482c07243a2d872b98d53b75e59bdfe878c32ee2d0358",
+      "current": true,
+      "ok": false,
+      "exit": 1,
+      "output": "5a7b85bde1b6a7ea9b1c41f9b15d55229f1f345a4d764ef0c4d1f0b6b78cc2dc",
+      "attempt": 1,
+      "image": "b41a3334e2ce6660eeef3208ce34fb8d64e5f13a46f63eab5b4fce6c7d37aa30",
+      "elapsedMs": 1816,
+      "peak": {
+        "guests": 1,
+        "workerRssMiB": 17.52,
+        "largestGuestRssMiB": 228.17,
+        "totalRssMiB": 245.53,
+        "totalFootprintMiB": 188.52
+      },
+      "idle": {
+        "guests": 0,
+        "workerRssMiB": 17.52,
+        "largestGuestRssMiB": 0.0,
+        "totalRssMiB": 17.52,
+        "totalFootprintMiB": 7.59
+      },
+      "startToClaimMs": 542,
+      "claimMs": 2,
+      "executionMs": 1034,
+      "publishMs": 2,
+      "guest": {
+        "bootMs": 24,
+        "commandMs": 740,
+        "compileMs": 11,
+        "firstWorkspaceMs": 295,
+        "imageBytes": 80566016,
+        "imageRpcUs": 66253,
+        "indexedBytes": 175265536,
+        "prepareUs": 158950,
+        "spawnUs": 1739,
+        "startupMs": 62,
+        "supervisedMs": 869,
+        "toWorkspaceUs": 521423,
+        "toolBytesRead": 35890944,
+        "workspaceRequests": 158,
+        "workspaceRpcUs": 2633
+      },
+      "staging": {
+        "blobs_read": 8,
+        "bytes_fetched": 11907,
+        "bytes_read": 10550,
+        "bytes_rechecked": 10228,
+        "bytes_staged": 11085,
+        "bytes_stored": 857,
+        "cache_hits": 0,
+        "manifests_read": 3,
+        "new_objects": 1
+      }
+    },
+    {
+      "id": "repair",
+      "head": "412488b2c1bbe700964fe9044f94b90b7217fd280b1bda5ba1afb311cb70bbf7",
+      "current": true,
+      "ok": true,
+      "exit": 0,
+      "output": "419a58700839ae9768a57f799e0599a904e6b00dd6abe4f37c43a5e33ded454f",
+      "attempt": 1,
+      "image": "b41a3334e2ce6660eeef3208ce34fb8d64e5f13a46f63eab5b4fce6c7d37aa30",
+      "elapsedMs": 1819,
+      "peak": {
+        "guests": 1,
+        "workerRssMiB": 17.56,
+        "largestGuestRssMiB": 253.92,
+        "totalRssMiB": 271.39,
+        "totalFootprintMiB": 214.18
+      },
+      "idle": {
+        "guests": 0,
+        "workerRssMiB": 17.56,
+        "largestGuestRssMiB": 0.0,
+        "totalRssMiB": 17.56,
+        "totalFootprintMiB": 7.64
+      },
+      "startToClaimMs": 548,
+      "claimMs": 2,
+      "executionMs": 1176,
+      "publishMs": 2,
+      "guest": {
+        "bootMs": 24,
+        "commandMs": 882,
+        "compileMs": 11,
+        "firstWorkspaceMs": 287,
+        "imageBytes": 83842816,
+        "imageRpcUs": 69877,
+        "indexedBytes": 175265536,
+        "prepareUs": 166044,
+        "spawnUs": 1781,
+        "startupMs": 62,
+        "supervisedMs": 1005,
+        "toWorkspaceUs": 520966,
+        "toolBytesRead": 36833024,
+        "workspaceRequests": 234,
+        "workspaceRpcUs": 3330
+      },
+      "staging": {
+        "blobs_read": 9,
+        "bytes_fetched": 11969,
+        "bytes_read": 10612,
+        "bytes_rechecked": 12809,
+        "bytes_staged": 12809,
+        "bytes_stored": 0,
+        "cache_hits": 0,
+        "manifests_read": 3,
+        "new_objects": 0
+      },
+      "bundleSha256": "30a9c777a0618f0e21e45335e7f1aedf9d3641bbc16d266432db88609beaea22"
+    }
+  ],
+  "manifestSha256": "90a744eb84037a8febe7ec9b31b09df5e6d7d6746830f313e35ad801991fb810",
+  "guestSha256": "20eccee985f40ac414411ebeebc9459fa7933c2383de37d0ac54213ed916aebb",
+  "workerSha256": "a69e3632b41bde5eedae45af3760097f1dea2adfa25d1da31e40cc0d25f658e5",
+  "source": "2d16ac909da356e1a8c60744b299a2ca9d2add22",
+  "branch": "feat/native-verification",
+  "macosIsolation": {
+    "rss_limit_mib": 768
+  },
+  "callsPerGuest": 1,
+  "machine": "arm64",
+  "os": "macOS-26.0.1-arm64-arm-64bit-Mach-O",
+  "compiler": "tiered",
+  "arm64Jit": true,
+  "skipped": [],
+  "cache": {
+    "layer": "259fe0c9a9b1e786d816787f4c0e830c5d4ec969c90c22b5d361de6686802d98",
+    "package_sha256": "c2f26a750233b896d7bdfd7bab54922ad4ec2364cd610641f088bf1fef455072",
+    "lock_sha256": "3c431f99f4c1ae445d2919afa33aa69f36233e3fd6c4fb175bc209671fb130a0"
+  },
+  "serverSha256": "3136f67f150360357cc5145a0d7d44eb679e88ac21fb7125b5962beb5f080fab",
+  "project": {
+    "artifacts": {
+      "blobs_read": 0,
+      "bytes_fetched": 0,
+      "bytes_read": 0,
+      "bytes_rechecked": 0,
+      "bytes_staged": 1610,
+      "bytes_stored": 1610,
+      "cache_hits": 0,
+      "manifests_read": 0,
+      "new_objects": 6
+    },
+    "workspace": {
+      "digest": "412488b2c1bbe700964fe9044f94b90b7217fd280b1bda5ba1afb311cb70bbf7",
+      "generation": 0
+    }
+  },
+  "cancelled": true,
+  "changedLockRejected": true,
+  "existingModulesRejected": true,
+  "sourceUnchangedByChecks": true
+}

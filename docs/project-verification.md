@@ -1,0 +1,60 @@
+# Native project verification
+
+Ferry can check a pinned project without sending the source to a build provider. One [workspace request](workspace-api.md) replaces a dedicated verification agent's tree with a writable fork and queues one offline command. The owner commits both changes in one turn. Installation, tests and builds run inside the worker's disposable Linux guest. Only the verification agent receives the edits, including edits made before a nonzero exit.
+
+## Client contract
+
+Use the same tenant bearer credential with `external_tools: true` and grants for both agents. In this example the user's source agent is `project` and the dedicated scratch agent is `checks`.
+
+1. Read `GET /v1/agent/project/workspace` and `GET /v1/agent/checks/workspace`. Save the source digest as `head`, the scratch digest as `base` and the scratch generation as `generation`. Review any archive import skips before claiming full project coverage.
+2. Persist a new unique check ID before sending the request. A UUID fits the 64-character limit. This is also the scratch run ID. Never reuse it for a different check.
+3. Send the following request with the captured values. Use `&&` to stop on the first failed stage. The guest receives one shell command and reports its exit code and combined bounded output.
+
+```http
+POST /v1/agent/checks/workspace/verify?id=check-1&source=project&head=<source-digest>&base=<scratch-digest>&generation=<scratch-generation>
+Content-Type: application/json
+Authorization: Bearer <tenant-token>
+
+{"install":"bun-frozen","command":"bun test && bun build main.js --target=bun --outfile=dist/app.js"}
+```
+
+`install` is required. Use `none` to run only the supplied command, such as a BusyBox check. Use `bun-frozen` for a registered Bun dependency cache. The server checks the exact bytes of `package.json` and `bun.lock` and refuses existing root entries named `node_modules`, `.bun-cache`, `.npmrc` or `bunfig.toml`. It attaches the pinned layer only to the fork. Bun installs with a frozen lock, copyfile backend and lifecycle scripts disabled. A failed install stops the command. The guest has no external network. Treat project code, including tests, as executable input.
+
+A 200 response with `accepted: true` means queued. `workspace` is the scratch input after the fork, including any cache. `verification` records the run ID, source name and original source digest. A stale head, stale destination generation or busy destination returns 409. Missing or unsupported install capabilities return 422 with `unsupported_verification`. Show this as unsupported. Do not silently skip the check or dispatch elsewhere.
+
+4. Poll `GET /v1/agent/checks/workspace/verify?id=check-1` with backoff. The response below is illustrative.
+
+```json
+{
+  "verification": {"source":"project","head":"<source-digest>","run_id":"check-1"},
+  "status":"completed",
+  "source_current":true,
+  "ok":true,
+  "result":{"ok":true,"exit_code":0,"text":"4 pass\n0 fail\n"},
+  "output":{"digest":"<build-digest>","generation":2}
+}
+```
+
+- Wait while the call is `pending` or `started`. An absent matching worker can leave a run pending. To stop it, send the normal `cancel` event with the run ID to `/v1/agent/checks/events`.
+- Require top-level `ok: true` and the expected ID and head. A completed command can have a nonzero exit. An exit of zero for a stale source still gives `ok: false`. Recheck the digest when publishing or displaying a saved pass. Source reads and the destination transaction are separate.
+- If the check passed and `output` is present, read artifacts on the scratch agent, e.g. `GET /v1/agent/checks/workspace/files?path=dist%2Fapp.js&head=<build-digest>`. Collect them before reusing the agent. A report omits the output root by returning `null` after the destination advances. Never substitute the latest files. A failed check may also have a diagnostic tree.
+- If submission times out, query the report and `GET /v1/agent/checks/workspace/receipts?id=check-1`. A retry of the original POST may return 409 after admission. Verify the receipt matches the intended operation. A missing receipt can still mean in flight. Keep the original request and ID for retries. Save completed reports in the client. The agent retains 32 recent runs and the owner has bounded receipt retention. Expired reports may return 410 or 404.
+
+## Operator setup
+
+Use a trusted, single-tenant deployment for this first release. Upgrade owners before enabling the endpoint. [Configure workspace storage](workspace-api.md#enable-and-upgrade) for owner and workers. Prepare a separate scratch agent with `regional-worker import-workspace agent/acme/checks` once. **Every accepted check replaces that agent's working tree.** Never register a user's project as a verifier. Use a dedicated scratch agent per project or trust boundary. Its files, history, receipts and storage quota persist across checks. A fork includes all source files, so keep credentials and sensitive materials outside the source workspace.
+
+Set `REGIONAL_VERIFIERS` on the owner to a JSON array of designated destinations. The default is empty. For checks without installation, use `[{"tenant":"acme","agent":"checks"}]`. Use [worker routing](../crates/worker/README.md#shared-queue-routing) to assign the agent to the intended embedded profile. Routes and grants must match across the deployment. The server does not probe live worker availability.
+
+For a frozen install use the [Bun 1.3.1 profile](../qualification/unkernel/durable-bun.md#reproduce) and a trusted preparation machine with the matching worker and artifact store. Place reviewed, integrity-pinned npm archives in a local directory as `name-version.tgz`. With `REGIONAL_GUEST_CONFIG` pointing to the authorized worker configuration, run from the repository root.
+
+```sh
+python3 -B ops/prepare_bun_cache.py /path/to/project /path/to/archives \
+  --tenant acme --agent checks
+```
+
+The [preparation tool](../ops/prepare_bun_cache.py) reads existing archives, checks their SHA-512 integrity and package identities, and invokes the worker's `import-layer`. It never executes package scripts or downloads dependencies. Review its printed JSON, merge the entry into `REGIONAL_VERIFIERS` and restart the owner. Each destination accepts one cache binding. Review and repeat preparation after a manifest or lock change. Existing queued checks keep their original inputs.
+
+The helper supports a single-project Bun v1 text lock with simple unscoped npm records and one stable version per package. It bounds preparation to 256 packages, 8 MiB per file and 64 MiB of expanded tar streams. Scoped or aliased packages, native modules, links, lifecycle-dependent installs and general dependency resolution remain outside this path. The [local drill](../qualification/unkernel/verification.md) covers one real pure JavaScript package.
+
+The request body is limited to 8 KiB. The command including the install prefix and the result text each have a 4 KiB limit. Installation and the command share the 20-second guest deadline. Use a client timeout and cancellation policy. Browser rendering, screenshots, long builds and registry downloads are unsupported. Removing the verifier setting stops new submissions. Drain or cancel existing runs before removing their worker profiles. No storage version change is required.
