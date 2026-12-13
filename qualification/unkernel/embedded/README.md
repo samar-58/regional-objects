@@ -33,6 +33,22 @@ The MCP client and JS test harness use Node. Run the MCP demo separately from `c
 
 The worker needs only the built executable for the embedded guest. Point [the worker config](../../../crates/worker/README.md#offline-guest-and-external-agents) at a trusted read-only copy. The deployment digest covers the whole executable, the guest JIT setting and the Wasm compiler profile. Drain outstanding claims before a rebuild or engine change. Requalify after SDK updates because the bundled chunk and its exports are private implementation details. Review the bundled Linux, SDK and V8 distribution obligations before shipping the binary.
 
+## Chromium profile
+
+The `chromium` profile is experimental. Keep browser verification disabled until an isolated guest on the intended pool has returned all three captures and the expected diagnostics within the execution budget. A worker can verify an image's integrity before claiming work. Rendering also depends on the selected binaries, guest kernel and deployment limits.
+
+On a trusted preparation machine, stage reviewed Linux arm64 files in a directory outside the project. Include `bin/node`, `bin/chromium`, `node_modules/playwright-core` with its dependencies, shared libraries in `lib` and optional assets in `share`. Use regular files. The [offline packer](../../../ops/prepare_chromium_profile.py) adds the repository's [launcher](../../../profiles/chromium/bin/preview) and [capture script](../../../profiles/chromium/preview.mjs) and rejects links and replacements for these files.
+
+Place the pinned `debian.erofs` in an output directory, then run the following command from the repository root with Python 3.11 or later.
+
+```sh
+python3 -B ops/prepare_chromium_profile.py /reviewed/browser /opt/regional/chromium
+```
+
+The packer checks the [bundled Debian digest](src/chromium-toolchain.json), writes a new `chromium.img` and prints an `execution_profile` object. Merge it into the [guest configuration](../../../crates/worker/README.md#offline-guest-and-external-agents) alongside the embedded executable, tenant grants and workspace storage. Retain the reviewed SHA-256 and size when moving the image to another host. Only the absolute directory changes on relocation. Keep the worker and guest binaries in sync, then route the dedicated preview agent to a `chromium` pool.
+
+The image has a 1 MiB padded UTF-8 JSON index of relative path and length pairs followed by regular file data, with a total limit of 512 MiB. The worker hashes both images at startup and checks every block it sends. Each fresh guest sees a read-only `/opt/tool` mount, a writable fork at `/work` and 512 MiB of Linux memory. Changing the runtime pin changes the deployment fingerprint. Drain outstanding claims before rotating the profile.
+
 ## Wasmtime compatibility
 
 Run the [probe](../wasmtime_probe.py) from the repository root with `uv run --no-project --with wasmtime==51.0.0 python qualification/unkernel/wasmtime_probe.py`. It uses the Python binding to the native Wasmtime engine as a small test host. It never grants a host directory or invokes a system shell.

@@ -29,7 +29,7 @@ For mixed deployments, give **every worker on the queue** the same deployment-ow
 ]
 ```
 
-Start each pool with its own [guest configuration](#offline-guest-and-external-agents), grants and the usual owner settings. For the data pool, for example, the guest configuration needs `python_toolchain`, workspace storage and a grant for `acme`.
+Start each pool with its own [guest configuration](#offline-guest-and-external-agents), grants and the usual owner settings. The data pool needs the `python` execution profile, workspace storage and a grant for `acme`.
 
 ```sh
 REGIONAL_WORKER_ROUTES=/etc/regional/routes.json REGIONAL_WORKER_POOL=data \
@@ -106,7 +106,7 @@ For a mounted workspace, set one deployment-owned `execution_profile` in the gue
 }
 ```
 
-Node, Python and Bun use built-in image pins. Chromium requires the operator to supply a trusted `runtime` pin with the image size and SHA-256 digest. See the [embedded host guide](../../qualification/unkernel/embedded/README.md) for deployment details. Existing installations can use the following equivalent settings.
+Node, Python and Bun use built-in image pins. Chromium requires the operator to supply a trusted `runtime` pin with the image size and SHA-256 digest. See [preparing the browser profile](../../qualification/unkernel/embedded/README.md#chromium-profile) for the packaging and qualification steps. Existing installations can use the following equivalent settings.
 
 For the [experimental offline Node project](../../qualification/unkernel/durable-node.md), add `"node_toolchain": "/opt/regional/node"` to an embedded worker with workspace storage. This selects the 192 MiB Debian guest for all its granted tenants and requires a mounted tree. Keep the pinned `node` and `debian.erofs` files in a trusted, immutable directory. Prepare project dependencies separately in the workspace.
 
