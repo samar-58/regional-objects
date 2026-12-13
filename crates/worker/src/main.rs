@@ -6,6 +6,7 @@ mod github;
 mod guest;
 #[cfg(target_os = "linux")]
 mod linux;
+mod routing;
 mod runtime;
 mod schedule;
 #[cfg(test)]
@@ -145,6 +146,7 @@ impl CleanupRetries {
 struct NativeTools<'a> {
     guest: Option<&'a guest::Config>,
     github: Option<&'a Arc<regional_github::Github>>,
+    assigned: bool,
 }
 fn turn(
     runtime: &Arc<dyn WorkerRuntime>,
@@ -165,7 +167,9 @@ fn turn(
         key: key.into(),
     };
     let guest = tools.guest.filter(|cfg| cfg.tenants.contains(&tenant));
-    let authorized = service.authorized(&tenant) || guest.is_some();
+    // An explicitly routed guest must never fall back to a remote executor.
+    let remote_allowed = (!tools.assigned || tools.guest.is_none()) && service.authorized(&tenant);
+    let authorized = remote_allowed || guest.is_some();
     let mut remote = Remote {
         object: object.clone(),
         tenant,
@@ -207,9 +211,7 @@ fn turn(
     if shutdown.load(Ordering::Acquire) {
         return Ok(());
     }
-    // Select the model capability by tenant before any claim. A tenant
-    // without one gets a zero model budget: its next model call is reported
-    // blocked without a claim or provider request and its run is cancelled.
+    // Select the model capability by tenant before any claim.
     let capability = mode.capability(&remote.tenant);
     let (max_requests, sandbox_budget) = capability
         .as_ref()
@@ -257,13 +259,43 @@ fn turn(
         } else {
             reason
         };
-        if let Some(run) = state["calls"]
-            .as_array()
-            .and_then(|calls| calls.iter().find(|c| c["call_id"] == call_id))
-            .and_then(|c| c["run_id"].as_str())
+        let Some(call) = state["calls"].as_array().and_then(|calls| {
+            calls
+                .iter()
+                .find(|c| c["call_id"] == call_id && c["status"] == "pending")
+        }) else {
+            return Ok(());
+        };
+        // A revoked guest has no shell attached to the driver. Check the
+        // deployment itself before allowing even an assigned pool to deny a retry.
+        let pin = &call["offline"];
+        let tree = state["workspace"].is_object();
+        let storage_ready = !tree || tools.guest.is_some_and(|cfg| cfg.artifacts().is_ok());
+        if pin.is_object()
+            && (!storage_ready
+                || !tools
+                    .guest
+                    .is_some_and(|cfg| pin["image_digest"] == cfg.image_digest()))
         {
-            eprintln!("{key} cancelling run {run}: {reason}");
-            driver.cancel(run)?;
+            return Ok(());
+        }
+        // A missing local grant is only authoritative in the selected pool.
+        // Workers with a grant still enforce the corresponding run budget.
+        let granted = match call["kind"].as_str() {
+            Some("model") => capability.is_some(),
+            Some("github") => tools.github.is_some(),
+            Some("sandbox") if tree || pin.is_object() => guest.is_some() && storage_ready,
+            Some("sandbox") => authorized,
+            _ => false,
+        };
+        if tools.assigned || granted {
+            let previous = pin["attempt"].as_u64().unwrap_or(0);
+            let cmd = serde_json::json!({"op":"cancel_pending","call_id":call_id,
+                "previous_attempt":previous});
+            if matches!(driver.runtime.send(&event_id()?, cmd)?, Receipt::Fresh(v) if v["accepted"] == true)
+            {
+                eprintln!("{key} cancelled at {call_id}: {reason}");
+            }
         }
     }
     Ok(())
@@ -351,6 +383,7 @@ fn run() -> Result<()> {
     let mode = Mode::load()?;
     let service = service()?;
     let guest = guest::Config::load(&service)?;
+    let routes = routing::Routes::load(guest.as_ref())?;
     let github = github::load()?;
     let runtime = runtime_config.open(&db)?;
     let retries = CleanupRetries::default();
@@ -369,7 +402,10 @@ fn run() -> Result<()> {
                     .map_err(|e| e.to_string())?
                     .as_secs() as i64;
                 match runtime.ready_agents(now) {
-                    Ok(keys) => {
+                    Ok(mut keys) => {
+                        if let Some(routes) = &routes {
+                            keys.retain(|key| routes.selects(key));
+                        }
                         // Another worker can finish cleanup between discovery passes.
                         let ready: HashSet<_> = keys.iter().map(String::as_str).collect();
                         retries
@@ -395,6 +431,7 @@ fn run() -> Result<()> {
                             let tools = NativeTools {
                                 guest: guest.as_ref(),
                                 github: github.get(&key),
+                                assigned: routes.is_some(),
                             };
                             let shutdown = stop.clone();
                             active.insert(

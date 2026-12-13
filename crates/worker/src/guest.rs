@@ -76,6 +76,17 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn image_digest(&self) -> &str {
+        &self.image_digest
+    }
+
+    pub fn profile(&self) -> &'static str {
+        match &self.engine {
+            Engine::Node { .. } => "inline",
+            Engine::Embedded { .. } => self.toolchain().map_or("busybox", |(p, _)| p.name()),
+        }
+    }
+
     fn toolchain(&self) -> Option<(Profile, &std::path::Path)> {
         match &self.engine {
             Engine::Embedded {
@@ -669,7 +680,7 @@ impl WorkspaceShell for Shell {
     }
 
     fn image_digest(&self) -> &str {
-        &self.config.image_digest
+        self.config.image_digest()
     }
 
     fn execute(

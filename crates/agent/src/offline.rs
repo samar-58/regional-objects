@@ -90,6 +90,34 @@ impl State {
         Ok(())
     }
 
+    // A worker can only report a policy denial for the exact turn it saw.
+    // The call ID is unique across runs, even after archival. An expiry can
+    // make the same call pending again, so compare the attempt as well.
+    pub(super) fn cancel_pending(
+        &mut self,
+        tx: &Transaction,
+        id: &str,
+        previous: u8,
+    ) -> Result<Value, String> {
+        let Ok((r, c)) = self.call(id) else {
+            return Ok(json!({"accepted":false}));
+        };
+        let call = &self.calls[c];
+        if self.runs[r].status != Active
+            || call.status != Pending
+            || !self.prior_calls_completed(c)
+            || call.offline.as_ref().map_or(0, |pin| pin.attempt) != previous
+        {
+            return Ok(json!({"accepted":false}));
+        }
+        if call.offline.is_some() {
+            self.fail_recovery(tx, r, c, "Offline authorization unavailable for retry.")?;
+        } else {
+            self.cancel_run(tx, r)?;
+        }
+        Ok(json!({"accepted":true}))
+    }
+
     // A failed recovery cannot authorize later tools or a model continuation.
     fn fail_recovery(
         &mut self,
@@ -129,10 +157,15 @@ impl State {
             .as_ref()
             .map_or_else(|| workspace_digest(&self.files), |r| r.digest.clone());
         if let Some(pin) = &call.offline {
-            if image.as_ref() != Some(&pin.image_digest)
-                || pin.base_digest != base_digest
-                || pin.base != self.workspace
+            // An incompatible worker cannot consume another worker's retry.
+            // A null image is the legacy explicit revocation request.
+            if image
+                .as_ref()
+                .is_some_and(|digest| digest != &pin.image_digest)
             {
+                return Ok(json!({"claimed":false}));
+            }
+            if image.is_none() || pin.base_digest != base_digest || pin.base != self.workspace {
                 self.fail_recovery(
                     tx,
                     r,

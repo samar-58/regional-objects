@@ -174,6 +174,41 @@ impl Sandbox for Shell {
 }
 
 #[test]
+fn only_the_pinned_image_can_enforce_a_retry_budget() {
+    struct Offline(String);
+    impl WorkspaceShell for Offline {
+        fn image_digest(&self) -> &str {
+            &self.0
+        }
+        fn execute(
+            &mut self,
+            _: &str,
+            _: &Value,
+            _: &str,
+            _: &mut dyn FnMut() -> bool,
+        ) -> Result<ShellResult> {
+            panic!("no retry should launch")
+        }
+    }
+    let mut rt = Fake::new("ok");
+    rt.call()["kind"] = json!("sandbox");
+    rt.call()["offline"] = json!({"attempt":1, "image_digest":"a".repeat(64)});
+    let mut other = driver(rt, unused())
+        .with_sandbox_budget(0)
+        .with_workspace_shell(Offline("b".repeat(64)));
+    assert_eq!(other.step().unwrap(), Step::Idle);
+    let mut matching = other.with_workspace_shell(Offline("a".repeat(64)));
+    assert_eq!(
+        matching.step().unwrap(),
+        Step::Blocked {
+            call_id: "r:1".into(),
+            reason: "sandbox call budget exhausted",
+        }
+    );
+    assert!(matching.runtime.ops().is_empty());
+}
+
+#[test]
 fn lost_replayed_or_mismatched_claim_never_dispatches_or_marks_unknown() {
     for mode in ["lost", "replay", "mismatch"] {
         let mut d = driver(Fake::new(mode), unused());

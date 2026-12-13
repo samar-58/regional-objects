@@ -120,7 +120,7 @@ def exercise(args, work):
             mismatch = interrupted(drill, "peer", "mismatch",
                                    "test ! -e /opt/tool/bin/bun && echo private > marker", bun_toolchain=None)
             recover(drill, cold, DEPENDENCY, dependency, pending, {"peer": mismatch})
-            drill.report["recovery"]["busyboxToBunRetry"] = "cancelled"
+            drill.report["recovery"]["busyboxToBunRetry"] = "pending"
     summarize_project_tests(drill.report, PIN, passed=4)
     return drill.report
 

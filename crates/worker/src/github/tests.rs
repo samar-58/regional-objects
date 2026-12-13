@@ -110,8 +110,8 @@ fn model_workflow_recovers_existing_pr_after_reopen_without_a_sandbox() {
             denied.clone(),
             &CleanupRetries::default(),
             NativeTools {
-                guest: None,
                 github: Some(&client),
+                ..Default::default()
             },
             Arc::new(AtomicBool::new(false)),
         )

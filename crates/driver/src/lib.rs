@@ -314,14 +314,13 @@ impl<R: Runtime, M: Model> Driver<R, M> {
 
     // An ambiguous reply is safe to leave alone. Either the result was
     // published or the durable alarm will make the next decision.
-    fn step_offline(&mut self, call: &Value, state: &Value, within_budget: bool) -> Result<Step> {
+    fn step_offline(&mut self, call: &Value, state: &Value) -> Result<Step> {
         let id = call["call_id"].as_str().ok_or("missing call id")?;
         let previous = call["offline"]["attempt"].as_u64().unwrap_or(0);
-        let shell = match &mut self.sandbox {
-            Some(Executor::Workspace(shell)) if within_budget => Some(shell),
-            _ => None,
+        let Some(Executor::Workspace(shell)) = &mut self.sandbox else {
+            return Err("missing offline grant".into());
         };
-        let image = shell.as_ref().map(|s| s.image_digest());
+        let image = shell.image_digest();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|e| e.to_string())?
@@ -351,11 +350,10 @@ impl<R: Runtime, M: Model> Driver<R, M> {
             || claim["command"] != call["tool"]["command"]
             || &pin["base"] != root
             || pin["attempt"] != previous + 1
-            || pin["image_digest"].as_str() != image
+            || pin["image_digest"] != image
         {
             return Err("offline claim does not match selected call".into());
         }
-        let shell = shell.ok_or("missing offline grant")?;
         let base = pin["base_digest"]
             .as_str()
             .ok_or("missing workspace digest")?;
@@ -434,7 +432,21 @@ impl<R: Runtime, M: Model> Driver<R, M> {
                     dispatched += 1
                 }
             }
+            // Check the pinned executor before applying this worker's budgets.
+            // A different image is a placement miss, even with a zero budget.
+            let offline = c["offline"].is_object();
+            if offline
+                && matches!(&self.sandbox, Some(Executor::Workspace(s))
+                if c["offline"]["image_digest"] != s.image_digest())
+            {
+                return false;
+            }
             let (limit, exhausted) = match c["kind"].as_str() {
+                Some("sandbox")
+                    if offline && !matches!(self.sandbox, Some(Executor::Workspace(_))) =>
+                {
+                    (0, "offline capability disabled")
+                }
                 Some("tool" | "sandbox") if tree_blocked => (0, "tree workspace unavailable"),
                 Some("tool") => return true,
                 Some("sandbox") if self.sandbox.is_none() => (0, "sandbox capability disabled"),
@@ -451,9 +463,7 @@ impl<R: Runtime, M: Model> Driver<R, M> {
                 call_id: c["call_id"].as_str().unwrap_or_default().into(),
                 reason: exhausted,
             });
-            // Retire a revoked retry through its conditional claim so a
-            // stale inspection cannot cancel a newer attempt.
-            c["offline"].is_object()
+            false
         }) else {
             return Ok(blocked.unwrap_or(Step::Idle));
         };
@@ -473,10 +483,8 @@ impl<R: Runtime, M: Model> Driver<R, M> {
                 _ => Ok(Step::Idle),
             };
         }
-        if call["kind"] == "sandbox"
-            && (call["offline"].is_object() || matches!(self.sandbox, Some(Executor::Workspace(_))))
-        {
-            return self.step_offline(call, &state, blocked.is_none());
+        if call["kind"] == "sandbox" && matches!(self.sandbox, Some(Executor::Workspace(_))) {
+            return self.step_offline(call, &state);
         }
         // Until a fresh receipt confirms this worker owns the claim, another
         // worker may hold it: never dispatch and never mark it unknown.

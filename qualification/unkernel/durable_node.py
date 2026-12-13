@@ -354,7 +354,8 @@ def recover(drill, stack, package_path, package, pending, mismatches):
         with drill.worker() as replacement:
             deadline = time.monotonic() + 65
             for name in old:
-                while (state := drill.state(name))["runs"][-1]["status"] == "active":
+                while (state := drill.state(name))["calls"][-1]["status"] == "started" or (
+                        name == "demo" and state["runs"][-1]["status"] == "active"):
                     require(time.monotonic() < deadline and replacement.poll() is None, "recovery stalled")
                     time.sleep(0.25)
                 call = state["calls"][-1]
@@ -367,10 +368,18 @@ def recover(drill, stack, package_path, package, pending, mismatches):
                     drill.check_file(name, head["digest"], "marker", b"once\n")
                     stale(drill, name, pending)
                 else:
-                    require(state["runs"][-1]["status"] == "cancelled" and call["result"]["exit_code"] == 125
-                            and "image" in call["result"]["text"] and head == before, "changed image resumed")
+                    # Wait through multiple discovery passes with only an
+                    # incompatible worker. The original retry stays ready.
+                    time.sleep(1.5)
+                    require(replacement.poll() is None and drill.state(name) == state
+                            and state["runs"][-1]["status"] == "active" and call["status"] == "pending"
+                            and call["offline"] == old[name]["calls"][-1]["offline"] and head == before,
+                            "changed image consumed retry")
                     drill.check_file(name, head["digest"], package_path, package)
                     stale(drill, name, mismatches[name])
+                    send(drill.port, drill.token, agent(name), "stop-waiting",
+                         {"op": "cancel", "run_id": call["run_id"]})
+                    require(drill.state(name)["runs"][-1]["status"] == "cancelled", "client cancel failed")
             drill.report["recovery"] = {
                 "retryAttempts": 2, "publishedAppends": 1, "lateResultsRejected": 2 + len(mismatches),
                 "busyboxImage": images["peer"], "sharedDependencyUnchanged": True,
@@ -395,7 +404,7 @@ def failures(drill, stack, package):
     }
     eager = drill.state("rollback")["calls"][-1]["offline"]["image_digest"]
     recover(drill, stack, PACKAGE, package, pending, mismatches)
-    drill.report["recovery"].update(eagerImage=eager, eagerToBlocksRetry="cancelled", busyboxToNodeRetry="cancelled")
+    drill.report["recovery"].update(eagerImage=eager, eagerToBlocksRetry="pending", busyboxToNodeRetry="pending")
 
 
 def exercise(args, work):

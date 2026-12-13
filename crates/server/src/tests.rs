@@ -1583,6 +1583,64 @@ async fn worker_credentials_are_optional_and_disjoint_from_tenant_and_operator_c
 }
 
 #[tokio::test]
+async fn worker_denial_is_internal_and_cannot_replace_client_cancellation() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = configured_app(dir.path(), None, Some(WORKER)).unwrap();
+    let api = router(app.clone());
+    let public = "/v1/agent/job/events";
+    let worker = format!("{OBJECT_ROUTE}/send");
+    let start = r#"{"event_id":"start","command":{"op":"start","run_id":"r","prompt":"hi"}}"#;
+    let deny = r#"{"event_id":"deny","command":{"op":"cancel_pending","call_id":"r:1","previous_attempt":0}}"#;
+    let cancel = r#"{"event_id":"cancel","command":{"op":"cancel","run_id":"r"}}"#;
+    let old = r#"{"event_id":"null","command":{"op":"offline_claim","call_id":"r:1","previous_attempt":1,"image_digest":null,"now":1}}"#;
+    response_json(
+        call(&api, Method::POST, public, A, start).await,
+        StatusCode::OK,
+    )
+    .await;
+    response_json(
+        call(&api, Method::POST, public, A, deny).await,
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    for cmd in [cancel, old] {
+        response_json(
+            call(&api, Method::POST, &worker, WORKER, cmd).await,
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    }
+    let state = response_json(
+        call(&api, Method::GET, OBJECT_ROUTE, WORKER, "").await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(state["runs"][0]["status"], "active");
+    response_json(
+        call(&api, Method::POST, public, A, cancel).await,
+        StatusCode::OK,
+    )
+    .await;
+    // Public IDs are namespaced separately. Seed a pre-upgrade worker receipt.
+    app.runtime
+        .send("agent/a/job", "cancel", json!({"op":"cancel","run_id":"r"}))
+        .unwrap();
+    let replay = response_json(
+        call(&api, Method::POST, &worker, WORKER, cancel).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(replay["fresh"], false);
+    assert_eq!(replay["receipt"]["reply"]["status"], "cancelled");
+    let denied = response_json(
+        call(&api, Method::POST, &worker, WORKER, deny).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(denied["receipt"]["reply"]["accepted"], false);
+}
+
+#[tokio::test]
 async fn worker_claim_and_replay_share_the_tenant_objects_committed_state() {
     let dir = tempfile::tempdir().unwrap();
     let grants =

@@ -125,7 +125,7 @@ fn cancellation_and_failed_recovery_suppress_following_tools() {
         "pending",
         "replaced",
         "revoked",
-        "changed",
+        "policy",
         "exhausted",
     ] {
         let temp = tempdir().unwrap();
@@ -139,15 +139,12 @@ fn cancellation_and_failed_recovery_suppress_following_tools() {
         }
         match case {
             "exhausted" => assert_eq!(rt.tick(170).unwrap(), 1),
-            "revoked" | "changed" => {
+            "revoked" => {
                 let mut cmd = claim(1);
-                cmd["image_digest"] = if case == "revoked" {
-                    Value::Null
-                } else {
-                    json!("b".repeat(64))
-                };
+                cmd["image_digest"] = Value::Null;
                 assert_eq!(apply(&rt, "denied", cmd)["claimed"], false);
             }
+            "policy" => assert_eq!(apply(&rt, "denied", deny("r:1", 1))["accepted"], true),
             _ => {
                 apply(&rt, "cancel", json!({"op":"cancel","run_id":"r"}));
             }
@@ -159,13 +156,48 @@ fn cancellation_and_failed_recovery_suppress_following_tools() {
         assert_eq!(view["files"], json!({}));
         assert_eq!(view["runs"][0]["status"], "cancelled");
         assert_eq!(view["calls"][1]["status"], "cancelled");
-        if matches!(case, "revoked" | "changed" | "exhausted") {
+        if matches!(case, "revoked" | "policy" | "exhausted") {
             assert_eq!(view["calls"][0]["result"]["exit_code"], 125);
         } else {
             assert_eq!(view["calls"][0]["status"], "cancelled");
         }
         assert!(rt.ready_agents(999).unwrap().is_empty());
     }
+}
+
+fn deny(call: &str, previous: u8) -> Value {
+    json!({"op":"cancel_pending","call_id":call,"previous_attempt":previous})
+}
+
+#[test]
+fn wrong_image_and_delayed_denials_leave_a_retry_for_the_matching_worker() {
+    let temp = tempdir().unwrap();
+    let rt = common::worker(&temp.path().join("state"));
+    start(&rt);
+    let unchanged = |event, cmd, field: &str| {
+        let before = rt.inspect(KEY).unwrap();
+        assert_eq!(apply(&rt, event, cmd)[field], false);
+        assert_eq!(rt.inspect(KEY).unwrap(), before);
+    };
+    unchanged("started", deny("r:1", 0), "accepted");
+    unchanged("later-tool", deny("r:2", 0), "accepted");
+    assert_eq!(rt.tick(135).unwrap(), 1);
+    unchanged("expired", deny("r:1", 0), "accepted");
+    let mut other = claim(1);
+    other["image_digest"] = json!("b".repeat(64));
+    unchanged("other", other, "claimed");
+    assert_eq!(rt.ready_agents(135).unwrap(), [KEY]);
+    assert_eq!(apply(&rt, "retry", claim(1))["offline"]["attempt"], 2);
+    unchanged("in-flight", deny("r:1", 1), "accepted");
+    assert_eq!(apply(&rt, "publish", finish(2))["accepted"], true);
+    unchanged("finished", deny("r:1", 1), "accepted");
+    assert_eq!(
+        apply(&rt, "read", json!({"op":"claim","call_id":"r:2"}))["claimed"],
+        true
+    );
+    let state = rt.inspect(KEY).unwrap().unwrap();
+    assert_eq!(state["runs"][0]["status"], "completed");
+    assert_eq!(state["files"]["note"], "once\n");
 }
 
 #[test]

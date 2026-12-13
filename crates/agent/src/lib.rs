@@ -31,6 +31,10 @@ pub enum Command {
     Cancel {
         run_id: String,
     },
+    CancelPending {
+        call_id: String,
+        previous_attempt: u8,
+    },
     Claim {
         call_id: String,
     },
@@ -943,6 +947,10 @@ impl State {
                 }
                 Ok(json!({"run_id":run_id,"status":self.runs[r].status}))
             }
+            Command::CancelPending {
+                call_id,
+                previous_attempt,
+            } => self.cancel_pending(tx, &call_id, previous_attempt),
             Command::Claim { call_id } => self.claim(call_id),
             Command::PublishWorkspace { base, action } => self.publish_workspace(base, action),
             Command::ImportTree {

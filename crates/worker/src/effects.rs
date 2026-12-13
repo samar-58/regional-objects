@@ -180,8 +180,8 @@ impl Mode {
         Ok(Self::Http(providers))
     }
 
-    /// Select by tenant before any claim. `None` means the tenant has no
-    /// model capability: its runs must be cancelled, never dispatched.
+    /// Select by tenant before any claim. A missing local grant never
+    /// authorizes a provider request.
     pub fn capability(&self, _tenant: &str) -> Option<Capability> {
         match self {
             Self::External => None,

@@ -197,13 +197,30 @@ fn revoked_capability_cancels_queued_exec_before_claim() {
     assert_eq!(driver.step().unwrap(), Step::Model);
     let runtime = &driver.runtime.runtime;
     let service = Arc::new(Daytona::new(HashMap::new()).unwrap());
+    // A worker without an assignment cannot infer a revocation from its own
+    // missing grant. The selected pool can enforce the same policy.
+    let pending = driver.runtime.clone().inspect().unwrap();
+    turn(
+        runtime,
+        key,
+        &Mode::Demo,
+        service.clone(),
+        &Default::default(),
+        NativeTools::default(),
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(driver.runtime.clone().inspect().unwrap(), pending);
     turn(
         runtime,
         key,
         &Mode::Demo,
         service,
         &Default::default(),
-        NativeTools::default(),
+        NativeTools {
+            assigned: true,
+            ..Default::default()
+        },
         Default::default(),
     )
     .unwrap();
@@ -338,7 +355,7 @@ mod tenant_models {
     }
 
     #[test]
-    fn unconfigured_tenant_is_cancelled_without_claim_or_provider_request() {
+    fn assigned_tenant_without_model_is_cancelled_without_claim_or_provider_request() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let mode = http_mode(&format!(
@@ -356,7 +373,8 @@ mod tenant_models {
                 .unwrap();
         }
         let svc = Arc::new(Daytona::new(HashMap::new()).unwrap());
-        // A single turn cancels the blocked run; the key leaves the ready index.
+        // A missing model on an unassigned worker leaves the key ready.
+        let before = stranger.inspect().unwrap();
         turn(
             &stranger.runtime,
             other,
@@ -364,6 +382,20 @@ mod tenant_models {
             svc.clone(),
             &CleanupRetries::default(),
             NativeTools::default(),
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(stranger.inspect().unwrap(), before);
+        turn(
+            &stranger.runtime,
+            other,
+            &mode,
+            svc.clone(),
+            &CleanupRetries::default(),
+            NativeTools {
+                assigned: true,
+                ..Default::default()
+            },
             Default::default(),
         )
         .unwrap();
@@ -572,10 +604,29 @@ fn changed_grants_never_route_a_pinned_retry_to_daytona() {
             // The fixture panics on any command except its own remote request.
             driver = driver.with_sandbox(Fixture);
         }
-        assert_eq!(driver.step().unwrap(), Step::Stopped);
-        let view = driver.runtime.inspect().unwrap();
-        assert_eq!(view["runs"][0]["status"], "cancelled");
-        assert_eq!(view["calls"][0]["result"]["exit_code"], 125);
-        assert_eq!(driver.step().unwrap(), Step::Idle);
+        let pending = driver.runtime.inspect().unwrap();
+        assert_eq!(
+            driver.step().unwrap(),
+            Step::Blocked {
+                call_id: "r:1".into(),
+                reason: "offline capability disabled",
+            }
+        );
+        assert_eq!(driver.runtime.inspect().unwrap(), pending);
+        turn(
+            &driver.runtime.runtime,
+            "agent/t/demo",
+            &Mode::Demo,
+            Arc::new(Daytona::new(HashMap::new()).unwrap()),
+            &Default::default(),
+            NativeTools {
+                assigned: true,
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .unwrap();
+        // Moving the assignment to a host-only pool cannot retire a guest retry.
+        assert_eq!(driver.runtime.inspect().unwrap(), pending);
     }
 }

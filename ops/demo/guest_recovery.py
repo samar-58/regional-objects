@@ -71,7 +71,7 @@ def replicas(stack, work, binaries):
             "REGIONAL_EPOCHS": "sqlite"}
 
 
-def relay(stack, owner, token, held, *, private_call=None, cancel_run=None, timings=None):
+def relay(stack, owner, token, held, *, private_call=None, deny_call=None, timings=None, observe=None):
     """Hold exact HTTP messages until SIGKILL and optionally time owner requests."""
     release = Event()
     routes = {f"/internal/v1/objects/agent/{case}/demo/send": case for case in CASES}
@@ -89,8 +89,10 @@ def relay(stack, owner, token, held, *, private_call=None, cancel_run=None, timi
             command = json.loads(body)["command"] if body else {}
             op = command.get("op")
             targeted = command.get("call_id") == "line:2"
-            if cancel_run and op == "cancel" and command.get("run_id") == cancel_run:
-                held[cancel_run] = (self.path, body, None)
+            if observe:
+                observe(self.path, command)
+            if deny_call and op == "cancel_pending" and command.get("call_id") == deny_call:
+                held[deny_call] = (self.path, body, None)
                 release.wait(32)
                 return
             if private_call and command.get("call_id") == private_call and op == "tree_result":

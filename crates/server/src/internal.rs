@@ -40,6 +40,19 @@ async fn send(
     let key = object_key(&app, &kind, &tenant, &name)?;
     body.validate()?;
     work(app, leases, move |runtime| {
+        // An older worker may still have a delayed, unconditional cancellation
+        // or a null-image denial in flight. Only replay an existing receipt.
+        if kind == "agent"
+            && (body.command["op"] == "cancel"
+                || (body.command["op"] == "offline_claim"
+                    && body.command["image_digest"].is_null()))
+            && runtime
+                .receipt(&key, &body.event_id)
+                .map_err(ApiError::from_runtime)?
+                .is_none()
+        {
+            return Err(ApiError::forbidden("worker denial requires cancel_pending"));
+        }
         // Allow receipt lookup after arbitrary delay, but don't arm a new
         // 35-second lease from a remote clock outside the launch margin.
         if kind == "agent" && body.command["op"] == "offline_claim" {
