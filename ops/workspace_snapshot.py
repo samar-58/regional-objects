@@ -121,6 +121,22 @@ def compact(db, agents):
     return removed
 
 
+def sync_directory(directory):
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def publish_directory(work, destination):
+    """Make the two closed, synced databases visible together."""
+    sync_directory(work)
+    check(not os.path.lexists(destination), "destination already exists")
+    work.rename(destination)
+    sync_directory(destination.parent)
+
+
 def export_pair(authority, artifacts, destination):
     # Only the copies undergo compaction. Hold both writer locks during capture.
     # Publish a new private directory after all reachability checks succeed.
@@ -151,14 +167,7 @@ def export_pair(authority, artifacts, destination):
             json.dump(manifest, file, indent=2)
             file.flush()
             os.fsync(file.fileno())
-        check(not destination.exists(), "destination already exists")
-        work.rename(destination)
-        for directory in [destination, destination.parent]:
-            fd = os.open(directory, os.O_RDONLY)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+        publish_directory(work, destination)
         return manifest
 
 
