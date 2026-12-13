@@ -105,6 +105,8 @@ The largest individual guest sample was 106.47 MiB. The supervisor samples RSS a
 
 ## Linux isolation
 
+The [Linux developer profile drill](../linux-toolchains.md) measures cold and warm Node, Python and Bun workloads, memory pressure and task limits under the same worker policy.
+
 Run as an unprivileged user on a Linux host with a systemd user manager, delegated cgroup v2 CPU, memory and task controllers, swap accounting, `close_range` with `CLOSE_RANGE_CLOEXEC` and synchronized seccomp filters. Build the release guest as above. Run each drill from the repository root in its own fresh scope. The script moves only its own process into a supervisor subgroup before enabling the controllers.
 
 ```sh
