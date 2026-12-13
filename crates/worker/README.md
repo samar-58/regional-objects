@@ -66,7 +66,9 @@ For the [experimental offline Node project](../../qualification/unkernel/durable
 
 For the [experimental offline Python project](../../qualification/unkernel/durable-python.md), set `"python_toolchain": "/opt/regional/python"` on an embedded worker with workspace storage. Install the verified `python.img` and `debian.erofs` together in that immutable directory. This profile runs `python3` inside a 128 MiB Debian guest. The fixture loads a locked wheel from the project's tenant layer. The guest has no online installer. Use `python3 -B` to avoid writing bytecode into the project.
 
-Choose one profile per worker. Omit both options for BusyBox. The small BusyBox host memory budgets below are insufficient for these developer profiles.
+For the [experimental offline Bun project](../../qualification/unkernel/durable-bun.md), use `"bun_toolchain": "/opt/regional/bun"` with embedded V8 and workspace storage. Supply the verified Linux arm64 `bun` and `debian.erofs` in that immutable directory. Bun runs inside a 192 MiB guest. Prepare locked dependencies as a separate project layer.
+
+Choose one profile per worker. Omit all toolchain options for BusyBox. The small BusyBox host memory budgets below are insufficient for these developer profiles.
 
 Deploy a matching worker and guest together. The worker verifies both images before the first launch and retains their block digests. Each attempt opens its own files. The worker verifies each requested 128 KiB block before sending it over the private pipe. The guest keeps up to 2 MiB per image and exits after one command. A failed image read discards the private workspace changes. See the [measurements and limits](../../qualification/unkernel/node-startup.md). For the eager control or rollback, set `"eager_node_images": true` alongside `node_toolchain` to load and verify both full buffers in every child. Drain active attempts before changing mode or binary. Both affect retry identity.
 

@@ -12,7 +12,7 @@ The worker retains the JSON pipe, cancellation checks, parent deadline, Unix CPU
 
 ## Build and exercise
 
-For Debian, follow the [offline Python drill](../durable-python.md) or the [Node drill](../durable-node.md) and [startup comparison](../node-startup.md). The worker builds a verified index of the two external images. The child checks its [Node](src/node-toolchain.json) or [Python](src/python-toolchain.json) manifest, kernel and SDK before entering isolation. After isolation, only the existing pipe supplies bounded binary replies to image requests. Each block is verified by the worker. The Node-only eager control loads and verifies complete images in the child before isolation. The BusyBox commands below require neither image.
+For Debian, follow the [Bun](../durable-bun.md), [Python](../durable-python.md) or [Node](../durable-node.md) drill. See the [Node startup comparison](../node-startup.md) for image read measurements. The worker builds a verified index of the two external images. The child checks the selected [profile manifest](src/profile.rs), kernel and SDK before entering isolation. After isolation, only the existing pipe supplies bounded binary replies to image requests. Each block is verified by the worker. The Node-only eager control loads and verifies complete images in the child before isolation. The BusyBox commands below require neither image.
 
 From the repository root, use the npm lockfile to populate build inputs. The separate Cargo workspace keeps V8 out of ordinary builds. Tested on Apple silicon with Rust 1.100.0. The V8 crate downloads its platform-specific static library during the build.
 
