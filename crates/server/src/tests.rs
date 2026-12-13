@@ -2608,7 +2608,12 @@ async fn verification_preview_requires_a_successful_pinned_build_and_complete_ev
         .status(),
         400
     );
-    assert_eq!(call(&api, Method::POST, &url, A2, body).await.status(), 409);
+    assert_eq!(
+        call(&api, Method::POST, &url, A2, &body.replace("dist", "."))
+            .await
+            .status(),
+        409
+    );
     let complete = |key: &str, id: &str, input: &Value, digest: &str| {
         let call = format!("{id}:1");
         let claim = json!({"op":"offline_claim","call_id":call,"previous_attempt":0,
@@ -2624,18 +2629,33 @@ async fn verification_preview_requires_a_successful_pinned_build_and_complete_ev
             true
         );
     };
-    complete("agent/a/fork", "build", &queued["workspace"], &base);
+    let store_build = app
+        .workspaces
+        .as_ref()
+        .unwrap()
+        .open("agent/a/fork")
+        .unwrap();
+    let mut built = regional_workspace::Tree::open(store_build, &base).unwrap();
+    built.write_file("dist/index.html", b"hello").unwrap();
+    let build_head = built.finish().unwrap().0;
+    complete("agent/a/fork", "build", &queued["workspace"], &build_head);
+    let url = url.replace(&format!("head={base}"), &format!("head={build_head}"));
     let capture = wjson(&api, Method::POST, &url, body).await;
     assert_eq!(capture["verification"]["evidence"]["source"], "job");
     // Even a zero exit must fail if any requested capture is absent.
-    complete(screens, "capture", &capture["workspace"], &base);
+    let subtree = capture["workspace"]["digest"].as_str().unwrap();
+    let mut isolated = regional_workspace::Tree::open(store(), subtree).unwrap();
+    assert_eq!(isolated.read_file("index.html").unwrap(), b"hello");
+    assert_eq!(isolated.file_info("hello"), Err("ENOENT"));
+    complete(screens, "capture", &capture["workspace"], subtree);
     let missing = wjson(&api, Method::GET, &format!("{preview}?id=capture"), "").await;
     assert_eq!(missing["ok"], false);
     assert!(missing["preview"]["error"].is_string());
 
-    let retry = format!("{preview}?id=retry&source=fork&head={base}&base={base}&generation=2");
+    let retry =
+        format!("{preview}?id=retry&source=fork&head={build_head}&base={subtree}&generation=2");
     let capture = wjson(&api, Method::POST, &retry, body).await;
-    let mut tree = regional_workspace::Tree::open(store(), &base).unwrap();
+    let mut tree = regional_workspace::Tree::open(store(), subtree).unwrap();
     // Simulate the guest with three valid, correctly sized PNGs.
     let mut pages = Vec::new();
     for width in [375u32, 768, 1280] {
@@ -2653,7 +2673,7 @@ async fn verification_preview_requires_a_successful_pinned_build_and_complete_ev
             "image":image,"sha256":format!("{:x}",Sha256::digest(png))}),
         );
     }
-    let summary = json!({"run_id":"retry","head":base,"pages":pages});
+    let summary = json!({"run_id":"retry","head":build_head,"pages":pages});
     tree.write_file(
         ".regional-preview/report.json",
         summary.to_string().as_bytes(),

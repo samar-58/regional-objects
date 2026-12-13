@@ -126,14 +126,14 @@ pub(super) fn submit(
     artifacts
         .open(source)
         .map_err(fs_err)?
-        .fork_into(&q.head, dest)
+        .fork_into(&plan.fork_root, dest)
         .map_err(fs_err)?;
     let digest = match plan.mount {
-        None => q.head.clone(),
+        None => plan.fork_root,
         Some((name, layer)) => artifacts
             .open(dest)
             .map_err(fs_err)?
-            .mount_layer(&q.head, name, layer)
+            .mount_layer(&plan.fork_root, name, layer)
             .map_err(fs_err)?,
     };
     command["digest"] = json!(digest);
@@ -240,7 +240,7 @@ fn read_report(app: &App, access: &Access, dest: &str, id: &str) -> Api<Value> {
             report["preview"] = json!(captures);
         } else {
             report["ok"] = json!(false);
-            let unsupported = matches!(call["result"]["exit_code"].as_u64(), Some(78 | 126 | 127));
+            let unsupported = matches!(call["result"]["exit_code"].as_u64(), Some(78 | 125..=127));
             report["preview"] =
                 json!({"error":"missing or invalid browser evidence", "unsupported":unsupported});
         }

@@ -196,6 +196,20 @@ impl Tree {
         tree.directory(0)?;
         Ok(tree)
     }
+    /// Select a directory from an immutable revision without following links.
+    /// An edited tree must be published and reopened before it can supply a pin.
+    pub fn directory_digest(&mut self, path: &str) -> Result<String> {
+        if self.nodes.iter().any(|node| node.dirty) {
+            return Err("ECONFLICT");
+        }
+        let index = self.lookup(path)?;
+        let entry = &self.nodes[index].entry;
+        if entry.kind != Kind::Dir {
+            return Err("ENOTDIR");
+        }
+        Ok(entry.id.clone())
+    }
+
     pub fn stats(&self) -> &Stats {
         &self.stats
     }

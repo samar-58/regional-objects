@@ -34,6 +34,7 @@ pub enum Check {
 
 pub struct Plan<'a> {
     pub command: String,
+    pub fork_root: String,
     pub mount: Option<(&'static str, &'a str)>,
 }
 
@@ -92,6 +93,7 @@ impl Target {
         let plan = match install.as_str() {
             "none" => Plan {
                 command,
+                fork_root: head.into(),
                 mount: None,
             },
             "bun-frozen" => {
@@ -101,6 +103,7 @@ impl Target {
                     .ok_or(Unsupported("offline Bun cache unavailable"))?;
                 cache.check(tree)?;
                 Plan {
+                    fork_root: head.into(),
                     command: format!("{}{}", bun::INSTALL, command),
                     mount: Some((".bun-cache", &cache.layer)),
                 }

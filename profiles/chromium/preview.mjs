@@ -110,7 +110,11 @@ async function main() {
   try {
     const { chromium } = await import("playwright-core");
     browser = await chromium.launch({
-      executablePath: "/opt/tool/bin/chromium", headless: true, timeout: 5000,
+      executablePath: "/opt/tool/bin/chromium", headless: true, timeout: 8000,
+      args: [
+        "--disable-gpu", "--disable-gpu-compositing", "--disable-software-rasterizer",
+        "--disable-dev-shm-usage", "--disable-webgl", "--use-gl=disabled",
+      ],
     });
   } catch (error) {
     process.exitCode = 78;

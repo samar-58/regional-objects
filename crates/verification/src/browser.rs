@@ -45,7 +45,18 @@ impl Preview {
         {
             return Err(Error::Invalid("invalid preview request"));
         }
-        match tree.file_info(OUTPUT) {
+        let (fork_root, reserved) = if self.directory == "." {
+            (head.to_owned(), OUTPUT.to_owned())
+        } else {
+            let digest = tree
+                .directory_digest(&self.directory)
+                .map_err(|e| match e {
+                    "ENOENT" | "ENOTDIR" => Error::Invalid("missing static output directory"),
+                    _ => Error::Workspace(e),
+                })?;
+            (digest, format!("{}/{OUTPUT}", self.directory))
+        };
+        match tree.file_info(&reserved) {
             Err("ENOENT") => (),
             Ok(_) | Err("EISDIR") => {
                 return Err(Error::Unsupported("reserved preview output already exists"))
@@ -54,9 +65,10 @@ impl Preview {
         }
         Ok(Plan {
             command: format!(
-                "exec /opt/tool/bin/preview '{}' '{}' '{id}' '{head}'",
-                self.directory, self.path
+                "exec /opt/tool/bin/preview '.' '{}' '{id}' '{head}'",
+                self.path
             ),
+            fork_root,
             mount: None,
         })
     }

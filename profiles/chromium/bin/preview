@@ -1,4 +1,5 @@
 #!/bin/sh
 set -eu
+export FONTCONFIG_PATH=/opt/tool/share
 export LD_LIBRARY_PATH=/opt/tool/lib
 exec /opt/tool/bin/node /opt/tool/preview.mjs "$@"
