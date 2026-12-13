@@ -32,7 +32,10 @@ function fail(err) {
   try {
     writeSync(2, JSON.stringify({ error: e.code, message: e.message }) + "\n");
   } catch {}
-  process.exit(e.kind === "request" ? 2 : 3);
+  // Before boot there is no guest to stop. Let Node drain V8's compilation
+  // tasks. Forcing exit here can hang while joining a background compiler.
+  if (e.kind === "request") process.exitCode = 2;
+  else process.exit(3);
 }
 
 process.on("uncaughtException", fail);

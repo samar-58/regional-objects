@@ -1,6 +1,7 @@
 // End-to-end: each case starts the real bin/guest-shell in a new process and boots a guest.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { LIMITS } from "../src/protocol.mjs";
 import { invoke } from "./helpers.mjs";
 
 test("the interpreter accepts the usual limits and returns workspace edits", async () => {
@@ -81,6 +82,7 @@ test("request rejections exit 2 before any guest runs", async () => {
     [{ command: "ls", files: { a: "x".repeat(4097) } }, "file_limit"],
     [{ command: "ls", files: Object.fromEntries(Array.from({ length: 65 }, (_, i) => [`f${i}`, ""])) }, "file_limit"],
     [{ command: "ls", files: {}, cwd: "/" }, "invalid_request"],
+    [JSON.stringify({ command: "ls", files: {} }) + " ".repeat(LIMITS.maxRequestBytes), "invalid_request"],
     [Buffer.from([0xff, 0xfe]), "encoding"],
   ];
   for (const [input, code] of cases) {
