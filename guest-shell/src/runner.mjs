@@ -63,37 +63,48 @@ function collectFiles(fs) {
   return validateFiles(files, "output");
 }
 
-export async function run(opts, request, log, mounted = null) {
+export async function run(opts, request, log, mounted = null, toolchain = null) {
   const fs = mounted ?? new LimitedFs();
   for (const [path, text] of request.files) fs.writeFile(`/${path}`, text);
 
+  // The embedded host can supply a verified offline profile. The request
+  // protocol cannot select a profile, attach devices or provide host paths.
+  const mounts = { [GUEST_ROOT]: fs };
+  if (toolchain) mounts["/opt/tool"] = { fs: toolchain.tools, readOnly: true };
   let logged = 0;
   const vm = await createKernel({
-    memoryMiB: opts.memoryMiB,
+    memoryMiB: toolchain?.memoryMiB ?? opts.memoryMiB,
     jit: opts.jit,
-    mounts: { [GUEST_ROOT]: fs },
-    // Explicitly none of: net, commands, distro, disks, display, sound, camera, serial, usb, gpu.
+    mounts,
+    distro: toolchain?.distro,
     log: (msg) => {
       if (logged >= MAX_LOG_BYTES) return;
       const line = `[unkernel] ${msg}\n`;
       logged += line.length;
       log(line);
     },
-  }).catch((err) => {
+  }, toolchain?.timings).catch((err) => {
     throw new RunnerError("guest_failure", `guest failed to boot: ${err?.message ?? err}`, "run");
   });
 
   let res;
   try {
+    const start = toolchain && performance.now();
     // `exec 2>&1` interleaves stderr into stdout in order; the command is passed as $1 so
     // its text reaches the shell unchanged.
     res = await vm.exec("sh", ["-c", 'exec 2>&1 </dev/null; eval "$1"', "sh", request.command], {
       cwd: GUEST_ROOT,
-      env: GUEST_ENV,
+      user: toolchain ? "user" : undefined,
+      env: toolchain ? { ...GUEST_ENV, HOME: "/home/user", PATH: "/opt/tool/bin:/usr/bin:/bin" } : GUEST_ENV,
       encoding: "buffer",
       maxBuffer: MAX_CAPTURE_BYTES,
       signal: AbortSignal.timeout(opts.timeoutMs),
     });
+    if (toolchain) {
+      toolchain.timings.commandMs = Math.round(performance.now() - start);
+      toolchain.timings.workspaceRequests = vm.mounts.get(GUEST_ROOT).stats.requests;
+      toolchain.timings.toolBytesRead = vm.mounts.get("/opt/tool").stats.bytesRead;
+    }
   } catch (err) {
     const code = err?.code;
     if (code === "ABORTED" || err?.name === "TimeoutError") {

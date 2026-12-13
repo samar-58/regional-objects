@@ -2,7 +2,12 @@
 // addresses or host paths enter the guest. The worker owns all private writes.
 import { FsError } from "./sdk.mjs";
 
+// One tree and one command per child. The SDK returns from createKernel
+// before Linux first asks for the workspace.
+export let firstRequest;
+
 function rpc(op, fields) {
+  firstRequest ??= performance.now();
   const reply = JSON.parse(Deno.core.ops.op_workspace(JSON.stringify({ op, ...fields })));
   if (reply.error) throw new FsError(reply.error, op);
   return reply.value;

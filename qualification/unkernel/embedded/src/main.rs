@@ -5,22 +5,38 @@ mod isolation;
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
 mod linux;
+mod toolchain;
 use deno_core::{JsRuntime, ModuleSpecifier, OpState, RuntimeOptions, StaticModuleLoader, op2, v8};
 use std::{
     io::{BufRead, Read, Write},
     process::ExitCode,
     rc::Rc,
     sync::Arc,
+    time::Instant,
 };
 
 #[op2]
 fn op_kernel<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> Option<v8::Local<'s, v8::Value>> {
     // Hand the embedded bytes straight to V8. No intermediate JS buffer.
-    v8::WasmModuleObject::compile(
-        scope,
-        include_bytes!("../../../../guest-shell/node_modules/unkernel/dist/unkernel.wasm"),
-    )
-    .map(Into::into)
+    v8::WasmModuleObject::compile(scope, toolchain::KERNEL).map(Into::into)
+}
+
+#[op2]
+#[serde]
+fn op_node_profile(state: &OpState) -> Option<(u32, u32)> {
+    state.try_borrow::<toolchain::Toolchain>().map(|t| {
+        (
+            t.memory_mib,
+            state.borrow::<Instant>().elapsed().as_millis() as u32,
+        )
+    })
+}
+
+#[op2]
+#[buffer]
+fn op_node_image(state: &mut OpState, runtime: bool) -> Vec<u8> {
+    let t = state.borrow_mut::<toolchain::Toolchain>();
+    std::mem::take(if runtime { &mut t.node } else { &mut t.debian })
 }
 
 #[op2]
@@ -77,6 +93,8 @@ deno_core::extension!(
     guest,
     ops = [
         op_kernel,
+        op_node_profile,
+        op_node_image,
         op_request,
         op_args,
         op_entropy,
@@ -89,6 +107,7 @@ const BASELINE_FLAG: &str = "--wasm-baseline-only";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let start = Instant::now();
     // Set process-wide V8 flags before creating the single isolate. This
     // controls Wasm compilation independently of Unkernel's arm64 translator.
     let mut args: Vec<_> = std::env::args().skip(1).collect();
@@ -101,10 +120,7 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         (main.clone(), include_str!("main.mjs")),
         (main.join("tree.mjs")?, include_str!("tree.mjs")),
         (main.join("sdk.mjs")?, include_str!("sdk.mjs")),
-        (
-            main.join("core.mjs")?,
-            include_str!("../../../../guest-shell/node_modules/unkernel/dist/_chunks/core.mjs"),
-        ),
+        (main.join("core.mjs")?, toolchain::CORE),
         (
             main.join("protocol.mjs")?,
             include_str!("../../../../guest-shell/src/protocol.mjs"),
@@ -134,6 +150,24 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         ],
         ..Default::default()
     });
+    if let Some(i) = args
+        .iter()
+        .position(|arg| arg.starts_with("--node-toolchain="))
+    {
+        let flag = args.remove(i);
+        let dir = std::path::Path::new(&flag["--node-toolchain=".len()..]);
+        if !dir.is_absolute() || !args.iter().any(|arg| arg == "--tree") {
+            eprintln!("Node requires an absolute toolchain path and --tree");
+            return Ok(ExitCode::from(2));
+        }
+        match toolchain::load(dir) {
+            Ok(images) => js.op_state().borrow_mut().put(images),
+            Err(message) => {
+                eprintln!("{message}");
+                return Ok(ExitCode::from(2));
+            }
+        }
+    }
     if args.iter().any(|arg| arg == "--macos-sandbox") {
         isolation::enter()?;
         args.retain(|arg| arg != "--macos-sandbox");
@@ -153,6 +187,7 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     }
     drop(input);
     js.op_state().borrow_mut().put(args);
+    js.op_state().borrow_mut().put(start);
     js.op_state().borrow_mut().put(tree);
     js.op_state().borrow_mut().put(request);
     js.execute_script("bootstrap.js", include_str!("bootstrap.js"))?;

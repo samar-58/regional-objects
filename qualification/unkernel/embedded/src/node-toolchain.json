@@ -1,0 +1,27 @@
+{
+  "profile": "offline-node-v1",
+  "platform": "linux",
+  "arch": "arm64",
+  "abi": "gnu",
+  "memory_mib": 192,
+  "node": {
+    "version": "v25.9.0",
+    "modules": "141",
+    "size": 129142200,
+    "sha256": "6ddc7eec8c425db60c217241e2c9207eb299a17c227b9494655b18bb5da5a2e1"
+  },
+  "debian": {
+    "size": 77791232,
+    "sha256": "3287d779063081d036e1e616ef0b41c601736ad46ad778ad048644a26eaa7450"
+  },
+  "sdk": "0.3.0-261130-3ef745b",
+  "kernel_sha256": "a0a4efd7c0d321fab7fb1d287659550586fc7aad0cd41c645fe0e3f090ba12ab",
+  "core_sha256": "01e2ca81cb67d226c56673fd76ec778cbf0cf294297ecdd1c8fbe689441c4e7c",
+  "fixture": {
+    "lockfile_sha256": "625471289a07e1f0fe779e455e1d0a07e3a7c8b6819187067c8f5ed33ee9d816",
+    "integrity": "sha512-ukgZqrvkXCq6Z1vEx1c6lbxme8D87pvbTHEXZ9eAPqklg2GkoA6joi2IBydoV/2Z4MgYwPIJV8uOQY3FwDLIPA==",
+    "install": "prepared tarball, no scripts, no network",
+    "skipped": ["unkernel/dist/unkernel.wasm"],
+    "node_modules_digest": "d4373b46f71b7eaddb200a5beffa7ed57af43e3f1852d0ef475d13b12dcad01e"
+  }
+}

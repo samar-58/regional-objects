@@ -16,19 +16,19 @@ expiry alarm. Allow about 40 seconds per backend. All storage is temporary.
 """
 
 import argparse
-from contextlib import ExitStack
-from http.client import HTTPConnection
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
-from pathlib import Path
 import secrets
 import shutil
 import signal
 import subprocess
 import tempfile
-from threading import Event, Thread
 import time
+from contextlib import ExitStack
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Event, Thread
 
 from smoke import AGENT, ROOT, child, loopback_port, request, require, send, wait_for
 
@@ -61,7 +61,7 @@ def replicas(stack, work, binaries):
                "REPLICA_DB": str(work / f"replica-{index}.sqlite")}
         process = stack.enter_context(child([binaries / "regional-replica"], work, env=env))
 
-        def ready():
+        def ready(port=port):
             request(port, "/v1/due", expected=401)
             return True
 
@@ -71,8 +71,8 @@ def replicas(stack, work, binaries):
             "REGIONAL_EPOCHS": "sqlite"}
 
 
-def relay(stack, owner, token, held):
-    """Hold exact HTTP messages until SIGKILL. The guest and worker are unmodified."""
+def relay(stack, owner, token, held, *, private_call=None, timings=None):
+    """Hold exact HTTP messages until SIGKILL and optionally time owner requests."""
     release = Event()
     routes = {f"/internal/v1/objects/agent/{case}/demo/send": case for case in CASES}
 
@@ -89,12 +89,17 @@ def relay(stack, owner, token, held):
             command = json.loads(body)["command"] if body else {}
             op = command.get("op")
             targeted = command.get("call_id") == "line:2"
+            if private_call and command.get("call_id") == private_call and op == "tree_result":
+                held[private_call] = (self.path, body, None)
+                release.wait(32)
+                return
             # A patch exists in private output only. Never forward it before the kill.
             if targeted and case in ("append", "agent") and op in ("workspace_result", "tree_result"):
                 held[case] = (self.path, body, None)
                 release.wait(32)
                 return
             conn = HTTPConnection("127.0.0.1", owner, timeout=15)
+            start = time.monotonic()
             try:
                 conn.request(self.command, self.path, body, {
                     "Authorization": "Bearer " + token, "Content-Type": "application/json",
@@ -103,6 +108,8 @@ def relay(stack, owner, token, held):
                 data = response.read()
             finally:
                 conn.close()
+            if timings is not None and op in ("offline_claim", "tree_result"):
+                timings[(command["call_id"], op)] = (start, time.monotonic())
             # The owner has committed. The worker never sees this response.
             if targeted and response.status == 200 and (
                 (case == "claim" and op == "offline_claim") or

@@ -30,6 +30,7 @@ enum Engine {
     Embedded {
         embedded_v8: PathBuf,
         workspace_db: Option<PathBuf>,
+        node_toolchain: Option<PathBuf>,
         #[serde(default)]
         wasm_baseline_only: bool,
         macos_isolation: Option<MacIsolation>,
@@ -68,6 +69,16 @@ pub struct Config {
 }
 
 impl Config {
+    fn node_toolchain_enabled(&self) -> bool {
+        matches!(
+            &self.engine,
+            Engine::Embedded {
+                node_toolchain: Some(_),
+                ..
+            }
+        )
+    }
+
     pub fn artifacts(&self) -> Result<&ArtifactCache> {
         self.cache
             .as_ref()
@@ -106,12 +117,21 @@ impl Config {
             Engine::Embedded {
                 embedded_v8,
                 workspace_db,
+                node_toolchain,
                 macos_isolation,
                 #[cfg(target_os = "linux")]
                 linux_isolation,
                 ..
             } => {
                 absolute(embedded_v8)?;
+                if let Some(dir) = node_toolchain {
+                    if !dir.is_absolute()
+                        || !dir.join("node").is_file()
+                        || !dir.join("debian.erofs").is_file()
+                    {
+                        return Err("node_toolchain requires an absolute directory with node and debian.erofs".into());
+                    }
+                }
                 if macos_isolation.is_some() && !cfg!(target_os = "macos") {
                     return Err("macos_isolation requires macOS".into());
                 }
@@ -144,6 +164,9 @@ impl Config {
         if config.cache.is_some() && !matches!(config.engine, Engine::Embedded { .. }) {
             return Err("tree workspaces require embedded_v8".into());
         }
+        if config.cache.is_none() && config.node_toolchain_enabled() {
+            return Err("node_toolchain requires workspace storage".into());
+        }
         config.image_digest = config
             .fingerprint()
             .map_err(|e| format!("offline guest deployment: {e}"))?;
@@ -172,12 +195,18 @@ impl Config {
         let (node, package_dir) = match &self.engine {
             Engine::Embedded {
                 embedded_v8,
+                node_toolchain,
                 wasm_baseline_only,
                 macos_isolation,
                 #[cfg(target_os = "linux")]
                 linux_isolation,
                 ..
             } => {
+                // The executable contains the pinned manifest and verifies both
+                // external images before boot. Its install location can change.
+                if node_toolchain.is_some() {
+                    hash.update(b"node-toolchain-v1");
+                }
                 if *wasm_baseline_only {
                     hash.update(b"wasm-baseline-only");
                 }
@@ -276,6 +305,21 @@ struct Output {
     text: String,
     exit_code: u8,
     files: Files,
+    timings: Option<NodeTimings>,
+}
+
+// Only allow bounded counters on the private metrics channel. These never
+// enter a result, transcript, receipt or workspace.
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct NodeTimings {
+    startup_ms: u32,
+    compile_ms: u32,
+    boot_ms: u32,
+    first_workspace_ms: Option<u32>,
+    command_ms: u32,
+    workspace_requests: u32,
+    tool_bytes_read: u64,
 }
 
 impl Shell {
@@ -339,6 +383,7 @@ impl Shell {
         let mut cmd = match &self.config.engine {
             Engine::Embedded {
                 embedded_v8,
+                node_toolchain,
                 wasm_baseline_only,
                 macos_isolation,
                 #[cfg(target_os = "linux")]
@@ -346,6 +391,12 @@ impl Shell {
                 ..
             } => {
                 let mut cmd = Command::new(embedded_v8);
+                if let Some(dir) = node_toolchain {
+                    if tree.is_none() {
+                        return Err("node_toolchain requires a mounted workspace".into());
+                    }
+                    cmd.arg(format!("--node-toolchain={}", dir.display()));
+                }
                 #[cfg(target_os = "linux")]
                 if let Some(policy) = linux_isolation {
                     group = Some(crate::linux::Group::reserve(policy, &mut cmd).map_err(|e| {
@@ -387,6 +438,11 @@ impl Shell {
         if self.config.disable_jit {
             cmd.arg("--no-jit");
         }
+        let measure = self.config.node_toolchain_enabled()
+            && env::var_os("REGIONAL_WORKSPACE_METRICS").is_some();
+        if measure {
+            cmd.arg("--node-metrics");
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -404,7 +460,9 @@ impl Shell {
                 });
             }
         }
+        let start = Instant::now();
         let mut child = cmd.spawn().map_err(|_| GuestError::Interrupted)?;
+        let spawn = start.elapsed();
         let mut stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         thread::scope(|scope| {
@@ -447,8 +505,18 @@ impl Shell {
             if bytes.len() as u64 > MAX_WIRE {
                 return Err("guest result too large".into());
             }
-            serde_json::from_slice(&bytes)
-                .map_err(|_| GuestError::Invalid("invalid guest response"))
+            let result: Output = serde_json::from_slice(&bytes)
+                .map_err(|_| GuestError::Invalid("invalid guest response"))?;
+            if measure != result.timings.is_some() {
+                return Err("unexpected guest metrics".into());
+            }
+            if let Some(timings) = &result.timings {
+                let mut record = json!(timings);
+                record["spawnUs"] = json!(spawn.as_micros());
+                record["supervisedMs"] = json!(start.elapsed().as_millis());
+                eprintln!("workspace guest {record}");
+            }
+            Ok(result)
         })
     }
 }
@@ -623,6 +691,7 @@ mod tests {
             json!({"tenants":[],"embedded_v8":"/bin","network":true}),
             json!({"tenants":[],"node":"/node","package_dir":"/dir","network":true}),
             json!({"tenants":[],"node":"/node","package_dir":"/dir","wasm_baseline_only":true}),
+            json!({"tenants":[],"node":"/node","package_dir":"/dir","node_toolchain":"/tools"}),
         ] {
             assert!(serde_json::from_value::<Config>(config).is_err());
         }
@@ -632,6 +701,15 @@ mod tests {
         let config: Config =
             serde_json::from_value(json!({"tenants":["t"],"embedded_v8":path})).unwrap();
         let first = config.fingerprint().unwrap();
+        let node = |dir| {
+            let config: Config = serde_json::from_value(json!({
+                "tenants":["t"], "embedded_v8":path, "node_toolchain":dir
+            }))
+            .unwrap();
+            config.fingerprint().unwrap()
+        };
+        assert_ne!(first, node("/tools"));
+        assert_eq!(node("/tools"), node("/relocated"));
         let baseline: Config = serde_json::from_value(json!({
             "tenants":["t"],"embedded_v8":path,"wasm_baseline_only":true
         }))
