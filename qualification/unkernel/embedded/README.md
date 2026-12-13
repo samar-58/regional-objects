@@ -49,6 +49,19 @@ The packer checks the [bundled Debian digest](src/chromium-toolchain.json), writ
 
 The image has a 1 MiB padded UTF-8 JSON index of relative path and length pairs followed by regular file data, with a total limit of 512 MiB. The worker hashes both images at startup and checks every block it sends. Each fresh guest sees a read-only `/opt/tool` mount, a writable fork at `/work` and 512 MiB of Linux memory. Changing the runtime pin changes the deployment fingerprint. Drain outstanding claims before rotating the profile.
 
+### Local browser image
+
+The 14 December 2026 Apple silicon probe used an embedded release guest, a debug worker with a 1,100 MiB macOS RSS guard and a SQLite owner. A BusyBox build copied one HTML page into `dist`. The isolated browser reported 33 CSS pixels of horizontal overflow at 375 px and zero at 768 and 1280 px. The repaired build changed the heading width from 400 to 200 px and passed at all three widths. The client verified six downloaded PNGs against the reports, checked the previous report after reuse and compared the original source state before and after. The browser commands took 17.05 and 17.82 seconds of the 20-second allowance. This fixture exercises CPU rendering with WebGL disabled.
+
+To reproduce the image, verify each input before unpacking regular files into a clean tool directory. Use the following layout.
+
+- Place the pinned Linux arm64 Node v25.9.0 executable in `bin/node`. Use the same Debian disk as the [offline Node profile](src/node-toolchain.json).
+- Verify the arm64 pack SHA-256 `30000a9cf258b2d933cb2a319325d8625281be2bbf97b239445e5119310a5956`, then Brotli-decompress its four members. Place `chromium` in `bin/`. Unpack `al2023.tar` at the root, `swiftshader.tar` in `lib/` and `fonts.tar` in `share/`. [Chromium v158.0.1 arm64 pack](https://github.com/Sparticuz/chromium/releases/download/v158.0.1/chromium-v158.0.1-pack.arm64.tar)
+- Replace `share/fonts.conf` with the following UTF-8 bytes, omitting the trailing newline. `<fontconfig><dir>/opt/tool/share/fonts</dir><cachedir>/tmp/fonts-cache</cachedir></fontconfig>`
+- Verify npm integrity `sha512-vNSKgH6YqtN7cdT/L334zo0a+YwkrpicyrHJlWWPIm/Q+Nn2SWInil01oT0mbu96U4GgoRtCYQD9CzJQgju+lA==` and place the unpacked `package/` contents in `node_modules/playwright-core/`. [Playwright Core 1.65.0](https://registry.npmjs.org/playwright-core/-/playwright-core-1.65.0.tgz)
+
+With the harness from `edd0018`, the packer produced 369,858,240 bytes with SHA-256 `304e947af62e35bc89fd89fdebb238097f8a847d0291491807f63f82907653e1`. Requalify whenever the harness, guest, image or resource budget changes.
+
 ## Wasmtime compatibility
 
 Run the [probe](../wasmtime_probe.py) from the repository root with `uv run --no-project --with wasmtime==51.0.0 python qualification/unkernel/wasmtime_probe.py`. It uses the Python binding to the native Wasmtime engine as a small test host. It never grants a host directory or invokes a system shell.
