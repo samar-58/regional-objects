@@ -241,13 +241,16 @@ fn external_effects_never_get_offline_retries() {
 fn standalone_worker_only_delivers_agent_alarms() {
     let temp = tempdir().unwrap();
     let rt = common::worker(&temp.path().join("state"));
-    rt.send("counter/t/other", "set", json!({"alarm":100}))
-        .unwrap();
+    for (key, pending) in [("counter/t/idle", false), ("counter/t/pending", true)] {
+        rt.send(key, "set", json!({"alarm":100, "pending":pending}))
+            .unwrap();
+    }
     start(&rt);
     let report = rt.tick_agent_alarms(135).unwrap();
+    assert_eq!(report.visited, 1);
     assert_eq!(report.fired, 1);
     assert_eq!(rt.ready_agents(135).unwrap(), [KEY]);
-    assert_eq!(rt.tick(135).unwrap(), 1);
+    assert_eq!(rt.tick(135).unwrap(), 2);
 }
 
 fn tree_import() -> Value {

@@ -759,8 +759,7 @@ impl Runtime {
         if !(0..=hint::MAX_TIME).contains(&now) {
             return Err(Error::InvalidCommand(format!("now {now} out of range")));
         }
-        let mut all = self.call(|b| b.due_keys(now))?;
-        all.retain(|key| matches(key));
+        let all = self.call(|b| b.due_keys(now))?;
         let mut candidates: Vec<String> = Vec::new();
         if !all.is_empty() {
             let pending: HashSet<String> = self.call(|b| b.due_keys(-1))?.into_iter().collect();
@@ -776,7 +775,9 @@ impl Runtime {
             }
         }
         let mut seen = HashSet::new();
-        candidates.retain(|k| seen.insert(k.clone()));
+        // Both idle and pending objects can carry alarms. Scope the combined
+        // candidate list before applying the delivery budget.
+        candidates.retain(|k| matches(k) && seen.insert(k.clone()));
         if candidates.len() > self.limits.max_tick_keys {
             // Rotate through bounded batches so a permanently failing prefix
             // cannot starve later due keys.
