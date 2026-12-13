@@ -3,7 +3,6 @@
 import { createHash } from "node:crypto";
 import { lstat, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { chromium } from "playwright-core";
 
 const [directory, path, run_id, head] = process.argv.slice(2);
 const origin = "https://preview.invalid";
@@ -89,7 +88,11 @@ async function capture(browser, width) {
     const png = await page.screenshot({ animations: "disabled", type: "png" });
     const image = output + "/" + width + ".png";
     if (png.length > 4 << 20) throw new Error("Screenshot exceeded 4 MiB");
-    await writeFile(image, png, { flag: "wx" });
+    // Keep each base64 workspace RPC below the supervisor's frame limit.
+    const chunk = 128 * 1024;
+    for (let offset = 0; offset < png.length; offset += chunk) {
+      await writeFile(image, png.subarray(offset, offset + chunk), { flag: offset ? "a" : "wx" });
+    }
     const sha256 = createHash("sha256").update(png).digest("hex");
     return { width, ...diagnostics, errors, image, sha256 };
   } finally {
@@ -103,12 +106,16 @@ async function main() {
       !/^[a-zA-Z0-9_-]{1,64}$/.test(run_id) || !/^[a-f0-9]{64}$/.test(head))
     throw new Error("Invalid preview arguments");
   await mkdir(output);
-  const browser = await chromium.launch({
-    executablePath: "/opt/tool/bin/chromium", headless: true, timeout: 5000,
-  }).catch((error) => {
+  let browser;
+  try {
+    const { chromium } = await import("playwright-core");
+    browser = await chromium.launch({
+      executablePath: "/opt/tool/bin/chromium", headless: true, timeout: 5000,
+    });
+  } catch (error) {
     process.exitCode = 78;
     throw new Error("Unsupported Chromium launch: " + error.message);
-  });
+  }
   try {
     const pages = [];
     for (const width of widths) {

@@ -264,7 +264,9 @@ pub(super) async fn handle(
         )
     };
     let mut stream = body.into_data_stream();
-    let src = if op == "fork" || (op == "verify" && method == Method::POST) {
+    let src = if matches!(op.as_str(), "fork" | "verify-capabilities")
+        || (op == "verify" && method == Method::POST)
+    {
         Some(super::key(&app, &a, "agent", &q.source)?)
     } else {
         None
@@ -418,9 +420,12 @@ pub(super) async fn handle(
                 };
                 publish(base, json!({"kind":kind,"name":q.name})).map(result)
             }
+            ("GET", "verify-capabilities") => {
+                verify::capabilities(&app, &artifacts, &key, &src.unwrap(), &q)
+            }
             ("POST", "verify") => verify::submit(
                 &app,
-                &artifacts,
+                &a,
                 &key,
                 &src.unwrap(),
                 &q,

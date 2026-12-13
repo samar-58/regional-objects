@@ -2468,3 +2468,136 @@ async fn verification_binds_one_run_to_the_fork_and_rechecks_source_when_reporti
     );
     assert_eq!(rt.inspect(key).unwrap().unwrap(), before);
 }
+
+#[tokio::test]
+async fn verification_preview_requires_a_successful_pinned_build_and_complete_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, api, base) = workspace_fixture(dir.path());
+    drop(api);
+    Arc::get_mut(&mut app).unwrap().verifiers = workspace::Verifiers::parse(
+        r#"[{"tenant":"a","agent":"fork"},{"tenant":"a","agent":"screens","profile":"chromium"}]"#,
+    )
+    .unwrap();
+    let api = router(app.clone());
+    let rt = &app.runtime;
+    let screens = "agent/a/screens";
+    let store = || app.workspaces.as_ref().unwrap().open(screens).unwrap();
+    let empty = regional_workspace::Tree::empty(store()).finish().unwrap().0;
+    rt.send(
+        screens,
+        "init",
+        json!({"op":"import_tree","digest":empty,
+        "inline_digest": format!("{:x}",Sha256::digest([]))}),
+    )
+    .unwrap();
+    let preview = "/v1/agent/screens/workspace/verify";
+    let config = format!("{preview}-capabilities?source=fork&head={base}");
+    assert_eq!(call(&api, Method::GET, &config, A, "").await.status(), 403);
+    let capabilities = wjson(&api, Method::GET, &config, "").await;
+    assert_eq!(capabilities["preview"], true);
+    assert!(capabilities["worker_available"].is_null());
+    let build = format!("{VERIFY}?id=build&source=job&head={base}&base={base}&generation=0");
+    let body = r#"{"preview":{"directory":"dist","path":"/","build_id":"build"}}"#;
+    assert_eq!(
+        call(&api, Method::POST, &build, A2, body).await.status(),
+        422
+    );
+    let queued = wjson(&api, Method::POST, &build, CHECK).await;
+    let url = format!("{preview}?id=capture&source=fork&head={base}&base={empty}&generation=0");
+    assert_eq!(
+        call(&api, Method::POST, &url, A2, CHECK).await.status(),
+        422
+    );
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            &url,
+            A2,
+            &body.replace("dist", "../dist")
+        )
+        .await
+        .status(),
+        400
+    );
+    assert_eq!(call(&api, Method::POST, &url, A2, body).await.status(), 409);
+    let complete = |key: &str, id: &str, input: &Value, digest: &str| {
+        let call = format!("{id}:1");
+        let claim = json!({"op":"offline_claim","call_id":call,"previous_attempt":0,
+            "now":1,"image_digest":"a".repeat(64),"base":input});
+        assert_eq!(
+            rt.send(key, &format!("claim-{id}"), claim).unwrap()["reply"]["claimed"],
+            true
+        );
+        let result = json!({"op":"tree_result","call_id":call,"attempt":1,"base":input,
+            "digest":digest,"result":{"exit_code":0,"text":"ok"}});
+        assert_eq!(
+            rt.send(key, &format!("done-{id}"), result).unwrap()["reply"]["accepted"],
+            true
+        );
+    };
+    complete("agent/a/fork", "build", &queued["workspace"], &base);
+    let capture = wjson(&api, Method::POST, &url, body).await;
+    assert_eq!(capture["verification"]["evidence"]["source"], "job");
+    // Even a zero exit must fail if any requested capture is absent.
+    complete(screens, "capture", &capture["workspace"], &base);
+    let missing = wjson(&api, Method::GET, &format!("{preview}?id=capture"), "").await;
+    assert_eq!(missing["ok"], false);
+    assert!(missing["preview"]["error"].is_string());
+
+    let retry = format!("{preview}?id=retry&source=fork&head={base}&base={base}&generation=2");
+    let capture = wjson(&api, Method::POST, &retry, body).await;
+    let mut tree = regional_workspace::Tree::open(store(), &base).unwrap();
+    // Simulate the guest with three valid, correctly sized PNGs.
+    let mut pages = Vec::new();
+    for width in [375u32, 768, 1280] {
+        let image = format!(".regional-preview/{width}.png");
+        let mut png = Vec::new();
+        let encoder = png::Encoder::new(&mut png, width, 800);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&vec![0; width as usize * 800])
+            .unwrap();
+        tree.write_file(&image, &png).unwrap();
+        pages.push(
+            json!({"width":width,"title":"Fixture","overflow":0,"clipped":[],"errors":[],
+            "image":image,"sha256":format!("{:x}",Sha256::digest(png))}),
+        );
+    }
+    let summary = json!({"run_id":"retry","head":base,"pages":pages});
+    tree.write_file(
+        ".regional-preview/report.json",
+        summary.to_string().as_bytes(),
+    )
+    .unwrap();
+    let output = tree.finish().unwrap().0;
+    complete(screens, "retry", &capture["workspace"], &output);
+    let report = format!("{preview}?id=retry");
+    let passed = wjson(&api, Method::GET, &report, "").await;
+    assert_eq!(passed["ok"], true);
+    assert_eq!(passed["preview"], summary);
+    wjson(
+        &api,
+        Method::PUT,
+        &format!(
+            "/v1/agent/screens/workspace/files?id=reuse&path=hello&base={output}&generation=4"
+        ),
+        "next",
+    )
+    .await;
+    assert_eq!(
+        wjson(&api, Method::GET, &report, "").await["output"]["digest"],
+        output
+    );
+    wjson(
+        &api,
+        Method::PUT,
+        &format!("{WS}/files?id=edit&path=hello&base={base}&generation=0"),
+        "new",
+    )
+    .await;
+    let stale = wjson(&api, Method::GET, &report, "").await;
+    assert_eq!(stale["source_current"], false);
+    assert_eq!(stale["ok"], false);
+}
