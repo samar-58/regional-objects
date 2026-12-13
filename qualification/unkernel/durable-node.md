@@ -45,6 +45,6 @@ RSS peaks cover the instrumented calls. Sampling approximately every 75 ms can m
 
 For the four successful test commands on SQLite, median startup through verified profile loading took 651.5 ms. Synchronous Wasm compilation took 11 ms. The SDK returned a kernel after another 24 ms. The first workspace request arrived 293.5 ms from the start of the JavaScript runner. This overlaps the 2,484.5 ms command interval, which includes waiting for the guest to be ready. Do not add the first-request time to the other stages.
 
-**Next experiment.** The child eagerly verifies about 197 MiB of image bytes, while the test command reads about 38 MiB from the Node mount. Compare that baseline with an immutable verified image shared across disposable children. Measure initialization, first workspace access, RSS and physical footprint again. Require identical file, recovery and tamper checks before adoption. Keep concurrency at one for this drill.
+**Follow-up.** This record describes the original eager loader. The [startup and memory experiment](node-startup.md) compares it with the current worker's verified block reads, including both recovery backends and the additional retry check across loading modes.
 
 **Rollback.** Drain outstanding calls and remove `node_toolchain` to select BusyBox again. Keep the previous executable and matching images available for already pinned attempts. This profile adds no storage format. Restore the authority and artifact database together if restoring data.

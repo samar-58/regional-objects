@@ -1,0 +1,309 @@
+{
+  "source": "20c572d31dbe445aa31db81dc4ed0c8872437f53",
+  "branch": "perf/verified-node-images",
+  "templateMs": 731.2,
+  "templateBytes": 25627506,
+  "os": "macOS-26.0.1-arm64-arm-64bit-Mach-O",
+  "hostNode": "v25.9.0",
+  "manifestSha256": "f0ac8fc6e0ced34638598eadbe6e3f7164cc21533e7f560dff0d06244a150b67",
+  "guestMiB": 192,
+  "rounds": 4,
+  "idleSlots": 1,
+  "idleLimitMs": 1000,
+  "idleAdmissionMiB": 384,
+  "cancel": {
+    "mode": "ready",
+    "prepareMs": 388.5,
+    "idleRssMiB": 199.72,
+    "toEditMs": 20.8,
+    "throughExitMs": 32.7
+  },
+  "kill": {
+    "mode": "ready",
+    "prepareMs": 383.3,
+    "idleRssMiB": 205.89,
+    "toEditMs": 15.1
+  },
+  "expire": {
+    "mode": "ready",
+    "prepareMs": 383.2,
+    "idleRssMiB": 201.78,
+    "untilExitMs": 1051.0
+  },
+  "summaries": {
+    "cold": {
+      "distinctBootIds": 4,
+      "distinctRandomUuids": 4,
+      "prepareMs": {
+        "median": 0.0,
+        "p95": 0
+      },
+      "idleRssMiB": {
+        "median": 0.0,
+        "p95": 0
+      },
+      "toEditMs": {
+        "median": 411.6,
+        "p95": 429.4
+      },
+      "decodeMs": {
+        "median": 0.0,
+        "p95": 0
+      },
+      "throughExitMs": {
+        "median": 2768.9,
+        "p95": 3422.0
+      },
+      "peakRssMiB": {
+        "median": 291.08,
+        "p95": 304.19
+      }
+    },
+    "module": {
+      "distinctBootIds": 4,
+      "distinctRandomUuids": 4,
+      "prepareMs": {
+        "median": 109.45,
+        "p95": 129.6
+      },
+      "idleRssMiB": {
+        "median": 86.38,
+        "p95": 87.02
+      },
+      "toEditMs": {
+        "median": 296.05,
+        "p95": 356.6
+      },
+      "decodeMs": {
+        "median": 0.0,
+        "p95": 0
+      },
+      "throughExitMs": {
+        "median": 2523.35,
+        "p95": 2860.5
+      },
+      "peakRssMiB": {
+        "median": 268.87,
+        "p95": 308.47
+      }
+    },
+    "restore": {
+      "distinctBootIds": 4,
+      "distinctRandomUuids": 4,
+      "prepareMs": {
+        "median": 0.0,
+        "p95": 0
+      },
+      "idleRssMiB": {
+        "median": 0.0,
+        "p95": 0
+      },
+      "toEditMs": {
+        "median": 202.35,
+        "p95": 218.1
+      },
+      "decodeMs": {
+        "median": 14.75,
+        "p95": 20.1
+      },
+      "throughExitMs": {
+        "median": 2249.75,
+        "p95": 2443.1
+      },
+      "peakRssMiB": {
+        "median": 352.78,
+        "p95": 353.86
+      }
+    },
+    "ready": {
+      "distinctBootIds": 4,
+      "distinctRandomUuids": 4,
+      "prepareMs": {
+        "median": 386.3,
+        "p95": 395.4
+      },
+      "idleRssMiB": {
+        "median": 202.64,
+        "p95": 204.38
+      },
+      "toEditMs": {
+        "median": 14.85,
+        "p95": 15.6
+      },
+      "decodeMs": {
+        "median": 0.0,
+        "p95": 0
+      },
+      "throughExitMs": {
+        "median": 2040.8,
+        "p95": 2355.2
+      },
+      "peakRssMiB": {
+        "median": 299.83,
+        "p95": 305.84
+      }
+    }
+  },
+  "samples": [
+    {
+      "mode": "cold",
+      "prepareMs": 0,
+      "idleRssMiB": 0,
+      "toEditMs": 419.3,
+      "throughExitMs": 2598.4,
+      "decodeMs": 0,
+      "passed": 6,
+      "peakRssMiB": 303.27
+    },
+    {
+      "mode": "module",
+      "prepareMs": 129.6,
+      "idleRssMiB": 87.02,
+      "toEditMs": 356.6,
+      "throughExitMs": 2860.5,
+      "decodeMs": 0,
+      "passed": 6,
+      "peakRssMiB": 254.95
+    },
+    {
+      "mode": "restore",
+      "prepareMs": 0,
+      "idleRssMiB": 0,
+      "toEditMs": 199.5,
+      "throughExitMs": 2210.5,
+      "decodeMs": 20.1,
+      "passed": 6,
+      "peakRssMiB": 353.17
+    },
+    {
+      "mode": "ready",
+      "prepareMs": 383.4,
+      "idleRssMiB": 204.38,
+      "toEditMs": 14.7,
+      "throughExitMs": 2002.7,
+      "decodeMs": 0,
+      "passed": 6,
+      "peakRssMiB": 305.84
+    },
+    {
+      "mode": "module",
+      "prepareMs": 107.9,
+      "idleRssMiB": 86.33,
+      "toEditMs": 293.5,
+      "throughExitMs": 2412.2,
+      "decodeMs": 0,
+      "passed": 6,
+      "peakRssMiB": 282.78
+    },
+    {
+      "mode": "restore",
+      "prepareMs": 0,
+      "idleRssMiB": 0,
+      "toEditMs": 189.5,
+      "throughExitMs": 2260.2,
+      "decodeMs": 8.8,
+      "passed": 6,
+      "peakRssMiB": 353.86
+    },
+    {
+      "mode": "ready",
+      "prepareMs": 384.0,
+      "idleRssMiB": 201.31,
+      "toEditMs": 14.8,
+      "throughExitMs": 2049.8,
+      "decodeMs": 0,
+      "passed": 6,
+      "peakRssMiB": 301.38
+    },
+    {
+      "mode": "cold",
+      "prepareMs": 0,
+      "idleRssMiB": 0,
+      "toEditMs": 401.2,
+      "throughExitMs": 3422.0,
+      "decodeMs": 0,
+      "passed": 6,
+      "peakRssMiB": 270.61
+    },
+    {
+      "mode": "restore",
+      "prepareMs": 0,
+      "idleRssMiB": 0,
+      "toEditMs": 218.1,
+      "throughExitMs": 2443.1,
+      "decodeMs": 9.6,
+      "passed": 6,
+      "peakRssMiB": 306.88
+    },
+    {
+      "mode": "ready",
+      "prepareMs": 395.4,
+      "idleRssMiB": 203.97,
+      "toEditMs": 15.6,
+      "throughExitMs": 2355.2,
+      "decodeMs": 0,
+      "passed": 6,
+      "peakRssMiB": 248.16
+    },
+    {
+      "mode": "cold",
+      "prepareMs": 0,
+      "idleRssMiB": 0,
+      "toEditMs": 429.4,
+      "throughExitMs": 2939.4,
+      "decodeMs": 0,
+      "passed": 6,
+      "peakRssMiB": 278.89
+    },
+    {
+      "mode": "module",
+      "prepareMs": 111.0,
+      "idleRssMiB": 86.42,
+      "toEditMs": 298.6,
+      "throughExitMs": 2634.5,
+      "decodeMs": 0,
+      "passed": 6,
+      "peakRssMiB": 237.83
+    },
+    {
+      "mode": "ready",
+      "prepareMs": 388.6,
+      "idleRssMiB": 200.94,
+      "toEditMs": 14.9,
+      "throughExitMs": 2031.8,
+      "decodeMs": 0,
+      "passed": 6,
+      "peakRssMiB": 298.28
+    },
+    {
+      "mode": "cold",
+      "prepareMs": 0,
+      "idleRssMiB": 0,
+      "toEditMs": 403.9,
+      "throughExitMs": 2434.5,
+      "decodeMs": 0,
+      "passed": 6,
+      "peakRssMiB": 304.19
+    },
+    {
+      "mode": "module",
+      "prepareMs": 101.8,
+      "idleRssMiB": 86.23,
+      "toEditMs": 293.0,
+      "throughExitMs": 2307.5,
+      "decodeMs": 0,
+      "passed": 6,
+      "peakRssMiB": 308.47
+    },
+    {
+      "mode": "restore",
+      "prepareMs": 0,
+      "idleRssMiB": 0,
+      "toEditMs": 205.2,
+      "throughExitMs": 2239.3,
+      "decodeMs": 19.9,
+      "passed": 6,
+      "peakRssMiB": 352.39
+    }
+  ]
+}
