@@ -132,7 +132,7 @@ class Drill:
                        "branch": subprocess.check_output(["git", "branch", "--show-current"], cwd=ROOT, text=True).strip(),
                        "macosIsolation": self.config.get("macos_isolation"), "callsPerGuest": 1,
                        "machine": platform.machine(), "os": platform.platform(), "compiler": "tiered",
-                       "arm64Jit": True, "skipped": json.loads(manifest.read_bytes())["fixture"]["skipped"]}
+                       "arm64Jit": True, "skipped": json.loads(manifest.read_bytes()).get("fixture", {}).get("skipped", [])}
 
     def owner(self, stack, phase):
         self.port = loopback_port()

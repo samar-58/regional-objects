@@ -65,12 +65,19 @@ Content-Type: application/json
 {"preview":{"build_id":"check-1","directory":"dist","path":"/"}}
 ```
 
-The owner checks the upstream report and forks the pinned build tree into the preview agent. The browser receives static assets from the selected directory (`dist`, `out`, `build`, `public` or `.`) through intercepted requests. The page path must start with one slash. Keep the root name `.regional-preview` free. Symlinks and external requests cannot supply assets.
+The owner checks the upstream report and forks only the selected static directory (`dist`, `out`, `build` or `public`). Selecting `.` includes the entire build tree. The admission workspace digest identifies the selected subtree. The verification head identifies the full build. Intercepted requests serve assets from that subtree. The page path must start with one slash. Reserve `.regional-preview` inside the selected directory. Symlinks and external requests cannot supply assets.
 
 4. Poll `GET /v1/agent/screens/workspace/verify?id=view-1`. Verify the new run ID and build digest. Match `verification.evidence` to the original project, digest and build run. Check both top-level `ok` and `source_current`. A change to the project invalidates the preview even when the build agent still holds the same output.
 5. On completion, `preview.pages` contains the title, overflow in CSS pixels, clipped text samples, errors, PNG path and SHA-256 for each of 375, 768 and 1280 pixels. Each viewport is 800 pixels tall. Fetch each image through the preview agent's workspace files endpoint with the report's exact `output.digest`. Verify its checksum. Persist the report and images together before bounded history expires. Preview output roots remain readable across reuse while the run, receipt and root are retained.
 
 Any recorded browser error, overflow or clipped text fails the check. A launch failure or missing capture also prevents a pass. Check `preview.error`, `preview.unsupported` and the bounded command log. Use the normal cancel event against the preview agent for a pending or started capture. Never retry via a different executor.
+
+The Chromium command has a 25-second limit inside a 30-second supervisor deadline and a 35-second claim lease. CPU rendering disables WebGL. Capture files are capped at 4 MiB each and the report at 64 KiB. Run the [browser qualification drill](../qualification/unkernel/browser_verification.py) with the JSON saved from the image packer and the release binaries. Use a trusted local machine. The drill creates temporary storage and loopback-only services.
+
+```sh
+python3 -B qualification/unkernel/browser_verification.py /path/to/profile.json --backend sqlite
+python3 -B qualification/unkernel/browser_verification.py /path/to/profile.json --backend log
+```
 
 ## Operator setup
 
