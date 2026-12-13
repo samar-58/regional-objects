@@ -1,0 +1,133 @@
+# Regional Objects computer roadmap and agent handoff
+
+13 December 2026 · Baseline `aefb76d` on `main` · Scope limited to this repository
+
+**Start here.** Give a named Regional Object a durable Linux workspace where an agent can run a project's tests, repair a failure, fork a working copy and recover on another worker. An idle project should require no running guest. The next milestone is **one real offline Node project running through the embedded worker against the durable filesystem**.
+
+The [accepted architecture](durable-agent-computer.md) defines the recovery contract. This file records the implementation baseline and proposes the work ahead. Sections labelled proposed describe future work. Recheck the linked code and the current branch before implementing a change. Keep client applications, provider credentials and production data outside local drills.
+
+## Where execution happens today
+
+1. A caller submits a run with a stable event ID. The [owner](../crates/runtime/README.md) publishes a bounded turn. The agent orders calls and permits one active run. Inspection and cancellation remain available during execution.
+2. The [driver](../crates/driver/src/lib.rs) and [worker](../crates/worker/src/main.rs) claim a call. A fresh [offline claim](../crates/agent/src/offline.rs) pins an attempt, input root and execution fingerprint, and arms an expiry alarm in the same transaction. A replayed claim receipt cannot authorize another launch.
+3. The [guest supervisor](../crates/worker/src/guest.rs) starts a disposable child. The [embedded Rust host](../qualification/unkernel/embedded/src/main.rs) uses V8 via `deno_core` to compile the bundled Unkernel Wasm. The [SDK adapter](../qualification/unkernel/embedded/src/sdk.mjs) and [runner](../guest-shell/src/runner.mjs) boot Linux and run BusyBox. The Node SDK host supports the inline path. Mounted trees require the embedded host and a configured artifact backend. Running Node **inside** Linux requires a separate guest toolchain. The [personal Railway launcher](../ops/railway/start.py) selects embedded V8 with baseline Wasm compilation.
+4. Linux sees `/work`. A [bounded pipe protocol](../crates/workspace/src/bridge.rs) serves the attempt's private [tree](../crates/workspace/src/lib.rs). The worker verifies immutable content, stages changed files and ancestor manifests, and submits the new root. Host paths, object storage credentials and provider grants stay outside the guest.
+5. The [agent](../crates/agent/src/tree.rs) checks the active run, ordered call, attempt and expected root. Accepted publication advances the generation and commits the result with the workspace change. The guest exits. The next command starts at `/work` with fresh processes, environment and scratch space.
+
+Keep guest execution outside the owner transaction. A child can be killed independently of the owner. The durability boundary is a completed call. A workspace checkpoint contains files and origin metadata. Live CPU, memory, shell state, sockets and open descriptors do not survive.
+
+## Existing capabilities and limits
+
+| Area | Implemented | Limits and next questions |
+| --- | --- | --- |
+| Execution | Offline shell, cancellation, bounded retry, embedded V8 and Node hosts. Optional remote execution has separate grants. | One disposable guest per command. No general developer image, long-lived terminal or guest internet access on the offline path. |
+| Files | Immutable directory manifests, private writes, tenant dependency layers, verified cache, 256 KiB chunks for large files. | HTTP range reads fetch intersecting chunks. Guest reads still load a whole file on first access. The 8 MiB file limit and 64 MiB resident file budget are distinct. |
+| Versions | [Workspace API](workspace-api.md) supports pinned imports, resumable uploads, atomic writes, paged diffs, named checkpoints, restore and same-tenant forks. | Forking walks reachable hashes. No automatic three-way merge. Restore advances the generation, even when a digest repeats. |
+| Storage | Paired SQLite databases, [offline backup compaction](../ops/README.md), optional [S3 workspace storage](workspace-s3.md) with immutable packs and scoped indexes. | Replicating the authority alone leaves local artifacts behind. Qualify a real bucket, cross-host recovery and online reclamation separately. |
+| Isolation | Empty child environment, command limits, optional [Linux cgroups and seccomp](../crates/worker/README.md#linux-guest-isolation). | The personal deployment uses a restricted guest and lacks dedicated per-guest cgroup budgets. Treat it as trusted personal compute. |
+
+The archive decoder accepts up to 256 MiB compressed and 2 GiB expanded. A repository can exceed the guest's resident file budget. The importer skips oversized files and unsupported entries. Check the skip report, file modes and required paths before claiming a build is reproducible. The worker guide lists [tree, link, cache and quota limits](../crates/worker/README.md#durable-workspaces). History and unpublished stages consume quota.
+
+## Recovery rules for every change
+
+- **One visible result per call.** Computation may repeat. The current guest deadline is 20 seconds, supervisor deadline 30 seconds and claim lease 35 seconds. At most two attempts are allowed. A scheduler must deliver the alarm. If longer builds need more time, design renewal and fencing together before increasing timeouts.
+- **Check identity on retry.** Recheck grants and match the original image, input digest and generation. Reject stale attempts, including those reaching a replacement owner. Changing engine settings or toolchain contents changes execution identity. Drain incompatible workers before rollout.
+- **Distinguish command outcomes.** A valid nonzero shell exit can commit edits. A cancelled or superseded attempt cannot publish. Discard an invalid overlay even when the shell hides a failed read. A lost response requires a receipt lookup before retrying a mutation.
+- **Separate external effects.** Automatic retry is safe only for bounded, private offline work. A networked command, provider mutation or publication needs a separate effect record and idempotency or reconciliation. Never silently redirect an offline retry to a remote executor.
+- **Preserve compatibility.** Offline claims use storage format 8, tree workspaces 9 and versioned publication 10. Check old readers, migrations, backup and restore before introducing another format. Preserve both owner state and all referenced artifacts. A rollback copy on the same volume cannot recover a lost volume.
+
+## Evidence and research targets
+
+These are historical measurements. They cover different machines, hosts and timing windows. Reproduce a baseline on the target host before choosing budgets.
+
+- [Cold host benchmark](../qualification/unkernel/embedded/README.md#local-validation-and-cold-starts). On an Apple M2, a fresh embedded process sorting two lines with the guest JIT enabled took a median 212.2 ms and 164.9 MiB peak RSS. This excludes discovery and publication.
+- [Mounted memory benchmark](../qualification/unkernel/embedded/README.md#mounted-workspace-memory). Baseline-only Wasm peaked at 124.78 MiB across 20 mounted guest calls on Apple silicon. Worker and owner memory are additional. The shell loop took 3,030 ms versus 1,200 ms with tiered compilation.
+- [Offline Node experiment](../qualification/unkernel/README.md#offline-node-project). A separate Debian SDK harness ran six protocol tests with a prepared dependency at 64 MiB guest RAM and 575 MiB peak host RSS. Installation at that size exited 137. At 192 MiB, preparing dependencies ahead of time avoided a 9.14 s install. These experiments used an in-memory project mount.
+- [Restore experiment](durable-agent-computer.md#why-a-memory-snapshot-alone-is-insufficient). Guest memory restored a scratch marker while the supplied workspace mount determined the files at `/work`. A template restore of 20–31 ms in the Node experiment excluded decoding and transport.
+- [Linux qualification](../qualification/unkernel/embedded/README.md#linux-isolation). A single arm64 VM passed the resource, worker-loss and recovery drills. Repeat on deployment hardware before offering untrusted tenants access.
+
+**Proposed performance goals.** Investigate sub-100 ms launch to first successful shell response and under 128 MiB peak guest-process RSS for the small shell profile. Report cold and warm results separately. Establish a measured budget for developer workloads before setting their admission limits. Measure the cost of restoring a live session against replaying from committed files.
+
+## Proposed milestone 1 — durable offline Node project
+
+**First assignment for another agent.** Work in this repository on a feature branch. Read the [project harness](../qualification/unkernel/project.py), [guest workload](../qualification/unkernel/project.mjs), [mounted workspace drill](../ops/demo/workspace.py) and [embedded host notes](../qualification/unkernel/embedded/README.md). Start with an opt-in qualification path. Keep the existing BusyBox path working.
+
+1. **Capture a control.** Run the prepared dependency fixture with the pinned SDK. Record the exact Node build, guest architecture, SDK, image hashes, dependency integrity, host OS and compiler settings. Identify which inputs the embedded runner lacks. Keep host-side download and verification separate from offline execution.
+2. **Define a toolchain manifest.** Bind kernel, guest userspace, runtime binary, architecture, ABI, lockfile, install policy, dependency layer digests and execution settings to the worker fingerprint. Verify bytes before launch. Large executables and guest system libraries belong in an immutable toolchain image. The workspace file limit makes copying a Linux Node binary into the project unsuitable.
+3. **Mount a real project.** Start with the six protocol tests and their pinned dependency. Use a read-only toolchain and private writable `/work`. Reuse [tenant layers](../crates/worker/src/tree.rs) where their path and symlink rules fit. Check module resolution, executable bits, temporary directories, generated files and dependency changes. Keep toolchain files out of project diffs.
+4. **Exercise the real worker.** Submit through the owner, run tests, edit a fixture so exactly one test fails, verify the failure, repair it and rerun. Inspect the published diff after each command. Restart both processes with cold caches and verify the same root and result. Run a second project with a small build artifact before generalizing support.
+5. **Prove negative cases.** Kill the worker after a private write, cancel a call, submit a stale result, replace the image before retry and corrupt a staged artifact. Assert that stale changes never appear and a peer retains the original shared dependencies. Repeat recovery on SQLite and the replicated log.
+6. **Deliver evidence.** Commit a repeatable drill, a small fixture, machine-readable measurements and a short decision record linking them. Report unsupported features and skipped files. Keep the profile experimental if the fixture needs host filesystem access, unrestricted networking or relaxed integrity checks.
+
+**Completion test.** A clean worker with only the verified toolchain, authorized storage and owner access can reproduce the edit, fail, repair and restart sequence. It can do so without credentials for a sandbox provider, a host project checkout or an online package install. A mismatched image fails closed.
+
+## Proposed engine experiments
+
+Keep Unkernel as the Linux compatibility layer for the first developer image. Start at the boundary between the worker and SDK. Change one variable at a time against the same pinned workload.
+
+1. Instrument admission, claim, spawn, Wasm compilation, boot, first filesystem request, command and publication. Use the [worker scheduler](../crates/worker/src/schedule.rs) and [shell mix](../qualification/shell-mix/README.md) to separate queue delays from guest work. Capture filesystem operation counts and bytes with `REGIONAL_WORKSPACE_METRICS=1`.
+2. Compare cold launch with a precompiled module, a pristine boot snapshot and an unused prebooted guest. The [pinned SDK microbenchmarks](../qualification/unkernel/README.md#measurements) measured 181.1, 123.2, 16.8 and 9.5 ms respectively for the same small workload. These SDK timers exclude process startup and preparation. The current child exits after one request, so compiled-module reuse requires an explicit change in process lifetime or a compatible cache.
+3. Prefer a bounded pool of single-use children for the first warm experiment. Prepare before any tenant data arrives, bind exactly one claim, then terminate the child. Limit idle time and total memory, fall back to cold launch, and report hit rate and wasted boots. Treat reuse across tenants and eliminating the child process as separate isolation research.
+4. If profiling implicates the SDK, isolate a minimal upstream change and compare it with the pinned version. Track the private SDK entry point and bundled assets across upgrades. A [Wasmtime probe](../qualification/unkernel/embedded/README.md#wasmtime-compatibility) reached the kernel task switch. A native port still needs resumable task stacks, devices, command transport and mounts. Require a two-task scheduling demo and a mounted shell edit before considering a backend switch.
+
+## Proposed follow-on work
+
+| Order | Work | Evidence required before enabling it |
+| --- | --- | --- |
+| 2 | Optimize startup and memory. Profile compilation, Linux boot, filesystem round trips and scheduling separately. Evaluate reusable compiled code, pristine boot templates and a bounded warm pool. | Compare fresh processes against each option. Prove isolation of scratch, environment, mounts, entropy and descriptors between attempts. Verify cancellation and crash containment. Account for idle pool memory. |
+| 3 | Improve the filesystem. Add guest-side range reads, incremental dirty chunks, dependency reuse, cross-host recovery and safe garbage collection. | Measure bytes fetched and written for a one-byte edit in a large file. Prove reachability across current roots, history, origins, checkpoints, layers, forks, pending uploads and in-flight publication before reclaiming anything. Restore a matching backup on a fresh host. |
+| 4 | Broaden toolchains. Add Python, Git, Bun, package caches and qualified builds one profile at a time. | For each image run a locked offline build, failing test, repair and cold restart. Document native addon, symlink and install script support. Separate Git metadata from archive imports, which supply a source snapshot. |
+| 5 | Add explicit network capabilities. Start with a trusted registry fetcher and integrity-checked cache. Then evaluate scoped outbound access, credential mediation and authenticated preview routing. | Prove default denial, grant revocation, bounded transfers, no credential leakage and safe handling of ambiguous external effects. Keep preview listeners separate from retryable offline calls. |
+| 6 | Add managed sessions. Define start, inspect, stream, signal, PTY reconnect, expiry and termination. Evaluate live suspend and resume separately. | Fence session ownership after worker loss. Specify when writes become visible, how output resumes, and what happens to sockets. Pair any execution snapshot with the exact filesystem generation, kernel, disks and devices. Reject incompatible restores. |
+| 7 | Expose a computer SDK and parallel branches. Compose stable operations over the owner API, then add conflict-aware merge and placement across hosts. | Two forks can edit independently. A merge uses a common base and rejects stale targets or conflicting edits. A worker move preserves receipts and verifies artifacts before accepting work. |
+
+**Isolation and capacity apply throughout.** Before enabling untrusted tenants, qualify per-guest and aggregate CPU, memory, task, disk and network budgets. Test noisy neighbors, cross-tenant access denial, orphan cleanup, host loss and peak concurrency. Account separately for the owner, worker cache, guests and any pooled capacity. Preserve zero running guests for idle projects by default.
+
+### Proposed SDK, illustrative only
+
+```ts
+const computer = await Computer.create({ imageDigest, sourceCommit, repository })
+const result = await computer.exec("node --test")
+const checkpoint = await computer.checkpoint("before-edit")
+const branch = await computer.fork(checkpoint)
+await branch.exec("npm run build")
+const diff = await branch.diff(checkpoint)
+await computer.restore(checkpoint, { expectedHead })
+```
+
+The example assumes prepared dependencies and a caller-supplied current head. The existing HTTP API already exposes files, checkpoints, forks and diffs. A wrapper must preserve operation IDs, receipts, pinned roots, generation checks and destination authorization. Reserve `suspend`, `resume` and `expose` for separately qualified session capabilities.
+
+## Local verification for contributors
+
+Run from the repository root. Use the [CI workflow](../.github/workflows/rust.yml) for the current full suite. The examples below use Rust 1.100.0, Python 3.11+ and Node 25.9.0 for the project harness. The first builds fetch dependencies, including a platform-specific V8 library. Use disposable storage and synthetic inputs.
+
+```sh
+export RUSTUP_TOOLCHAIN=1.100.0
+cargo fmt --all --check
+cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
+cargo test --workspace --all-features --locked
+python3 -B ops/test_workspace_snapshot.py
+python3 -B ops/upgrade/drill.py
+```
+
+Run these sequentially after the Rust tests. The embedded host has its own Cargo workspace. The final command downloads verified assets on its first run and exercises the separate SDK control.
+
+```sh
+npm ci --ignore-scripts --prefix guest-shell
+cargo build --release --locked --manifest-path qualification/unkernel/embedded/Cargo.toml
+guest="$PWD/qualification/unkernel/embedded/target/release/regional-embedded-guest"
+REGIONAL_TEST_GUEST_BIN="$guest" npm test --prefix guest-shell
+cargo build --locked -p regional-server -p regional-worker -p regional-replica
+python3 -B ops/demo/workspace.py
+python3 -B ops/demo/guest_recovery.py --tree --embedded-v8 "$guest"
+python3 -B ops/demo/guest_recovery.py --tree --embedded-v8 "$guest" --backend log
+python3 -B qualification/unkernel/project.py --sdk pin --prepared --memory 192
+```
+
+For larger changes use the [repository import drill](workspace-api.md#github-import-and-recovery), [S3 qualification](workspace-s3.md), [Linux isolation drills](../qualification/unkernel/embedded/README.md#linux-isolation) and [shell scheduling harness](../qualification/shell-mix/README.md) as applicable. Record resource requirements and platform restrictions before running a drill.
+
+## Handoff after each experiment
+
+Record the branch and commit, changed paths, reproduction commands, host details, image digests and limits. Include sample counts, cold and warm median and p95 latency, peak guest and total memory, bytes read and stored, cache hits, retry counts and idle resources. Separate queue delay, process startup, compilation, boot, command execution and durable publication. Check results and file bytes before counting a sample as successful.
+
+Finish with a decision to adopt, revise or stop the experiment, the evidence behind that decision, any rollback implications and the next smallest test. Link new evidence from this file. Keep measured results distinct from targets and leave unrelated qualification output intact.
