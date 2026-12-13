@@ -1,0 +1,7 @@
+{"observed_utc": "2026-12-12T13:13:00.541328+00:00", "wall_gap_seconds": 92.0555272102356, "monotonic_gap_seconds": 30.0240525000263}
+{"observed_utc": "2026-12-12T13:16:36.039673+00:00", "wall_gap_seconds": 95.42954421043396, "monotonic_gap_seconds": 30.01785512501374}
+{"observed_utc": "2026-12-13T06:45:31.341096+00:00", "wall_gap_seconds": 4061.076271057129, "monotonic_gap_seconds": 30.014707332942635}
+{"observed_utc": "2026-12-13T06:56:31.332211+00:00", "wall_gap_seconds": 659.9870920181274, "monotonic_gap_seconds": 30.02407266688533}
+{"observed_utc": "2026-12-13T07:00:54.579054+00:00", "wall_gap_seconds": 143.16601610183716, "monotonic_gap_seconds": 30.023618249921128}
+{"observed_utc": "2026-12-13T07:08:48.918955+00:00", "wall_gap_seconds": 474.34128880500793, "monotonic_gap_seconds": 30.02702425001189}
+{"observed_utc": "2026-12-13T07:12:18.794230+00:00", "wall_gap_seconds": 209.8758089542389, "monotonic_gap_seconds": 30.02461195900105}
