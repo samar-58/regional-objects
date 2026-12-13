@@ -1,0 +1,191 @@
+{
+  "command": [
+    "/Library/Frameworks/Python.framework/Versions/3.14/bin/python3",
+    "/private/tmp/regional-endurance-5q2inur9/run.py",
+    "--server-bin",
+    "/private/tmp/regional-endurance-5q2inur9/regional-server",
+    "--full",
+    "--rate",
+    "0.2",
+    "--peer-rate",
+    "0.1",
+    "--concurrency",
+    "3",
+    "--hot-keys",
+    "128",
+    "--cold-keys",
+    "512",
+    "--hot-percent",
+    "10"
+  ],
+  "start_utc": "2026-12-12T12:36:27.712203+00:00",
+  "status": "finished",
+  "updated_utc": "2026-12-13T07:59:21.076258+00:00",
+  "wall_seconds": 69774.27518320084,
+  "monotonic_seconds": 64224.47139987489,
+  "peak_sampled_fixture_bytes": 209215808,
+  "minimum_sampled_free_bytes": 21032255488,
+  "max_wall_gap_seconds": 4061.076271057129,
+  "end_utc": "2026-12-13T07:59:21.987378+00:00",
+  "exit_code": 1,
+  "guard_error": "disk_reserve",
+  "harness_passed": false,
+  "harness_failure": "interrupted",
+  "os_sleep": {
+    "status": "log_read",
+    "events": [
+      {
+        "utc": "2026-12-12T13:11:53+00:00",
+        "event": "sleep"
+      },
+      {
+        "utc": "2026-12-12T13:12:57+00:00",
+        "event": "wake"
+      },
+      {
+        "utc": "2026-12-12T13:15:15+00:00",
+        "event": "sleep"
+      },
+      {
+        "utc": "2026-12-12T13:16:23+00:00",
+        "event": "wake"
+      },
+      {
+        "utc": "2026-12-12T13:17:34+00:00",
+        "event": "sleep"
+      },
+      {
+        "utc": "2026-12-12T13:17:36+00:00",
+        "event": "wake"
+      },
+      {
+        "utc": "2026-12-12T13:21:41+00:00",
+        "event": "sleep"
+      },
+      {
+        "utc": "2026-12-12T13:22:06+00:00",
+        "event": "wake"
+      },
+      {
+        "utc": "2026-12-13T05:37:49+00:00",
+        "event": "sleep"
+      },
+      {
+        "utc": "2026-12-13T05:51:28+00:00",
+        "event": "dark_wake"
+      },
+      {
+        "utc": "2026-12-13T05:51:33+00:00",
+        "event": "sleep"
+      },
+      {
+        "utc": "2026-12-13T05:57:55+00:00",
+        "event": "dark_wake"
+      },
+      {
+        "utc": "2026-12-13T05:58:01+00:00",
+        "event": "sleep"
+      },
+      {
+        "utc": "2026-12-13T06:13:02+00:00",
+        "event": "dark_wake"
+      },
+      {
+        "utc": "2026-12-13T06:13:04+00:00",
+        "event": "sleep"
+      },
+      {
+        "utc": "2026-12-13T06:30:03+00:00",
+        "event": "dark_wake"
+      },
+      {
+        "utc": "2026-12-13T06:30:05+00:00",
+        "event": "sleep"
+      },
+      {
+        "utc": "2026-12-13T06:45:30+00:00",
+        "event": "dark_wake"
+      },
+      {
+        "utc": "2026-12-13T06:45:32+00:00",
+        "event": "sleep"
+      },
+      {
+        "utc": "2026-12-13T06:52:28+00:00",
+        "event": "dark_wake"
+      },
+      {
+        "utc": "2026-12-13T06:52:33+00:00",
+        "event": "sleep"
+      },
+      {
+        "utc": "2026-12-13T06:56:12+00:00",
+        "event": "wake"
+      },
+      {
+        "utc": "2026-12-13T06:58:43+00:00",
+        "event": "sleep"
+      },
+      {
+        "utc": "2026-12-13T07:00:12+00:00",
+        "event": "dark_wake"
+      },
+      {
+        "utc": "2026-12-13T07:00:20+00:00",
+        "event": "sleep"
+      },
+      {
+        "utc": "2026-12-13T07:00:48+00:00",
+        "event": "dark_wake"
+      },
+      {
+        "utc": "2026-12-13T07:00:56+00:00",
+        "event": "sleep"
+      },
+      {
+        "utc": "2026-12-13T07:01:51+00:00",
+        "event": "dark_wake"
+      },
+      {
+        "utc": "2026-12-13T07:01:56+00:00",
+        "event": "sleep"
+      },
+      {
+        "utc": "2026-12-13T07:03:46+00:00",
+        "event": "dark_wake"
+      },
+      {
+        "utc": "2026-12-13T07:03:52+00:00",
+        "event": "sleep"
+      },
+      {
+        "utc": "2026-12-13T07:06:39+00:00",
+        "event": "dark_wake"
+      },
+      {
+        "utc": "2026-12-13T07:06:45+00:00",
+        "event": "sleep"
+      },
+      {
+        "utc": "2026-12-13T07:08:44+00:00",
+        "event": "wake"
+      },
+      {
+        "utc": "2026-12-13T07:08:55+00:00",
+        "event": "sleep"
+      },
+      {
+        "utc": "2026-12-13T07:11:42+00:00",
+        "event": "dark_wake"
+      },
+      {
+        "utc": "2026-12-13T07:11:48+00:00",
+        "event": "sleep"
+      },
+      {
+        "utc": "2026-12-13T07:12:04+00:00",
+        "event": "wake"
+      }
+    ]
+  }
+}

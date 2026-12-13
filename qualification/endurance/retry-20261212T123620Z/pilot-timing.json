@@ -1,0 +1,33 @@
+{
+  "command": [
+    "/Library/Frameworks/Python.framework/Versions/3.14/bin/python3",
+    "/private/tmp/regional-endurance-5q2inur9/run.py",
+    "--server-bin",
+    "/private/tmp/regional-endurance-5q2inur9/regional-server",
+    "--duration",
+    "5",
+    "--rate",
+    "0.2",
+    "--peer-rate",
+    "0.1",
+    "--concurrency",
+    "3",
+    "--hot-keys",
+    "128",
+    "--cold-keys",
+    "512",
+    "--hot-percent",
+    "10"
+  ],
+  "start_utc": "2026-12-12T12:36:21.379275+00:00",
+  "status": "finished",
+  "updated_utc": "2026-12-12T12:36:27.416936+00:00",
+  "wall_seconds": 6.3312108516693115,
+  "monotonic_seconds": 6.3312362500000745,
+  "peak_sampled_fixture_bytes": 921376,
+  "minimum_sampled_free_bytes": 46537076736,
+  "max_wall_gap_seconds": 1.007101058959961,
+  "end_utc": "2026-12-12T12:36:27.710991+00:00",
+  "exit_code": 0,
+  "guard_error": null
+}
