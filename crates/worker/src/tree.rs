@@ -191,14 +191,14 @@ fn invalid() -> std::io::Error {
     std::io::ErrorKind::InvalidData.into()
 }
 
-/// Requests and the final result are line-delimited. Only an authorized Node
-/// child can request fixed-size binary image blocks, never a host path.
+/// Requests and the final result are line-delimited. Only an authorized
+/// toolchain can request fixed-size binary image blocks, never a host path.
 pub(super) fn serve(
     tree: &mut Tree,
     mut input: impl Write,
     output: impl Read,
     request: &[u8],
-    mut images: Option<crate::node_image::Images>,
+    mut images: Option<crate::toolchain_image::Images>,
 ) -> std::io::Result<(Vec<u8>, Option<Instant>)> {
     input.write_all(request)?;
     input.write_all(b"\n")?;

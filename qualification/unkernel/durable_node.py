@@ -105,7 +105,7 @@ def batch(run, command):
 
 
 class Drill:
-    def __init__(self, work, args):
+    def __init__(self, work, args, *, profile="node", runtime="node", manifest=MANIFEST):
         self.work = work
         self.binary = args.bin_dir.resolve() / "regional-worker"
         self.db = work / "artifacts.sqlite"
@@ -118,21 +118,21 @@ class Drill:
         }
         self.tools = work / "runtime"
         self.tools.mkdir()
-        for name in ["node", "debian.erofs"]:
+        for name in [runtime, "debian.erofs"]:
             shutil.copyfile(args.toolchain / name, self.tools / name)
         self.config = {"embedded_v8": str(args.guest.resolve(strict=True)), "tenants": ["fixture"],
-                       "workspace_db": str(self.db), "node_toolchain": str(self.tools)}
+                       "workspace_db": str(self.db), profile + "_toolchain": str(self.tools)}
         self.lib = None
         if sys.platform == "darwin":
             self.lib = ctypes.CDLL("/usr/lib/libproc.dylib")
             self.config["macos_isolation"] = {"rss_limit_mib": 768}
-        self.report = {"backend": args.backend, "calls": [], "manifestSha256": digest(MANIFEST),
+        self.report = {"backend": args.backend, "calls": [], "manifestSha256": digest(manifest),
                        "guestSha256": digest(args.guest), "workerSha256": digest(self.binary),
                        "source": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
                        "branch": subprocess.check_output(["git", "branch", "--show-current"], cwd=ROOT, text=True).strip(),
                        "macosIsolation": self.config.get("macos_isolation"), "callsPerGuest": 1,
                        "machine": platform.machine(), "os": platform.platform(), "compiler": "tiered",
-                       "arm64Jit": True, "skipped": PIN["fixture"]["skipped"]}
+                       "arm64Jit": True, "skipped": json.loads(manifest.read_bytes())["fixture"]["skipped"]}
 
     def owner(self, stack, phase):
         self.port = loopback_port()
@@ -167,11 +167,21 @@ class Drill:
     def state(self, name):
         return request(self.port, agent(name), self.token)
 
-    def import_projects(self, source, layer, *, recovery=False):
-        def upload(*args):
-            return json.loads(subprocess.check_output([self.binary, *args], env=self.env(), cwd=self.work))
+    def upload(self, *args):
+        return json.loads(subprocess.check_output([self.binary, *args], env=self.env(), cwd=self.work))
 
-        shared = upload("import-layer", "fixture", layer)
+    def import_project(self, name, project, layer_name, digest):
+        imported = self.upload("import-workspace", "agent/fixture/" + name, project,
+                               "--layer", layer_name, digest)
+        # Enable version history so each subsequent diff can pin both roots.
+        head = imported["workspace"]
+        url = agent(name) + "/workspace/checkpoints?" + urlencode({
+            "id": "initial", "name": "initial", "base": head["digest"], "generation": head["generation"]})
+        require(request(self.port, url, self.token, b"")["workspace"] == head, "checkpoint changed root")
+        self.report[name] = imported
+
+    def import_projects(self, source, layer, *, recovery=False):
+        shared = self.upload("import-layer", "fixture", layer)
         require(shared["digest"] == PIN["fixture"]["node_modules_digest"], f"dependency layer changed: {shared}")
         self.report["layer"] = shared
         peer = self.work / "peer"
@@ -181,25 +191,22 @@ class Drill:
         if recovery:
             projects.append(("rollback", peer))
         for name, project in projects:
-            imported = upload("import-workspace", "agent/fixture/" + name, project,
-                              "--layer", "node_modules", shared["digest"])
-            # Enable version history so each subsequent diff can pin both roots.
-            head = imported["workspace"]
-            url = agent(name) + "/workspace/checkpoints?" + urlencode({
-                "id": "initial", "name": "initial", "base": head["digest"], "generation": head["generation"]})
-            require(request(self.port, url, self.token, b"")["workspace"] == head, "checkpoint changed root")
-            self.report[name] = imported
+            self.import_project(name, project, "node_modules", shared["digest"])
         shutil.rmtree(source)
         shutil.rmtree(peer)
         shutil.rmtree(layer)
 
-    def check_file(self, name, head, path, expected):
+    def read_file(self, name, head, path):
         url = agent(name) + "/workspace/files?" + urlencode({"head": head, "path": path})
         with closing(HTTPConnection("127.0.0.1", self.port, timeout=5)) as conn:
             conn.request("GET", url, headers={"Authorization": "Bearer " + self.token})
             response = conn.getresponse()
-            require(response.status == 200 and response.getheader("x-workspace-root") == head
-                    and response.read() == expected, f"incorrect published bytes for {name}/{path}")
+            require(response.status == 200 and response.getheader("x-workspace-root") == head,
+                    f"incorrect published root for {name}/{path}")
+            return response.read()
+
+    def check_file(self, name, head, path, expected):
+        require(self.read_file(name, head, path) == expected, f"incorrect published bytes for {name}/{path}")
 
     def diff(self, name, before, after, changes):
         url = agent(name) + "/workspace/diff?" + urlencode({"base": before, "head": after})
@@ -305,7 +312,7 @@ def stale(drill, name, message):
             and drill.state(name) == before, "late publication changed state")
 
 
-def failures(drill, stack, package):
+def damaged_inputs(drill, runtime, version_command, expected):
     # Cancel after a real private stage. Corrupt only that unreachable blob,
     # then retry the same write as a new call to exercise verified deduplication.
     staged = "printf unpublished > hidden"
@@ -319,7 +326,7 @@ def failures(drill, stack, package):
         drill.run("corrupt", staged, code=125, expected="workspace staging failed")
         # Change one byte after worker startup. Even an equal-size replacement
         # must be rejected before the shell sees the command.
-        for filename in ("node", "debian.erofs"):
+        for filename in (runtime, "debian.erofs"):
             with (drill.tools / filename).open("r+b", buffering=0) as image:
                 first = image.read(1)
                 image.seek(0)
@@ -328,22 +335,14 @@ def failures(drill, stack, package):
                           expected="guest rejected workspace or command")
                 image.seek(0)
                 image.write(first)
-        drill.run("restored", "node --version", expected=PIN["node"]["version"] + "\n")
+        drill.run("restored", version_command, expected=expected)
 
-    # Start the three runs under distinct fingerprints. Only the first can
-    # resume on the replacement worker. Let the real 35 s alarms expire.
-    append = """node -e 'require("node:fs").appendFileSync("marker","once\\n")'"""
-    pending = interrupted(drill, "demo", "retry", append)
-    mismatches = {
-        "peer": interrupted(drill, "peer", "mismatch",
-                            "test ! -e /opt/tool/bin/node && echo private > marker", node_toolchain=None),
-        "rollback": interrupted(drill, "rollback", "eager",
-                                "node --version > marker", eager_node_images=True),
-    }
+
+def recover(drill, stack, package_path, package, pending, mismatches):
     old = {name: drill.state(name) for name in ("demo", *mismatches)}
     image = drill.report["image"]
     images = {name: state["calls"][-1]["offline"]["image_digest"] for name, state in old.items()}
-    require(images["demo"] == image and len(set(images.values())) == 3, "missing profile change")
+    require(images["demo"] == image and len(set(images.values())) == len(old), "missing profile change")
     stack.close()
     with ExitStack() as recovery:
         drill.owner(recovery, "recovery")
@@ -367,18 +366,33 @@ def failures(drill, stack, package):
                 else:
                     require(state["runs"][-1]["status"] == "cancelled" and call["result"]["exit_code"] == 125
                             and "image" in call["result"]["text"] and head == before, "changed image resumed")
-                    drill.check_file(name, head["digest"], PACKAGE, package)
+                    drill.check_file(name, head["digest"], package_path, package)
                     stale(drill, name, mismatches[name])
             drill.report["recovery"] = {
-                "retryAttempts": 2, "publishedAppends": 1, "lateResultsRejected": 4,
-                "busyboxImage": images["peer"], "eagerImage": images["rollback"],
-                "eagerToBlocksRetry": "cancelled",
-                "busyboxToNodeRetry": "cancelled", "sharedDependencyUnchanged": True,
+                "retryAttempts": 2, "publishedAppends": 1, "lateResultsRejected": 2 + len(mismatches),
+                "busyboxImage": images["peer"], "sharedDependencyUnchanged": True,
             }
             if drill.lib:
                 idle = sample(drill.lib, replacement.pid)
                 require(idle["guests"] == 0, "idle guest remained")
                 drill.report["idle"] = {k: round(v, 2) for k, v in idle.items()}
+
+
+def failures(drill, stack, package):
+    damaged_inputs(drill, "node", "node --version", PIN["node"]["version"] + "\n")
+    # Start the three runs under distinct fingerprints. Only the first can
+    # resume on the replacement worker. Let the real 35 s alarms expire.
+    append = """node -e 'require("node:fs").appendFileSync("marker","once\\n")'"""
+    pending = interrupted(drill, "demo", "retry", append)
+    mismatches = {
+        "peer": interrupted(drill, "peer", "mismatch",
+                            "test ! -e /opt/tool/bin/node && echo private > marker", node_toolchain=None),
+        "rollback": interrupted(drill, "rollback", "eager",
+                                "node --version > marker", eager_node_images=True),
+    }
+    eager = drill.state("rollback")["calls"][-1]["offline"]["image_digest"]
+    recover(drill, stack, PACKAGE, package, pending, mismatches)
+    drill.report["recovery"].update(eagerImage=eager, eagerToBlocksRetry="cancelled", busyboxToNodeRetry="cancelled")
 
 
 def exercise(args, work):

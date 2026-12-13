@@ -10,8 +10,39 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-pub const MANIFEST: &str =
-    include_str!("../../../qualification/unkernel/embedded/src/node-toolchain.json");
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Profile {
+    Node,
+    Python,
+}
+
+impl Profile {
+    pub fn manifest(self) -> &'static str {
+        match self {
+            Self::Node => {
+                include_str!("../../../qualification/unkernel/embedded/src/node-toolchain.json")
+            }
+            Self::Python => {
+                include_str!("../../../qualification/unkernel/embedded/src/python-toolchain.json")
+            }
+        }
+    }
+
+    pub fn filename(self) -> &'static str {
+        match self {
+            Self::Node => "node",
+            Self::Python => "python.img",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Node => "node",
+            Self::Python => "python",
+        }
+    }
+}
+
 const BLOCK: usize = 128 * 1024;
 
 #[derive(Deserialize)]
@@ -22,12 +53,14 @@ struct Pin {
 
 #[derive(Deserialize)]
 struct Manifest {
-    node: Pin,
+    #[serde(alias = "node")]
+    runtime: Pin,
     debian: Pin,
 }
 
 struct Index {
     meta: Metadata,
+    sha256: String,
     hashes: Vec<[u8; 32]>,
 }
 
@@ -51,7 +84,7 @@ fn unchanged(_: &Metadata, _: &Metadata) -> bool {
 }
 
 fn invalid() -> io::Error {
-    io::Error::other("invalid Node toolchain image")
+    io::Error::other("invalid toolchain image")
 }
 
 struct Image {
@@ -80,7 +113,10 @@ impl Image {
         if !meta.is_file() || meta.len() != pin.size {
             return Err(invalid());
         }
-        if let Some(index) = cache.as_ref().filter(|i| unchanged(&i.meta, &meta)) {
+        if let Some(index) = cache
+            .as_ref()
+            .filter(|i| i.sha256 == pin.sha256 && unchanged(&i.meta, &meta))
+        {
             return Ok(Self {
                 file,
                 index: index.clone(),
@@ -113,7 +149,11 @@ impl Image {
         if actual != pin.sha256 || file.metadata()?.len() != pin.size {
             return Err(invalid());
         }
-        let index = Arc::new(Index { meta, hashes });
+        let index = Arc::new(Index {
+            meta,
+            hashes,
+            sha256: actual,
+        });
         *cache = Some(index.clone());
         Ok(Self {
             file,
@@ -146,29 +186,35 @@ fn hash(bytes: &[u8]) -> [u8; 32] {
 pub struct Cache(Mutex<[Option<Arc<Index>>; 2]>);
 
 pub struct Images {
-    node: Image,
+    runtime: Image,
     debian: Image,
     buffer: Vec<u8>,
     remaining: usize,
 }
 
 impl Cache {
-    pub fn open(&self, directory: &Path, expired: &dyn Fn() -> bool) -> io::Result<Images> {
-        let pins: Manifest = serde_json::from_str(MANIFEST)?;
-        self.open_images(directory, &pins, expired)
+    pub fn open(
+        &self,
+        directory: &Path,
+        profile: Profile,
+        expired: &dyn Fn() -> bool,
+    ) -> io::Result<Images> {
+        let pins: Manifest = serde_json::from_str(profile.manifest())?;
+        self.open_images(directory, profile.filename(), &pins, expired)
     }
 
     fn open_images(
         &self,
         directory: &Path,
+        filename: &str,
         pins: &Manifest,
         expired: &dyn Fn() -> bool,
     ) -> io::Result<Images> {
         let mut indices = self.0.lock().map_err(|_| invalid())?;
         Ok(Images {
-            node: Image::open(
-                &directory.join("node"),
-                &pins.node,
+            runtime: Image::open(
+                &directory.join(filename),
+                &pins.runtime,
                 &mut indices[0],
                 expired,
             )?,
@@ -186,11 +232,12 @@ impl Cache {
 
 impl Images {
     pub fn indexed_bytes(&self) -> u64 {
-        self.node.indexed_bytes + self.debian.indexed_bytes
+        self.runtime.indexed_bytes + self.debian.indexed_bytes
     }
 
     pub fn reply(&mut self, msg: &serde_json::Value, input: &mut impl Write) -> io::Result<()> {
-        let node = msg["node"].as_bool().ok_or_else(invalid)?;
+        // Preserve the original wire selector. True selects the runtime, false Debian.
+        let runtime = msg["node"].as_bool().ok_or_else(invalid)?;
         let number = |key: &str| {
             usize::try_from(msg[key].as_u64().ok_or_else(invalid)?).map_err(|_| invalid())
         };
@@ -198,8 +245,8 @@ impl Images {
         let length = number("length")?;
         let bytes = self.buffer.get_mut(..length).ok_or_else(invalid)?;
         self.remaining = self.remaining.checked_sub(length).ok_or_else(invalid)?;
-        if node {
-            &mut self.node
+        if runtime {
+            &mut self.runtime
         } else {
             &mut self.debian
         }
@@ -227,7 +274,7 @@ mod tests {
         let mut bytes = vec![42; BLOCK];
         bytes.extend_from_slice(b"tail");
         Manifest {
-            node: write("node", &bytes),
+            runtime: write("node", &bytes),
             debian: write("debian.erofs", b"disk"),
         }
     }
@@ -238,14 +285,14 @@ mod tests {
         let dir = tmp.path();
         let pins = fixture(dir);
         let cache = Cache::default();
-        let open = || cache.open_images(dir, &pins, &|| false).unwrap();
+        let open = || cache.open_images(dir, "node", &pins, &|| false).unwrap();
         let mut first = open();
-        assert_eq!(first.indexed_bytes(), pins.node.size + pins.debian.size);
+        assert_eq!(first.indexed_bytes(), pins.runtime.size + pins.debian.size);
         let mut second = open();
         #[cfg(unix)]
         {
             assert_eq!(second.indexed_bytes(), 0);
-            assert!(Arc::ptr_eq(&first.node.index, &second.node.index));
+            assert!(Arc::ptr_eq(&first.runtime.index, &second.runtime.index));
         }
         let mut bytes = Vec::new();
         let tail = json!({"node":true,"block":1,"length":4});
@@ -254,7 +301,7 @@ mod tests {
             .reply(&json!({"node":false,"block":0,"length":4}), &mut bytes)
             .unwrap();
         assert_eq!(bytes, b"taildisk");
-        second.node.read(0, &mut second.buffer).unwrap();
+        second.runtime.read(0, &mut second.buffer).unwrap();
         assert_eq!(second.buffer, vec![42; BLOCK]);
         for bad in [
             json!({"node":true,"block":0,"length":4}),
@@ -273,16 +320,30 @@ mod tests {
     }
 
     #[test]
+    fn cached_index_cannot_override_a_different_pin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut pins = fixture(tmp.path());
+        let cache = Cache::default();
+        cache
+            .open_images(tmp.path(), "node", &pins, &|| false)
+            .unwrap();
+        pins.runtime.sha256 = "0".repeat(64);
+        assert!(cache
+            .open_images(tmp.path(), "node", &pins, &|| false)
+            .is_err());
+    }
+
+    #[test]
     fn failed_verification_never_installs_an_index_and_replacement_revalidates() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let pins = fixture(dir);
         let path = dir.join("node");
         let cache = Cache::default();
-        let open = || cache.open_images(dir, &pins, &|| false);
-        assert!(cache.open_images(dir, &pins, &|| true).is_err());
+        let open = || cache.open_images(dir, "node", &pins, &|| false);
+        assert!(cache.open_images(dir, "node", &pins, &|| true).is_err());
         assert!(cache.0.lock().unwrap()[0].is_none());
-        let corrupt = vec![0; pins.node.size as usize];
+        let corrupt = vec![0; pins.runtime.size as usize];
         fs::write(&path, &corrupt).unwrap();
         assert!(open().is_err());
         assert!(cache.0.lock().unwrap()[0].is_none());
@@ -292,12 +353,12 @@ mod tests {
         fs::write(&path, &corrupt).unwrap();
         assert!(open().is_err());
         let mut bytes = [0; 4];
-        old.node.read(1, &mut bytes).unwrap();
+        old.runtime.read(1, &mut bytes).unwrap();
         assert_eq!(&bytes, b"tail");
         fs::write(&path, b"short").unwrap();
         assert!(open().is_err());
         fixture(dir);
-        assert!(open().unwrap().indexed_bytes() >= pins.node.size);
+        assert!(open().unwrap().indexed_bytes() >= pins.runtime.size);
     }
 
     #[test]
@@ -306,7 +367,7 @@ mod tests {
         let dir = tmp.path();
         let pins = fixture(dir);
         let cache = Cache::default();
-        let open = || cache.open_images(dir, &pins, &|| false).unwrap();
+        let open = || cache.open_images(dir, "node", &pins, &|| false).unwrap();
         drop(open());
         let images = open();
         let mut file = File::options().write(true).open(dir.join("node")).unwrap();

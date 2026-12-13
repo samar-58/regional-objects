@@ -1,4 +1,5 @@
 //! Tenant-scoped, offline workspace shells. Only the trusted runner sees this protocol.
+use crate::toolchain_image::Profile;
 use agent_driver::{Result, ShellResult, TreeResult, WorkspaceShell};
 use regional_sandbox::Daytona;
 use regional_workspace::{ArtifactCache, Tree};
@@ -31,6 +32,7 @@ enum Engine {
         embedded_v8: PathBuf,
         workspace_db: Option<PathBuf>,
         node_toolchain: Option<PathBuf>,
+        python_toolchain: Option<PathBuf>,
         #[serde(default)]
         eager_node_images: bool,
         #[serde(default)]
@@ -69,18 +71,52 @@ pub struct Config {
     #[serde(skip)]
     cache: Option<ArtifactCache>,
     #[serde(skip)]
-    images: Arc<crate::node_image::Cache>,
+    images: Arc<crate::toolchain_image::Cache>,
 }
 
 impl Config {
-    fn node_toolchain_enabled(&self) -> bool {
-        matches!(
-            &self.engine,
+    fn toolchain(&self) -> Option<(Profile, &std::path::Path)> {
+        match &self.engine {
             Engine::Embedded {
-                node_toolchain: Some(_),
+                node_toolchain: Some(dir),
                 ..
+            } => Some((Profile::Node, dir)),
+            Engine::Embedded {
+                python_toolchain: Some(dir),
+                ..
+            } => Some((Profile::Python, dir)),
+            _ => None,
+        }
+    }
+
+    fn validate_toolchain(&self) -> Result<()> {
+        if let Engine::Embedded {
+            node_toolchain,
+            python_toolchain,
+            eager_node_images,
+            ..
+        } = &self.engine
+        {
+            if node_toolchain.is_some() && python_toolchain.is_some() {
+                return Err("choose one offline toolchain".into());
             }
-        )
+            if *eager_node_images && node_toolchain.is_none() {
+                return Err("eager_node_images requires node_toolchain".into());
+            }
+        }
+        if let Some((profile, dir)) = self.toolchain() {
+            if !dir.is_absolute()
+                || !dir.join(profile.filename()).is_file()
+                || !dir.join("debian.erofs").is_file()
+            {
+                return Err(format!(
+                    "{}_toolchain requires an absolute directory with {} and debian.erofs",
+                    profile.name(),
+                    profile.filename()
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn artifacts(&self) -> Result<&ArtifactCache> {
@@ -121,25 +157,12 @@ impl Config {
             Engine::Embedded {
                 embedded_v8,
                 workspace_db,
-                node_toolchain,
-                eager_node_images,
                 macos_isolation,
                 #[cfg(target_os = "linux")]
                 linux_isolation,
                 ..
             } => {
                 absolute(embedded_v8)?;
-                if *eager_node_images && node_toolchain.is_none() {
-                    return Err("eager_node_images requires node_toolchain".into());
-                }
-                if let Some(dir) = node_toolchain {
-                    if !dir.is_absolute()
-                        || !dir.join("node").is_file()
-                        || !dir.join("debian.erofs").is_file()
-                    {
-                        return Err("node_toolchain requires an absolute directory with node and debian.erofs".into());
-                    }
-                }
                 if macos_isolation.is_some() && !cfg!(target_os = "macos") {
                     return Err("macos_isolation requires macOS".into());
                 }
@@ -155,6 +178,7 @@ impl Config {
                 }
             }
         }
+        config.validate_toolchain()?;
         for name in &config.tenants {
             if name.is_empty()
                 || name.len() > 64
@@ -172,8 +196,8 @@ impl Config {
         if config.cache.is_some() && !matches!(config.engine, Engine::Embedded { .. }) {
             return Err("tree workspaces require embedded_v8".into());
         }
-        if config.cache.is_none() && config.node_toolchain_enabled() {
-            return Err("node_toolchain requires workspace storage".into());
+        if config.cache.is_none() && config.toolchain().is_some() {
+            return Err("offline toolchain requires workspace storage".into());
         }
         config.image_digest = config
             .fingerprint()
@@ -203,7 +227,6 @@ impl Config {
         let (node, package_dir) = match &self.engine {
             Engine::Embedded {
                 embedded_v8,
-                node_toolchain,
                 eager_node_images,
                 wasm_baseline_only,
                 macos_isolation,
@@ -211,13 +234,14 @@ impl Config {
                 linux_isolation,
                 ..
             } => {
-                if node_toolchain.is_some() {
+                if let Some((profile, _)) = self.toolchain() {
                     if *eager_node_images {
                         hash.update(b"node-toolchain-v1");
                     } else {
                         // The worker and child must agree on the exact manifest.
-                        hash.update(b"node-verified-blocks-v1");
-                        hash.update(Sha256::digest(crate::node_image::MANIFEST));
+                        hash.update(profile.name().as_bytes());
+                        hash.update(b"-verified-blocks-v1");
+                        hash.update(Sha256::digest(profile.manifest()));
                     }
                 }
                 if *wasm_baseline_only {
@@ -403,7 +427,6 @@ impl Shell {
         let mut cmd = match &self.config.engine {
             Engine::Embedded {
                 embedded_v8,
-                node_toolchain,
                 eager_node_images,
                 wasm_baseline_only,
                 macos_isolation,
@@ -412,14 +435,14 @@ impl Shell {
                 ..
             } => {
                 let mut cmd = Command::new(embedded_v8);
-                if let Some(dir) = node_toolchain {
+                if let Some((profile, dir)) = self.config.toolchain() {
                     if tree.is_none() {
-                        return Err("node_toolchain requires a mounted workspace".into());
+                        return Err("offline toolchain requires a mounted workspace".into());
                     }
                     if *eager_node_images {
                         cmd.arg(format!("--node-toolchain={}", dir.display()));
                     } else {
-                        let opened = self.config.images.open(dir, &expired);
+                        let opened = self.config.images.open(dir, profile, &expired);
                         if expired() || stop() {
                             return Err("guest stopped or timed out".into());
                         }
@@ -466,16 +489,17 @@ impl Shell {
         }
         // Keep --tree first so an older runner reads just one request before
         // rejecting the unknown flag, even while the reply pipe is open.
-        if images.is_some() {
+        if let (Some(_), Some((profile, _))) = (&images, self.config.toolchain()) {
             cmd.arg(format!(
-                "--node-blocks={:x}",
-                Sha256::digest(crate::node_image::MANIFEST)
+                "--{}-blocks={:x}",
+                profile.name(),
+                Sha256::digest(profile.manifest())
             ));
         }
         if self.config.disable_jit {
             cmd.arg("--no-jit");
         }
-        let measure = self.config.node_toolchain_enabled()
+        let measure = self.config.toolchain().is_some()
             && env::var_os("REGIONAL_WORKSPACE_METRICS").is_some();
         if measure {
             cmd.arg("--node-metrics");
@@ -736,6 +760,7 @@ mod tests {
             json!({"tenants":[],"embedded_v8":"/bin","network":true}),
             json!({"tenants":[],"node":"/node","package_dir":"/dir","network":true}),
             json!({"tenants":[],"node":"/node","package_dir":"/dir","wasm_baseline_only":true}),
+            json!({"tenants":[],"node":"/node","package_dir":"/dir","python_toolchain":"/tools"}),
             json!({"tenants":[],"node":"/node","package_dir":"/dir","node_toolchain":"/tools"}),
             json!({"tenants":[],"node":"/node","package_dir":"/dir","eager_node_images":true}),
         ] {
@@ -754,6 +779,34 @@ mod tests {
             .unwrap();
             config.fingerprint().unwrap()
         };
+        for (extra, expected) in [
+            (
+                json!({"node_toolchain":"/tools"}),
+                "choose one offline toolchain",
+            ),
+            (
+                json!({"eager_node_images":true}),
+                "eager_node_images requires node_toolchain",
+            ),
+        ] {
+            let mut value = json!({"tenants":["t"],"embedded_v8":path,"python_toolchain":"/tools"});
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let invalid: Config = serde_json::from_value(value).unwrap();
+            assert_eq!(invalid.validate_toolchain().unwrap_err(), expected);
+        }
+        let python: Config = serde_json::from_value(json!({
+            "tenants":["t"],"embedded_v8":path,"python_toolchain":temp.path()
+        }))
+        .unwrap();
+        assert!(python.validate_toolchain().is_err());
+        fs::write(temp.path().join("python.img"), "image").unwrap();
+        fs::write(temp.path().join("debian.erofs"), "disk").unwrap();
+        python.validate_toolchain().unwrap();
+        assert_ne!(python.fingerprint().unwrap(), node("/tools"));
+        assert_ne!(first, python.fingerprint().unwrap());
         assert_ne!(first, node("/tools"));
         assert_eq!(node("/tools"), node("/relocated"));
         let eager: Config = serde_json::from_value(json!({

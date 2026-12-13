@@ -1,3 +1,4 @@
+import { runtimeMount } from "./runtime-mount.mjs";
 import { createKernelOn, MemoryFs } from "./core.mjs";
 export { MemoryFs, FsError } from "./core.mjs";
 
@@ -5,7 +6,7 @@ const BLOCK = 128 * 1024;
 
 // Each mount keeps at most 16 recently used blocks (2 MiB) in this child.
 // Copy into SDK buffers so writes to a returned view cannot affect a later read.
-function blockReader(node, size, timings) {
+function blockReader(runtime, size, timings) {
   const cache = new Map();
   return (offset, dest) => {
     if (!Number.isSafeInteger(offset) || offset < 0 || offset + dest.length > size) {
@@ -24,7 +25,7 @@ function blockReader(node, size, timings) {
           bytes = new Uint8Array(new ArrayBuffer(BLOCK), 0, length);
         }
         const before = performance.now();
-        if (!Deno.core.ops.op_image_block(node, index, bytes)) throw new Error("image block unavailable");
+        if (!Deno.core.ops.op_image_block(runtime, index, bytes)) throw new Error("image block unavailable");
         timings.imageRpcUs += (performance.now() - before) * 1000;
         timings.imageBytes += bytes.length;
       } else {
@@ -40,44 +41,15 @@ function blockReader(node, size, timings) {
   };
 }
 
-// MemoryFs supplies the inode, directory and mode semantics. Only the data
-// and length of the single executable come from the verified block reader.
-function nodeMount(size, read) {
-  const fs = new MemoryFs();
-  fs.writeFile("/bin/node", new Uint8Array(), { mode: 0o755 });
-  const getattr = path => {
-    const attr = fs.getattr(path);
-    if (attr.type === "file") attr.size = size;
-    return attr;
-  };
-  return {
-    getattr,
-    readdir: path => fs.readdir(path),
-    readlink: path => fs.readlink(path),
-    open(path, flags) {
-      fs.open(path, flags);
-      return {
-        getattr: () => getattr(path),
-        read(offset, length) {
-          if (offset >= size) return new Uint8Array();
-          const data = new Uint8Array(Math.min(length, size - offset));
-          read(offset, data);
-          return data;
-        },
-      };
-    },
-  };
-}
-
-export function nodeToolchain() {
+export function offlineToolchain() {
   const ops = Deno.core.ops;
-  const profile = ops.op_node_profile();
+  const profile = ops.op_toolchain_profile();
   if (!profile) return null;
-  const [memoryMiB, startupMs, sizes] = profile;
+  const [memoryMiB, startupMs, python, sizes] = profile;
   const timings = { startupMs, imageBytes: 0, imageRpcUs: 0 };
   let tools, diskSize, read;
   if (sizes) {
-    tools = nodeMount(sizes[0], blockReader(true, sizes[0], timings));
+    tools = runtimeMount(new MemoryFs(), sizes[0], blockReader(true, sizes[0], timings), python);
     diskSize = sizes[1];
     read = blockReader(false, diskSize, timings);
   } else {

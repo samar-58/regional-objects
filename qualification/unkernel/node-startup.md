@@ -33,7 +33,7 @@ Darwin samples cover one worker and its direct child. Sampling can miss peaks an
 
 ## Integrity and recovery
 
-The [worker](../../crates/worker/src/node_image.rs) computes the full SHA-256 and 128 KiB block digests from the same streaming pass. A full manifest match admits each index. Together their digest payloads occupy 50,560 bytes. Each attempt opens fresh read handles. Unix device, inode, size and change and modification times invalidate the index. Other platforms rebuild. Every requested block is hashed again in a private buffer before delivery, including cache hits in the worker. An existing handle stays bound to the original file across a rename.
+The [worker](../../crates/worker/src/toolchain_image.rs) computes the full SHA-256 and 128 KiB block digests from the same streaming pass. A full manifest match admits each index. Together their digest payloads occupy 50,560 bytes. Each attempt opens fresh read handles. Unix device, inode, size and change and modification times invalidate the index. Other platforms rebuild. Every requested block is hashed again in a private buffer before delivery, including cache hits in the worker. An existing handle stays bound to the original file across a rename.
 
 The [child](embedded/src/toolchain.rs) checks the manifest identity, embedded kernel and SDK. The [pipe](../../crates/worker/src/tree.rs) accepts only an image selector, block number and exact length from a block-enabled guest. The 512 MiB transfer budget is separate from workspace traffic. A failed read aborts the exchange and discards the private edits even if the shell reports success. The [adapter](embedded/src/sdk.mjs) caches at most 2 MiB of block data per image per child. No deployment path or image descriptor enters the guest in this mode.
 

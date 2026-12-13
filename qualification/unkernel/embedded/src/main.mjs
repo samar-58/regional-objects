@@ -1,5 +1,5 @@
 import { tree, firstRequest, workspaceRpcMs } from "./tree.mjs";
-import { nodeToolchain } from "./sdk.mjs";
+import { offlineToolchain } from "./sdk.mjs";
 import { parseArgs, run } from "./runner.mjs";
 import { parseRequest, RunnerError } from "./protocol.mjs";
 
@@ -7,7 +7,7 @@ const { core } = Deno;
 try {
   const args = core.ops.op_args();
   const mounted = args[0] === "--tree" ? tree : null;
-  const toolchain = nodeToolchain();
+  const toolchain = offlineToolchain();
   const measure = toolchain && args.at(-1) === "--node-metrics";
   if (measure) args.pop();
   const options = parseArgs(mounted ? args.slice(1) : args);
