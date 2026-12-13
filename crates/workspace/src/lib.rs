@@ -26,6 +26,12 @@ pub struct Stats {
     pub manifests_read: usize,
     pub blobs_read: usize,
     pub bytes_read: usize,
+    /// Verified artifact bodies fetched on cache misses, including manifests.
+    pub bytes_fetched: usize,
+    /// Artifact bytes submitted to storage, including deduplication hits.
+    pub bytes_staged: usize,
+    /// Existing artifact bodies read back for deduplication checks.
+    pub bytes_rechecked: usize,
     pub bytes_stored: usize,
     pub new_objects: usize,
 }

@@ -268,6 +268,7 @@ impl Session {
             if self.backend.body(&self.scope, loc)? != bytes {
                 return Err("EIO");
             }
+            stats.bytes_rechecked += bytes.len();
             return Ok(());
         }
         if staged.data.len() + bytes.len() > MAX_FILE {

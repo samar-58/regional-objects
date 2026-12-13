@@ -224,6 +224,7 @@ impl Store {
                 }
             }
             if let Some(bytes) = self.fetch(scope, kind, id)? {
+                stats.bytes_fetched += bytes.len();
                 let bytes = Arc::new(bytes);
                 if let Some(cache) = &self.cache {
                     let mut cache = cache.lock().map_err(io)?;
@@ -248,6 +249,7 @@ impl Store {
         if data.len() > MAX_FILE {
             return Err("EFBIG");
         }
+        stats.bytes_staged += data.len();
         let id = digest(kind, data);
         #[cfg(feature = "s3")]
         if let Some(remote) = &self.remote {
@@ -266,6 +268,7 @@ impl Store {
             if self.fetch(&self.scope, kind, &id)?.as_deref() != Some(data) {
                 return Err("EIO");
             }
+            stats.bytes_rechecked += data.len();
         } else {
             let n = self
                 .sqlite()?
