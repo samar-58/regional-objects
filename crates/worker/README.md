@@ -17,7 +17,41 @@ REGIONAL_RUNTIME_URL=http://127.0.0.1:8080 REGIONAL_MODEL=scripted \
 
 Set both `REGIONAL_RUNTIME_URL` and `REGIONAL_WORKER_TOKEN` for remote mode, or leave both unset for local mode. Supplying only one fails startup. Remote mode fetches the owner's command limit at startup and sends discovery, inspection and all turns to the owner, including both recovery subcommands. The worker opens no database, cache or replica connections and needs no storage features or replica credentials. HTTP calls use a 3-second connection timeout and a 35-second total timeout per attempt. A send retries once on a transport failure, an unconfirmed publication, or a server request timeout, with the original event ID and command. A replayed claim never dispatches an effect.
 
-Start a run through the server. In scripted mode, ordinary prompts receive a text response. The exact prompt `demo:file` writes and reads the logical file `demo.txt`. The exact prompt `demo:sandbox` requests a fixed remote command. The exact prompt `demo:approval` parks the run on a human approval. Send `{"op":"decide_approval","call_id":"<run>:2","approved":true}` through the server to continue it with a text reply, or false to end it. A tenant without a sandbox capability receives a terminal model reply explaining the disabled capability. The worker cancels a previously queued exec run before claim when its capability has been revoked. The scripted model derives each reply from the durable transcript so a process restart can continue between calls.
+## Shared queue routing
+
+For mixed deployments, give **every worker on the queue** the same deployment-owned JSON file. Set `REGIONAL_WORKER_ROUTES` to its path and `REGIONAL_WORKER_POOL` to this worker's pool. For example, the following policy sends `agent/acme/web` to Bun, other Acme agents to Python and Demo agents to BusyBox.
+
+```json
+[
+  {"tenant":"acme","pool":"data","profile":"python"},
+  {"tenant":"acme","agent":"web","pool":"frontend","profile":"bun"},
+  {"tenant":"demo","pool":"shell","profile":"busybox"}
+]
+```
+
+Start each pool with its own [guest configuration](#offline-guest-and-external-agents), grants and the usual owner settings. For the data pool, for example, the guest configuration needs `python_toolchain`, workspace storage and a grant for `acme`.
+
+```sh
+REGIONAL_WORKER_ROUTES=/etc/regional/routes.json REGIONAL_WORKER_POOL=data \
+  REGIONAL_GUEST_CONFIG=/etc/regional/python.json REGIONAL_MODEL=external regional-worker
+```
+
+- The [worker](src/routing.rs) reads the policy at startup and filters discovered keys before scheduling or inspection. An exact agent entry overrides the tenant default for the entire agent, including model calls, file tools and cleanup. Unmatched agents and agents whose pool is down stay queued. There is no automatic fallback to another pool or from a routed guest to Daytona.
+- Tenant, agent and pool names use 1–64 ASCII letters, digits, hyphens or underscores. Omit `agent` for a tenant default. Startup rejects a missing environment variable in the pair, duplicate routes, unknown fields, invalid names, mixed profiles in one pool, an absent pool or a profile mismatch.
+- `host` means no guest configuration. `inline` means the Node SDK host. `busybox` selects embedded V8 without a toolchain. `node`, `python` and `bun` refer to the corresponding embedded toolchain. The worker checks its configured profile. A retry also needs the exact original fingerprint and access to the workspace.
+- Routing controls placement only. It grants no provider or guest access. The worker credential remains trusted across tenants, and the owner does not enforce the worker's route file. Keep execution settings, model and tool grants, and budgets consistent within a pool. Give the selected pool access to pending cleanup before moving an agent.
+
+With **both variables unset**, a worker still considers the full queue. A missing local grant leaves a queued call pending for another worker. This can keep a key visible on every discovery pass. A worker with the relevant grant still enforces its run budget. Use identical configurations for workers sharing an unrouted queue. An unrouted worker can claim fresh work intended for another profile.
+
+An explicitly assigned worker can enforce a revoked grant before dispatch. It sends `cancel_pending` for the exact pending call and previous attempt. The owner cancels the run only if that call is still next and unclaimed at the observed attempt. A delayed denial cannot cancel a later call or a replacement attempt. A client can still cancel the whole run.
+
+The [scheduler](src/schedule.rs) keeps separate queues for tenants and for objects within a tenant. Names first seen together enter in lexical order. Later arrivals join behind waiting names. Each admitted tenant and object rotates to the back. Busy tenants keep their position. This protects continuously visible work within one live worker. Discovery gaps, restarts and other workers have independent scheduling state.
+
+**Rollout.** Drain old workers, upgrade owners, then start the new workers with a consistent policy. Restart to change routes. Old workers can still claim the wrong profile and older local workers can cancel runs unconditionally. To remove routing, first drain the mixed pools and restore a single compatible configuration. See the [qualification results](../../qualification/unkernel/worker-selection.md).
+
+## Model configuration
+
+Start a run through the server. In scripted mode, ordinary prompts receive a text response. The exact prompt `demo:file` writes and reads the logical file `demo.txt`. The exact prompt `demo:sandbox` requests a fixed remote command. The exact prompt `demo:approval` parks the run on a human approval. Send `{"op":"decide_approval","call_id":"<run>:2","approved":true}` through the server to continue it with a text reply, or false to end it. A tenant without a sandbox capability receives a terminal model reply explaining the disabled capability. The scripted model derives each reply from the durable transcript so a process restart can continue between calls.
 
 To select an HTTPS OpenAI-compatible endpoint, build with `--features http-model` and select `REGIONAL_MODEL=http`. Model capability is per tenant. A worker never dispatches a model call for a tenant it is not configured for. Two configurations are supported, and they are mutually exclusive. Startup fails if `REGIONAL_MODEL_CONFIG` is combined with any legacy variable, and scripted mode refuses `REGIONAL_MODEL_CONFIG`.
 
@@ -40,7 +74,7 @@ The worker validates every entry at startup:
 
 Errors name the tenant and the variable but never the token value. Configuration parse errors report only a line number.
 
-Before claiming any model work, the worker selects the provider by the object's tenant. A tenant missing from the configuration gets a zero model budget. Its next model call is reported blocked without a claim, and the worker explicitly cancels the run. The pending call ends `cancelled` rather than unknown. No provider request is made, the object leaves the ready index (no open wake, so no spinning), and other tenants are unaffected. Sandbox cleanup for that tenant's terminal calls still runs first, regardless of model capability. The driver also applies 90 seconds per external call. Model and sandbox timeouts can leave ambiguous outcomes.
+Before claiming model work, the worker selects the provider by the object's tenant. A missing model grant blocks the call without a claim or provider request. Only an explicitly assigned worker can cancel for that missing grant. Cleanup for admitted objects still runs first, regardless of model capability. The driver also applies 90 seconds per external call. Model and sandbox timeouts can leave ambiguous outcomes.
 
 Create the configured pause file to stop admitting turns. Delete it to resume. SIGINT and SIGTERM stop new admissions and drain admitted turns. On each 500 ms discovery tick, a free slot can accept another tenant while slower turns are still running. Individual synchronous provider requests can extend shutdown beyond a call deadline.
 
@@ -74,9 +108,11 @@ Deploy a matching worker and guest together. The worker verifies both images bef
 
 For memory-sensitive embedded deployments, set `"wasm_baseline_only": true`. The worker passes `--wasm-baseline-only` to the embedded binary. This selects V8’s Liftoff compiler, favors smaller allocations and limits the young generation’s semi-space to 1 MiB. Guest RAM stays at the profile's setting (64 MiB for BusyBox). Leave `disable_jit` off to keep the guest arm64 translator enabled. The default tiered compiler is faster on sustained CPU work. Both settings participate in the offline execution fingerprint, so drain active attempts before switching. See the [mounted measurements](../../qualification/unkernel/embedded/README.md#mounted-workspace-memory).
 
-For Node, the worker fingerprints the installed Node executable, guest modules, bundled kernel and JIT setting once at startup. Install the locked npm package and keep those paths immutable while the worker runs. Keep grants and package contents consistent across workers. A changed image, lost grant or exhausted budget stops a pending retry. Drain in-flight work before changing the guest deployment. Upgrade all object readers before starting these workers. An offline claim raises the object’s storage format to at least 8.
+For the Node SDK host, the worker fingerprints the installed Node executable, guest modules, bundled kernel and JIT setting once at startup. Install the locked npm package and keep those paths immutable while the worker runs. Drain in-flight work before changing the guest deployment. Upgrade all object readers before starting these workers. An offline claim raises the object’s storage format to at least 8.
 
 The first interrupted attempt becomes eligible for one retry when its 35-second alarm fires. A local worker delivers agent alarms during discovery. In remote mode the server runs the scheduler. Synchronize worker and server clocks within four seconds. The [recovery drill](../../ops/demo/README.md#offline-guest-recovery) tests both SQLite and replicated-log ownership.
+
+Workers without the pinned image or required tree storage leave the retry pending. There is no timer on this wait. Restore a matching worker or cancel the run through the client API. A matching assigned worker can enforce grant revocation, and a matching authorized worker can enforce an exhausted budget. Either denial on a pending retry records exit 125 and cancels the remaining run. A second expiry has the same effect.
 
 ### macOS guest isolation
 
@@ -100,7 +136,7 @@ Apple has deprecated this sandbox API. Treat this as a local development option.
 
 ### Linux guest isolation
 
-See the [Node, Python and Bun budget tests](../../qualification/unkernel/linux-toolchains.md) and [concurrent tenant drill](../../qualification/unkernel/linux-neighbors.md) before choosing limits. The 128 MiB shell example below exhausted memory on all three developer fixtures in the Ubuntu arm64 experiment. Keep grants consistent across workers reading one ready queue. A worker that discovers a call outside its grants can cancel it before claim.
+See the [Node, Python and Bun budget tests](../../qualification/unkernel/linux-toolchains.md) and [concurrent tenant drill](../../qualification/unkernel/linux-neighbors.md) before choosing limits. The 128 MiB shell example below exhausted memory on all three developer fixtures in the Ubuntu arm64 experiment. Use [shared queue routing](#shared-queue-routing) for different profiles.
 
 For an embedded worker on Linux, set `linux_isolation` in the file named by `REGIONAL_GUEST_CONFIG`. The following example budgets one CPU and 128 MiB per command.
 

@@ -139,6 +139,10 @@ def drill(d, target):
                                                    token_env="DRILL_MODEL_TOKEN", model=MODEL,
                                                    max_requests=16, max_tokens=1024)}))
         per_tenant = dict(base, REGIONAL_MODEL_CONFIG=str(config), DRILL_MODEL_TOKEN=fixture.token)
+        routes = d / "routes.json"
+        routes.write_text(json.dumps([dict(tenant=name, pool="models", profile="host")
+                                      for name in ("demo", "other")]))
+        assigned = dict(REGIONAL_WORKER_ROUTES=str(routes), REGIONAL_WORKER_POOL="models")
         workers = []
 
         def worker(env):
@@ -153,11 +157,11 @@ def drill(d, target):
             with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as c:
                 return c.execute("SELECT due FROM heads WHERE key=?", (key,)).fetchone()
 
-        def unconfigured(name):
-            # The other tenant has no model capability: its run must end cancelled
-            # without a claim, a provider request or an open wake.
+        def submit_other(name):
             smoke.send(port, other, f"/v1/agent/{name}", "start",
                        dict(op="start", run_id=name, prompt=f"drill:{name} {fixture.canary}"))
+
+        def verify_denied(name):
             wait(f"{name} cancelled", lambda: state(name, other)["runs"][0]["status"] == "cancelled")
             calls = state(name, other)["calls"]
             smoke.require([(c["kind"], c["status"]) for c in calls] == [("model", "cancelled")] and
@@ -169,6 +173,8 @@ def drill(d, target):
         def wait(label, probe):
             smoke.wait_for(label, probe, [("server", server), ("worker", workers[-1])])
 
+        submit_other("unconfigured-legacy")
+        pending = state("unconfigured-legacy", other)
         worker(legacy)
         scenarios = ["files", "reject", "malformed", "redirect"]
         for name in scenarios:
@@ -194,12 +200,20 @@ def drill(d, target):
             return calls if [(c["kind"], c["status"]) for c in calls] == [("model", "unknown")] else None
         for name in scenarios[1:]:
             wait(f"{name} becomes unknown", lambda: unknown(name))
-        unconfigured("unconfigured-legacy")
+        # The unrouted worker saw other work through to completion but cannot
+        # interpret a missing local grant as a tenant-wide revocation.
+        wake = due("agent/other/unconfigured-legacy")
+        smoke.require(pending["calls"][0]["status"] == "pending" and state("unconfigured-legacy", other) == pending
+                      and wake is not None and wake[0] is not None, "unrouted worker consumed the other tenant")
+        workers[-1].terminate()
+        smoke.require(workers[-1].wait(timeout=15) == 0, "unrouted worker failed to drain")
+        worker(dict(legacy, **assigned))
+        verify_denied("unconfigured-legacy")
 
         # A fresh worker must not re-dispatch any unknown call.
         workers[-1].terminate()
         smoke.require(workers[-1].wait(timeout=15) == 0, "worker failed to drain")
-        worker(per_tenant)
+        worker(dict(per_tenant, **assigned))
         time.sleep(3)
         smoke.require(workers[-1].poll() is None, "restarted worker exited")
         for name in scenarios[1:]:
@@ -207,7 +221,8 @@ def drill(d, target):
             smoke.require(len(fixture.seen[f"drill:{name}"]) == 1, f"{name} replayed")
             smoke.require(call["unknown_audit"] == {"actor": "driver", "reason": "model request failed"},
                           f"{name} unknown audit")
-        unconfigured("unconfigured-config")
+        submit_other("unconfigured-config")
+        verify_denied("unconfigured-config")
         smoke.send(port, tenant, "/v1/agent/after-restart", "start",
                    dict(op="start", run_id="after", prompt=f"drill:files {fixture.canary}"))
         wait("configured tenant completes under REGIONAL_MODEL_CONFIG",
@@ -231,8 +246,8 @@ def drill(d, target):
               "workspace tools and approval advertised; model -> write/list/edit/read -> final model committed; "
               "500, malformed and redirect completions durable unknown with one request each and no replay "
               "after worker restart; driver-audited reasons; token absent from ledger, token and transcript absent "
-              "from server/worker logs; legacy env bound by REGIONAL_MODEL_TENANT and per-tenant REGIONAL_MODEL_CONFIG "
-              "both cancel an unconfigured tenant's run before claim with no provider request and no open wake.")
+              "from server/worker logs. An unrouted worker left the other tenant pending. Assigned workers using "
+              "either model configuration cancelled before claim with no provider request and no open wake.")
 
 
 if __name__ == "__main__":

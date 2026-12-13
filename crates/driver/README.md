@@ -14,7 +14,10 @@ once per dispatch opportunity. `with_sandbox_budget(limit)` (default 4) caps
 sandbox executions the same way. Both budgets count ordered, completed,
 persisted calls of that kind per run across driver restarts. Exhaustion
 returns `Step::Blocked { call_id, reason }` before any claim and leaves the
-pending call inspectable; the worker cancels that run. Use deployment-level concurrency limits, quotas, and
+pending call inspectable. The [worker](../worker/README.md#shared-queue-routing)
+enforces budgets for granted capabilities and treats missing grants as
+revocations only in an explicitly assigned pool. It reports a denial with
+`cancel_pending` for the observed call and previous attempt. Use deployment-level concurrency limits, quotas, and
 provider spending caps across objects and runs. Scripted models consume a
 bounded response queue in memory. A recreated scripted model needs the
 appropriate remaining script from its caller.
@@ -40,6 +43,9 @@ input files against the supplied base digest before dispatch. Return a bounded
 The driver polls the persisted attempt and leaves uncertain offline publication
 to the alarm. An interrupted attempt can run again once. A stale worker cannot
 publish its patch or redirect a pending retry to a remote executor.
+A different shell fingerprint returns `Idle` before the budget check or any
+claim. A missing offline shell returns `Blocked`. Leave the retry pending
+unless the worker is authorized to deny that exact attempt.
 
 For effects that can reach an external provider, ownership starts only with a fresh `claimed: true` receipt for the selected
 call. A replayed claim returns `Idle`; a lost, malformed or mismatched claim

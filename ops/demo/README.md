@@ -63,7 +63,7 @@ The workspace drill imports the Rust workspace crate and 4,096 distinct fixture 
 
 The recovery drill supports the same four interruption cases in tree mode. It checks the exact root at restart, then verifies one committed append or model continuation after the alarm. All processes run on one machine.
 
-## Shared queue cancellation baseline
+## Shared queue regression drill
 
 Build the [embedded guest](../../qualification/unkernel/embedded/README.md#build-and-exercise) and run from the repository root.
 
@@ -73,13 +73,13 @@ python3 -B ops/demo/worker_selection.py --backend sqlite
 python3 -B ops/demo/worker_selection.py --backend log
 ```
 
-The [seven cases](worker_selection.py) characterize the behavior at `5bacdbd` on macOS arm64. A passing run means the baseline reproduced, including the cancellation hazard. Each case uses a fresh mounted workspace, temporary credentials and a loopback owner. A relay captures real worker requests and stops each sender before delivering the requests in a chosen order. The drill establishes which outcomes are possible. It does not measure their frequency.
+Allow about two minutes per backend, including two real 35-second expiries. The [drill](worker_selection.py) uses a loopback owner, mounted workspaces, temporary credentials and disposable storage. A relay captures real worker requests and stops their senders before releasing the requests in a chosen order. Each command prints a JSON report to stdout.
 
-- The authorized controls published one and two writes respectively. A worker granted only a different tenant cancelled a pending run before claim.
-- A cancellation issued while the first call was pending still cancelled it after claim. Once a single-call run had completed, the same delayed request left it completed.
-- With two calls, the delayed request cancelled the second call both before and after its claim. The first write remained visible. The owner rejected late private results. The drill checks committed bytes, workspace generation, claims, the ready index and replay receipts.
+- Eleven scenarios check missing grants, excluded pools, revocation before claim and on retry, delayed denials, client cancellation, private results and replacement with the pinned image. Assertions cover receipts, committed bytes, workspace generation and the ready index.
+- Two single-slot runs inject one new name before each discovery pass. Both across tenants and within one tenant the waiting `zzz` should run immediately after `m00`, ahead of `m01` through `m09`.
+- To exercise two profiles with the same tenant grant, also pass `--toolchains "$work"` with the prepared `python/` and `bun/` directories. The tenant's Python worker must leave an exact Bun route untouched until the Bun worker starts. Each project must publish its own runtime version.
 
-Keep grants and execution profiles consistent on each shared queue. The [worker](../../crates/worker/src/main.rs) currently responds to a blocked call by cancelling the entire run. Workers outside a future selected pool should leave the run untouched.
+See [results and preparation commands](../../qualification/unkernel/worker-selection.md) and the [routing guide](../../crates/worker/README.md#shared-queue-routing). Commit `e1eff31` preserves the seven pre-fix cases, including the delayed cancellation of a later call.
 
 ## Recover a shared workspace on another host
 

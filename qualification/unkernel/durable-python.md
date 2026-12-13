@@ -31,7 +31,7 @@ The [fixture](fixtures/python/catalog.py) checks the SHA-256 of a pure Python wh
 
 - Three [tests](fixtures/python/check_catalog.py) cover numeric ordering, prerelease filtering and normalization. Removing the filter fails only the prerelease case. Repair restores the original file and root. Every instrumented call checks its receipt replay, generation, exit code, output and exact pinned diff.
 - The build writes a timestamp-stable `dist/catalog.pyz`. Running it prints `release 1.10`. The harness reads the archive through the owner, checks the single entry and compares the file and root after restarting the owner and worker with a relocated toolchain. A private wheel edit stops the build. The peer still builds the same archive using its original dependency.
-- A loopback relay holds a staged edit through cancellation. A corrupt staged blob and one-byte changes to either runtime image cause exit 125 with no file changes. After a worker and owner crash, the original Python append publishes once on attempt two. A BusyBox claim is cancelled on the Python worker. Replaying the three late results changes no state. No child remains after the drill.
+- A loopback relay holds a staged edit through cancellation. A corrupt staged blob and one-byte changes to either runtime image cause exit 125 with no file changes. After a worker and owner crash, the original Python append publishes once on attempt two. The original Python worker cancelled an interrupted BusyBox call. With [worker routing](worker-selection.md), the Python worker leaves that retry pending and the drill cancels it through the client API. Replaying the three late results changes no state. No child remains after the drill.
 
 ## Local measurements
 

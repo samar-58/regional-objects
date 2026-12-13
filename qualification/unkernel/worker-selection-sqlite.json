@@ -1,0 +1,186 @@
+{
+  "ungranted": {
+    "run": "completed",
+    "calls": [
+      "completed"
+    ],
+    "claimed": [
+      true
+    ],
+    "generation": 1,
+    "ready": false
+  },
+  "revoked": {
+    "run": "cancelled",
+    "calls": [
+      "cancelled"
+    ],
+    "claimed": [
+      false
+    ],
+    "generation": 0,
+    "ready": false
+  },
+  "authorized": {
+    "run": "completed",
+    "calls": [
+      "completed"
+    ],
+    "claimed": [
+      true
+    ],
+    "generation": 1,
+    "ready": false
+  },
+  "cancel-first": {
+    "run": "completed",
+    "calls": [
+      "completed"
+    ],
+    "claimed": [
+      true
+    ],
+    "generation": 1,
+    "ready": false
+  },
+  "result-first": {
+    "run": "completed",
+    "calls": [
+      "completed"
+    ],
+    "claimed": [
+      true
+    ],
+    "generation": 1,
+    "ready": false
+  },
+  "between-calls": {
+    "run": "completed",
+    "calls": [
+      "completed",
+      "completed"
+    ],
+    "claimed": [
+      true,
+      true
+    ],
+    "generation": 2,
+    "ready": false
+  },
+  "second-started": {
+    "run": "completed",
+    "calls": [
+      "completed",
+      "completed"
+    ],
+    "claimed": [
+      true,
+      true
+    ],
+    "generation": 2,
+    "ready": false
+  },
+  "two-results": {
+    "run": "completed",
+    "calls": [
+      "completed",
+      "completed"
+    ],
+    "claimed": [
+      true,
+      true
+    ],
+    "generation": 2,
+    "ready": false
+  },
+  "client-cancel": {
+    "run": "cancelled",
+    "calls": [
+      "cancelled",
+      "cancelled"
+    ],
+    "claimed": [
+      true,
+      false
+    ],
+    "generation": 0,
+    "ready": false
+  },
+  "wrong-image": {
+    "run": "completed",
+    "calls": [
+      "completed"
+    ],
+    "claimed": [
+      true
+    ],
+    "generation": 1,
+    "ready": false,
+    "attempt": 2,
+    "image": "f35f7b4eace275bf2f4b3e0cdcf6f13d48ce7e65c01f0c03ee76a93de5cbaae8",
+    "sameInputAndOutput": true
+  },
+  "retry-revoked": {
+    "run": "cancelled",
+    "calls": [
+      "completed",
+      "cancelled"
+    ],
+    "claimed": [
+      true,
+      false
+    ],
+    "generation": 0,
+    "ready": false,
+    "exit": 125
+  },
+  "mixedProfiles": {
+    "analysis": {
+      "pool": "data",
+      "profile": "python",
+      "marker": "Python 3.13.5",
+      "image": "28e8a3edb985170a0e381808ff316798e3a3b9824e7d7eb3c1cca73cf0ddc90f"
+    },
+    "web": {
+      "pool": "frontend",
+      "profile": "bun",
+      "marker": "1.3.1",
+      "image": "c58eeea38bdf86990712df881557b9dc126c0e89403bc855a978276f77c41fa9"
+    }
+  },
+  "tenantOrder": [
+    "m00",
+    "zzz",
+    "m01",
+    "m02",
+    "m03",
+    "m04",
+    "m05",
+    "m06",
+    "m07",
+    "m08",
+    "m09"
+  ],
+  "objectOrder": [
+    "m00",
+    "zzz",
+    "m01",
+    "m02",
+    "m03",
+    "m04",
+    "m05",
+    "m06",
+    "m07",
+    "m08",
+    "m09"
+  ],
+  "environment": {
+    "backend": "sqlite",
+    "os": "macOS-26.0.1-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "source": "8b97f6ba11d5635c5348435de40eaf59273529d9",
+    "branch": "fix/worker-selection",
+    "workerSha256": "9dd08c52cee84ac1f6025cbedda57dade074e00bcb0bc4b165d00b743df672d8",
+    "guestSha256": "20eccee985f40ac414411ebeebc9459fa7933c2383de37d0ac54213ed916aebb"
+  }
+}

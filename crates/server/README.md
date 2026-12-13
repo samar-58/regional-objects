@@ -43,6 +43,8 @@ Set `REGIONAL_WORKER_TOKEN` on the server to enable these routes. Use a distinct
 
 The worker credential can operate on objects across tenants, independently of tenant object grants. Use the same literal object kinds, names, tenant identifiers and event ID grammar as tenant ingress.
 
+[Worker routes](../worker/README.md#shared-queue-routing) filter discovery results in each worker. The token still has access to every pool. For a policy denial, send `{"op":"cancel_pending","call_id":"r:1","previous_attempt":0}` with the observed attempt, or zero for an unclaimed call. New agent `cancel` and null-image `offline_claim` commands on worker HTTP receive 403. Previously committed worker receipts remain replayable. The tenant API still accepts whole-run cancellation and rejects `cancel_pending`.
+
 | Method and route | Successful response |
 | --- | --- |
 | `POST /internal/v1/objects/{kind}/{tenant}/{name}/send` | Accepts `{"event_id":"id","command":{...}}`, including agent claims and effect results. Returns `{"fresh":true,"receipt":{...}}` for a fresh commit. An identical replay returns the stored receipt with `"fresh":false`. |
