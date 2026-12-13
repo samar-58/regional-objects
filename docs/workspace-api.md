@@ -35,6 +35,8 @@ An upload expires after one hour. Each object can have eight sessions with at mo
 
 ## GitHub import and recovery
 
+Archive import supplies files and an origin record. It does not initialize a local repository or fetch history. The [offline Git experiment](../qualification/unkernel/durable-git.md) creates its own local commit after import. Git metadata under `.git` then counts toward workspace storage and appears in diffs. A local commit leaves the recorded archive origin unchanged.
+
 The trusted client resolves a branch to a 40-character lowercase commit SHA. It obtains the short-lived archive redirect from GitHub, downloads only from the HTTPS codeload origin with no credentials or further redirects, and streams the body to the runtime. Never pass the signed URL to the runtime. The decoder checks the global PAX comment against the requested commit, wrapper paths, tar headers, end blocks and gzip checksum. The comment is a consistency check. Authenticity depends on the trusted client and HTTPS source.
 
 The decoder accepts up to 256 MiB compressed and 2 GiB expanded including tar overhead. Each tree permits 65,536 nodes, 4,096 entries per directory and paths up to 512 bytes. Files over 8 MiB, unsupported entries and unsafe symlinks are skipped. Review skipped files before publishing changes. The runtime allows 180 seconds for imports. Check proxy timeouts and upload limits independently.
