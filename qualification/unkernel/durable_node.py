@@ -170,9 +170,10 @@ class Drill:
     def upload(self, *args):
         return json.loads(subprocess.check_output([self.binary, *args], env=self.env(), cwd=self.work))
 
-    def import_project(self, name, project, layer_name, digest):
-        imported = self.upload("import-workspace", "agent/fixture/" + name, project,
-                               "--layer", layer_name, digest)
+    def import_project(self, name, project, layer_name=None, digest=None):
+        require((layer_name is None) == (digest is None), "expected both layer name and digest")
+        flags = [] if layer_name is None else ["--layer", layer_name, digest]
+        imported = self.upload("import-workspace", "agent/fixture/" + name, project, *flags)
         # Enable version history so each subsequent diff can pin both roots.
         head = imported["workspace"]
         url = agent(name) + "/workspace/checkpoints?" + urlencode({
