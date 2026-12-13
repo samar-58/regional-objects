@@ -173,7 +173,7 @@ impl Tree {
         self.store.stage_files(|| {
             for i in pending.drain(..) {
                 let n = &mut self.nodes[i];
-                let data = n.data.take().ok_or("EIO")?;
+                let data = n.file.whole.take().ok_or("EIO")?;
                 n.entry.id = self.store.put_file(&data, &mut self.stats)?;
                 self.resident -= data.len();
             }

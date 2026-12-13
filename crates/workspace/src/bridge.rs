@@ -147,11 +147,10 @@ impl Tree {
                 length,
             } => {
                 let i = ino.checked_sub(1).ok_or("EBADF")?;
-                self.load_file(i)?;
-                let data = self.nodes[i].data.as_ref().unwrap();
-                let start = offset.min(data.len());
-                let end = (start + length.min(256 << 10)).min(data.len());
-                return Ok(json!(STANDARD.encode(&data[start..end])));
+                let size = self.file_size(i)?;
+                let start = offset.min(size);
+                let end = (start + length.min(CHUNK)).min(size);
+                return Ok(json!(STANDARD.encode(self.read(i, start, end)?)));
             }
             Write { ino, offset, data } => {
                 let bytes = STANDARD.decode(data).map_err(|_| "EINVAL")?;

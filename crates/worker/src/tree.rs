@@ -135,11 +135,12 @@ pub(super) fn native(
         }
         Tool::ReadBlob { path, offset } => {
             use base64::Engine;
-            let data = tree.read_file(path)?;
-            let start = (*offset as usize).min(data.len());
-            let end = (start + BLOB_CHUNK).min(data.len());
-            json!({"ok":true,"size":data.len(),"offset":start,"eof":end == data.len(),
-                   "data":base64::engine::general_purpose::STANDARD.encode(&data[start..end])})
+            let (size, _) = tree.file_info(path)?;
+            let start = (*offset as usize).min(size);
+            let end = start.saturating_add(BLOB_CHUNK).min(size);
+            let data = tree.read_range(path, start, end)?;
+            json!({"ok":true,"size":size,"offset":start,"eof":end == size,
+                   "data":base64::engine::general_purpose::STANDARD.encode(data)})
         }
         Tool::ListFiles {} => {
             let paths = tree.list_files(1024)?;
@@ -155,10 +156,10 @@ pub(super) fn native(
             json!({"ok":true})
         }
         Tool::ReadFile { path } | Tool::EditFile { path, .. } => {
-            let data = tree.read_file(path)?;
-            if data.len() > 4096 {
+            if tree.file_info(path)?.0 > 4096 {
                 return Err("file_too_large");
             }
+            let data = tree.read_file(path)?;
             let text = std::str::from_utf8(data).map_err(|_| "not_utf8")?;
             if let Tool::EditFile {
                 old_text, new_text, ..
@@ -282,7 +283,9 @@ mod tests {
         tree.write_file("README.md", b"# Site\n").unwrap();
         let (base, _) = tree.finish().unwrap();
         let mut tree = Tree::open(store(), &base).unwrap();
-        let big: Vec<u8> = (0..50_000u32).map(|i| (i % 251) as u8).collect();
+        let big: Vec<u8> = (0..2 * regional_workspace::CHUNK + 50_000)
+            .map(|i| (i % 251) as u8)
+            .collect();
         tree.write_file("src/app/[slug]/page.tsx", &big).unwrap();
         tree.delete_file("README.md").unwrap();
         let (head, _) = tree.finish().unwrap();
@@ -294,7 +297,7 @@ mod tests {
         assert_eq!(changes["total"], 2);
         assert_eq!(changes["changes"][0]["path"], "README.md");
         assert_eq!(changes["changes"][0]["status"], "deleted");
-        assert_eq!(changes["changes"][1]["size"], 50_000);
+        assert_eq!(changes["changes"][1]["size"], big.len());
         let mut read = Vec::new();
         loop {
             let tool = Tool::ReadBlob {
@@ -302,6 +305,9 @@ mod tests {
                 offset: read.len() as u64,
             };
             let chunk = crate::tree::native(&mut tree, &tool, &mut open).unwrap();
+            if read.is_empty() {
+                assert_eq!(tree.stats().bytes_read, regional_workspace::CHUNK);
+            }
             assert!(chunk.to_string().len() < 32 * 1024);
             let data = chunk["data"].as_str().unwrap();
             read.extend(

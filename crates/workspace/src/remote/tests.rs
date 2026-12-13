@@ -65,6 +65,9 @@ fn fork_links_only_reachable_hashes_and_preserves_cold_reads() {
     fork.write_at("dir/large", 0, b"edit", false).unwrap();
     let (changed, stats) = fork.finish().unwrap();
     assert_eq!(stats.new_objects, 4);
+    assert_eq!(stats.bytes_read, 2 * CHUNK);
+    assert_eq!(stats.bytes_staged, stats.bytes_stored);
+    assert_eq!(stats.bytes_rechecked, 0);
     assert!(Tree::open(cold(&remote, A), &changed).is_err());
     assert_eq!(
         Tree::open(cold(&remote, A), &root)
@@ -73,12 +76,14 @@ fn fork_links_only_reachable_hashes_and_preserves_cold_reads() {
             .unwrap(),
         data
     );
+    let mut expected = data;
+    expected[..4].copy_from_slice(b"edit");
     assert_eq!(
         Tree::open(cold(&remote, B), &changed)
             .unwrap()
-            .read_range("dir/large", 0, 4)
+            .read_file("dir/large")
             .unwrap(),
-        b"edit"
+        expected
     );
 }
 

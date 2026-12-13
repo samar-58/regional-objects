@@ -464,54 +464,51 @@ impl Store {
             .chunks(CHUNK)
             .map(|part| self.put(Kind::File, part, stats))
             .collect::<Result<Vec<_>>>()?;
+        self.put_parts(parts, stats)
+    }
+
+    pub(super) fn put_parts(&self, mut parts: Vec<String>, stats: &mut Stats) -> Result<String> {
+        // A truncate to exactly one chunk returns to the single-blob format.
+        if parts.len() == 1 {
+            return Ok(parts.pop().unwrap());
+        }
         let manifest = serde_json::to_vec(&parts).map_err(io)?;
         Ok(format!(
             "chunks:{}",
             self.put(Kind::File, &manifest, stats)?
         ))
     }
-    pub(super) fn file(
+
+    pub(super) fn file_parts(
         &self,
-        id: &str,
+        hash: &str,
         size: usize,
-        start: usize,
-        end: usize,
         stats: &mut Stats,
-    ) -> Result<Arc<Vec<u8>>> {
-        if size > MAX_FILE || start > end || end > size {
-            return Err("EIO");
-        }
-        let Some(hash) = id.strip_prefix("chunks:") else {
-            let data = self.get(Kind::File, id, stats)?;
-            if data.len() != size {
-                return Err("EIO");
-            }
-            return Ok(if start == 0 && end == size {
-                data
-            } else {
-                Arc::new(data[start..end].to_vec())
-            });
-        };
+    ) -> Result<Vec<String>> {
         let bytes = self.get(Kind::File, hash, stats)?;
         let parts: Vec<String> = serde_json::from_slice(&bytes).map_err(io)?;
-        if parts.len() != size.div_ceil(CHUNK) {
+        if size <= CHUNK
+            || parts.len() != size.div_ceil(CHUNK)
+            || parts.iter().any(|id| {
+                id.len() != 64
+                    || !id
+                        .bytes()
+                        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            })
+        {
             return Err("EIO");
         }
-        let mut data = Vec::with_capacity(end - start);
-        for (i, hash) in parts
-            .iter()
-            .enumerate()
-            .take(end.div_ceil(CHUNK))
-            .skip(start / CHUNK)
-        {
-            let part = self.get(Kind::File, hash, stats)?;
-            let offset = i * CHUNK;
-            if part.len() != (size - offset).min(CHUNK) {
-                return Err("EIO");
-            }
-            data.extend_from_slice(&part[start.saturating_sub(offset)..(end - offset).min(CHUNK)]);
+        Ok(parts)
+    }
+
+    pub(super) fn blob(&self, id: &str, size: usize, stats: &mut Stats) -> Result<Arc<Vec<u8>>> {
+        let bytes = self.get(Kind::File, id, stats)?;
+        if bytes.len() != size {
+            return Err("EIO");
         }
-        Ok(Arc::new(data))
+        stats.blobs_read += 1;
+        stats.bytes_read += size;
+        Ok(bytes)
     }
 }
 

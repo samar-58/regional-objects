@@ -2,6 +2,7 @@
 //! No host paths or content hashes are accepted from the guest.
 pub mod archive;
 mod bridge;
+mod file;
 #[cfg(feature = "s3")]
 mod remote;
 mod store;
@@ -24,7 +25,9 @@ fn io<T>(_: T) -> &'static str {
 pub struct Stats {
     pub cache_hits: usize,
     pub manifests_read: usize,
+    /// File bodies or individual parts brought into the attempt, including cache hits.
     pub blobs_read: usize,
+    /// Logical bytes of those bodies, excluding manifests.
     pub bytes_read: usize,
     /// Verified artifact bodies fetched on cache misses, including manifests.
     pub bytes_fetched: usize,
@@ -112,8 +115,7 @@ type Children = BTreeMap<String, usize>;
 struct Node {
     entry: Entry,
     children: Option<Children>,
-    // Reads share verified cache bytes. A write detaches this inode only.
-    data: Option<Arc<Vec<u8>>>,
+    file: file::File,
     dirty: bool,
     version: u64,
 }
@@ -122,7 +124,7 @@ impl Node {
         Self {
             entry,
             children: None,
-            data: None,
+            file: file::File::default(),
             dirty: false,
             version: 1,
         }
@@ -258,7 +260,7 @@ impl Tree {
         let mut node = Node::cold(entry);
         match node.entry.kind {
             Kind::Dir => node.children = Some(Children::new()),
-            Kind::File => node.data = Some(Arc::default()),
+            Kind::File => node.file = file::File::empty(),
             Kind::Symlink => {}
         }
         node.changed();
@@ -302,91 +304,6 @@ impl Tree {
         self.nodes[a].changed();
         self.nodes[b].changed();
         Ok(())
-    }
-
-    fn load_file(&mut self, i: usize) -> Result<()> {
-        let n = self.nodes.get_mut(i).ok_or("EBADF")?;
-        if n.entry.kind != Kind::File {
-            return Err("EISDIR");
-        }
-        if n.data.is_none() {
-            if self.resident + n.entry.size > MAX_RESIDENT {
-                return Err("ENOSPC");
-            }
-            let data =
-                self.store
-                    .file(&n.entry.id, n.entry.size, 0, n.entry.size, &mut self.stats)?;
-            if data.len() != n.entry.size {
-                return Err("EIO");
-            }
-            self.stats.blobs_read += 1;
-            self.stats.bytes_read += data.len();
-            self.resident += data.len();
-            n.data = Some(data);
-        }
-        Ok(())
-    }
-
-    fn resize(&mut self, i: usize, size: usize) -> Result<()> {
-        if size > MAX_FILE {
-            return Err("EFBIG");
-        }
-        if size != 0 {
-            self.load_file(i)?;
-        }
-        let n = self.nodes.get_mut(i).ok_or("EBADF")?;
-        if n.entry.kind != Kind::File {
-            return Err("EISDIR");
-        }
-        let data = n.data.get_or_insert_with(Arc::default);
-        let next = self.resident - data.len() + size;
-        if next > MAX_RESIDENT {
-            return Err("ENOSPC");
-        }
-        if size == 0 {
-            *data = Arc::default();
-        } else {
-            Arc::make_mut(data).resize(size, 0);
-        }
-        self.resident = next;
-        n.entry.size = size;
-        n.changed();
-        Ok(())
-    }
-
-    fn write(&mut self, i: usize, off: usize, bytes: &[u8]) -> Result<()> {
-        let size = off.checked_add(bytes.len()).ok_or("EFBIG")?;
-        let old = self.nodes.get(i).ok_or("EBADF")?.entry.size;
-        self.resize(i, size.max(old))?;
-        let data = Arc::make_mut(self.nodes[i].data.as_mut().unwrap());
-        data[off..size].copy_from_slice(bytes);
-        Ok(())
-    }
-
-    /// Native tools and the guest use the same inode table.
-    pub fn read_file(&mut self, path: &str) -> Result<&[u8]> {
-        let i = self.lookup(path)?;
-        self.load_file(i)?;
-        Ok(self.nodes[i].data.as_ref().unwrap())
-    }
-    /// Load only intersecting chunks of a persisted file. End is exclusive.
-    pub fn read_range(&mut self, path: &str, start: usize, end: usize) -> Result<Vec<u8>> {
-        let i = self.lookup(path)?;
-        let e = &self.nodes[i].entry;
-        if e.kind != Kind::File {
-            return Err("EISDIR");
-        }
-        if start > end || start > e.size {
-            return Err("ERANGE");
-        }
-        let end = end.min(e.size);
-        if let Some(bytes) = &self.nodes[i].data {
-            return Ok(bytes[start..end].to_vec());
-        }
-        let bytes = self
-            .store
-            .file(&e.id, e.size, start, end, &mut self.stats)?;
-        Ok(Arc::unwrap_or_clone(bytes))
     }
 
     pub fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<()> {
@@ -611,8 +528,10 @@ impl Tree {
             if changed {
                 e = self.store.manifest(entries, e.mode, stats)?;
             }
-        } else if let (true, Kind::File, Some(bytes)) = (n.dirty, e.kind, &n.data) {
-            e.id = self.store.put_file(bytes, stats)?;
+        } else if e.kind == Kind::File && e.id.is_empty() {
+            // Metadata-only changes and files already staged by the archive
+            // importer retain their existing content identity.
+            e.id = n.file.stage(&self.store, stats)?;
         }
         Ok((e, changed))
     }
