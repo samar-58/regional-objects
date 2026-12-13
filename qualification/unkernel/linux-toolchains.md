@@ -60,4 +60,4 @@ done
 
 Use `--count` for additional independent test pairs and `--memory-mib` to vary the regular budget above 128 MiB. A lower memory footprint on another host could make the expected failure probe succeed. The drill treats that as a changed result. Inspect the local counters before choosing a budget. To roll back, discard the temporary fixtures. The drill changes no worker defaults, grants or storage formats. Drain active claims before changing an execution budget.
 
-The next experiment should run multiple tenants under a shared parent budget, measure worker and guest memory together and verify that one constrained tenant cannot prevent a peer from completing. Repeat on deployment hardware before admitting untrusted projects.
+The [two-tenant experiment](linux-neighbors.md) checks a shared parent budget and concurrent publication under memory pressure. Repeat on deployment hardware before admitting untrusted projects.

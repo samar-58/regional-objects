@@ -1,0 +1,216 @@
+{
+  "backend": "log",
+  "manifestSha256": "90a744eb84037a8febe7ec9b31b09df5e6d7d6746830f313e35ad801991fb810",
+  "guestSha256": "24ce8be15969b2be558e46c0f2be9f0614b70f199ed9d6aa6943e1e99fe232b4",
+  "workerSha256": "47d14c537056cbe33714e7ad1169a1440734acd4cfc651f896a3f16628b23845",
+  "source": "fdd2b5d6430cef36d5c064b4c353b6f17de17883",
+  "branch": "feat/linux-tenant-budgets",
+  "macosIsolation": null,
+  "callsPerGuest": 1,
+  "machine": "aarch64",
+  "os": "Linux-6.8.0-147-generic-aarch64-with-glibc2.39",
+  "compiler": "tiered",
+  "arm64Jit": true,
+  "skipped": [],
+  "imports": {
+    "north": {
+      "artifacts": {
+        "blobs_read": 0,
+        "bytes_fetched": 0,
+        "bytes_read": 0,
+        "bytes_rechecked": 0,
+        "bytes_staged": 1674,
+        "bytes_stored": 1674,
+        "cache_hits": 0,
+        "manifests_read": 1,
+        "new_objects": 6
+      },
+      "workspace": {
+        "digest": "b9676641c3d6d48ce3082c323fd822728c73821c957c42ff1a73c761245d8c2d",
+        "generation": 0
+      }
+    },
+    "south": {
+      "artifacts": {
+        "blobs_read": 0,
+        "bytes_fetched": 0,
+        "bytes_read": 0,
+        "bytes_rechecked": 0,
+        "bytes_staged": 1674,
+        "bytes_stored": 1674,
+        "cache_hits": 0,
+        "manifests_read": 1,
+        "new_objects": 6
+      },
+      "workspace": {
+        "digest": "b9676641c3d6d48ce3082c323fd822728c73821c957c42ff1a73c761245d8c2d",
+        "generation": 0
+      }
+    }
+  },
+  "parent": {
+    "memory.max": "805306368",
+    "memory.swap.max": "0",
+    "pids.max": "128",
+    "cpu.max": "200000 100000"
+  },
+  "guestMemoryLimitMiB": 200,
+  "phases": {
+    "control": {
+      "overlapSamples": 24,
+      "workerGuestsRssMiB": 460.11,
+      "parentBytes": 570011648,
+      "slots": [
+        {
+          "peakBytes": 180559872,
+          "peakTasks": 2,
+          "oomKills": 0
+        },
+        {
+          "peakBytes": 179212288,
+          "peakTasks": 2,
+          "oomKills": 0
+        }
+      ],
+      "north": {
+        "root": {
+          "digest": "6997137ec1eec3ad4728a059fc6aa6670616dc665b8a15bdaba1cb7f5a346435",
+          "generation": 1
+        },
+        "diff": [
+          {
+            "executable": false,
+            "path": "marker",
+            "size": 13,
+            "status": "added"
+          }
+        ],
+        "exit": 0,
+        "attempt": 1,
+        "marker": "north-control",
+        "wallMs": 3057
+      },
+      "south": {
+        "root": {
+          "digest": "f318798d26882510aee22437de398857c0e9517667459fa010c5db9f0ad6f7d9",
+          "generation": 1
+        },
+        "diff": [
+          {
+            "executable": false,
+            "path": "marker",
+            "size": 13,
+            "status": "added"
+          }
+        ],
+        "exit": 0,
+        "attempt": 1,
+        "marker": "south-control",
+        "wallMs": 3062
+      }
+    },
+    "pressure": {
+      "overlapSamples": 12,
+      "workerGuestsRssMiB": 443.23,
+      "parentBytes": 556466176,
+      "slots": [
+        {
+          "peakBytes": 209715200,
+          "peakTasks": 2,
+          "oomKills": 2
+        },
+        {
+          "peakBytes": 179326976,
+          "peakTasks": 2,
+          "oomKills": 0
+        }
+      ],
+      "north": {
+        "root": {
+          "digest": "6997137ec1eec3ad4728a059fc6aa6670616dc665b8a15bdaba1cb7f5a346435",
+          "generation": 2
+        },
+        "diff": [],
+        "exit": 125,
+        "attempt": 1,
+        "marker": "north-control",
+        "wallMs": 1589
+      },
+      "south": {
+        "root": {
+          "digest": "3056b5e2a27a9a7bd7d683cb199afb6d5e9e29def477383ad549592281bb5ef7",
+          "generation": 2
+        },
+        "diff": [
+          {
+            "executable": false,
+            "path": "marker",
+            "size": 14,
+            "status": "modified"
+          }
+        ],
+        "exit": 0,
+        "attempt": 1,
+        "marker": "south-pressure",
+        "wallMs": 2059
+      }
+    },
+    "recovery": {
+      "overlapSamples": 18,
+      "workerGuestsRssMiB": 472.49,
+      "parentBytes": 588333056,
+      "slots": [
+        {
+          "peakBytes": 189063168,
+          "peakTasks": 2,
+          "oomKills": 0
+        },
+        {
+          "peakBytes": 183840768,
+          "peakTasks": 2,
+          "oomKills": 0
+        }
+      ],
+      "north": {
+        "root": {
+          "digest": "9094b920777b37e7262d7cc48092565b1f3ac42d8b9917b00db80ea20e423672",
+          "generation": 3
+        },
+        "diff": [
+          {
+            "executable": false,
+            "path": "marker",
+            "size": 14,
+            "status": "modified"
+          }
+        ],
+        "exit": 0,
+        "attempt": 1,
+        "marker": "north-recovery",
+        "wallMs": 2133
+      },
+      "south": {
+        "root": {
+          "digest": "093eb57d8ba3a3ded5c3c7cb10a95a3c49b90a86f57225704fe026f7257031a8",
+          "generation": 3
+        },
+        "diff": [
+          {
+            "executable": false,
+            "path": "marker",
+            "size": 14,
+            "status": "modified"
+          }
+        ],
+        "exit": 0,
+        "attempt": 1,
+        "marker": "south-recovery",
+        "wallMs": 2139
+      }
+    }
+  },
+  "image": "5a99a91ada0f071dea9eb889f53ab239e1c406f447bcd19fe4b072c846b9d993",
+  "parentPeakBytes": 591204352,
+  "parentPeakTasks": 49,
+  "parentOomKills": 0
+}

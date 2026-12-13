@@ -100,6 +100,8 @@ Apple has deprecated this sandbox API. Treat this as a local development option.
 
 ### Linux guest isolation
 
+See the [Node, Python and Bun budget tests](../../qualification/unkernel/linux-toolchains.md) and [concurrent tenant drill](../../qualification/unkernel/linux-neighbors.md) before choosing limits. The 128 MiB shell example below exhausted memory on all three developer fixtures in the Ubuntu arm64 experiment. Keep grants consistent across workers reading one ready queue. A worker that discovers a call outside its grants can cancel it before claim.
+
 For an embedded worker on Linux, set `linux_isolation` in the file named by `REGIONAL_GUEST_CONFIG`. The following example budgets one CPU and 128 MiB per command.
 
 ```json
