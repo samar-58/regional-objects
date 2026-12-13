@@ -6,7 +6,7 @@ publish = false
 description = "Beta durable object engine: object-local SQLite turns published through a fenced regional authority."
 
 [features]
-default = ["approval", "agent"]
+default = []
 approval = ["dep:regional-approval"]
 # Registers regional-agent under the `agent/` prefix in the builtin registry.
 agent = ["dep:regional-agent"]

@@ -9,13 +9,13 @@ The beta durable object engine. Each object `<type>/<tenant>/<name>` is a privat
 
 Results are returned only after publication. Work that was staged but not published is discarded and re-executed when the client retries.
 
-Run `cargo test` for the default build. Run `cargo test --features regional-store` to include the object-store adapter test.
+Run `cargo test -p regional-runtime` for the engine alone. Run `cargo test -p regional-runtime --all-features` to include both application handlers and storage adapters.
 
 ## Choosing handlers
 
-For a standalone engine use `regional-runtime` with `default-features = false`. This builds the engine and the [handler SDK](../handler/src/lib.rs) with an empty builtin registry. Register application handlers in a `Registry` and pass it to `Runtime::open_with`. Handler crates can depend directly on `regional-handler` to define types and schedule alarms.
+A default `regional-runtime` build includes the engine and [handler SDK](../handler/src/lib.rs) with an empty builtin registry. Register application handlers in a `Registry` and pass it to `Runtime::open_with`. Handler crates can depend directly on `regional-handler` to define types and schedule alarms.
 
-The `agent` and `approval` features independently register the [agent adapter](../agent/src/handler.rs) and [approval object](../approval/src/lib.rs). Both are enabled by default for existing applications. `Registry::empty()` always gives you explicit control of registration, including when another crate enables a feature in the same build.
+The `agent` and `approval` features independently register the [agent adapter](../agent/src/handler.rs) and [approval object](../approval/src/lib.rs). Applications that previously relied on both builtin types must set `features = ["agent", "approval"]` on their `regional-runtime` dependency. The server opts into both and the native worker selects only `agent`. `Registry::empty()` always gives you explicit control of registration, including when another crate enables a feature in the same build.
 
 ## Hot owner path (delta backends)
 
@@ -31,7 +31,7 @@ With the `replicated-log` feature, a backend that implements `DeltaBackend` (cur
 5. **Reads** see committed state only. They wait for the queue to drain, confirm the head with `load_changed` (a read barrier for the log), then run on the open database.
 6. **Eviction.** Objects nobody is using are closed and their local files deleted once `max_cached_objects` is reached. The next access reloads them from the backend.
 
-Run `RO_TEST_BACKEND=log cargo test --features replicated-log` to run the whole suite on the hot path. `tests/hot.rs` covers grouped commits, unknown outcomes, superseded owners with queued turns, eviction, and page-sized deltas.
+Run `RO_TEST_BACKEND=log cargo test -p regional-runtime --all-features` to run the whole suite on the hot path. `tests/hot.rs` covers grouped commits, unknown outcomes, superseded owners with queued turns, eviction, and page-sized deltas.
 
 ## Ingress ABI
 
@@ -48,7 +48,7 @@ All of these are synchronous and take `&self`. `Runtime` is `Send + Sync`. Call 
 | `receipt(key, event_id) -> Result<Option<Value>>` | The receipt. This also covers alarm deliveries (`rt:alarm:<name>`). |
 | `events(key, after_revision, limit) -> Result<Option<Vec<Value>>>` | Entries in ascending revision order, at most 100. Each is `{"revision","event_id","status","reply"}` or `{"revision","event_id","status","error"}`. Command inputs are never returned. |
 | `tick(now) -> Result<usize>` / `tick_report(now)` | Delivers due alarms and returns how many were delivered. A failing key is reported in `tick_report` and does not block the others. |
-| `tick_type(type, now) -> Result<TickReport>` | Delivers only that type’s alarms, including objects that also have pending work. |
+| `tick_type(type, now) -> Result<TickReport>` | Delivers only that type’s alarms, including objects that also have pending work. Each type rotates through its own bounded batches. |
 | `ready(type) -> Result<Vec<String>>` | Sorted keys whose published head says they need a driver. Found by an authority scan only. |
 | `wake_state(key)` | `{"revision","pending","next_alarm"}` |
 

@@ -6,7 +6,7 @@ publish = false
 description = "Standalone partner object example: a durable scheduled job served through regional-server."
 
 [dependencies]
-regional-runtime = { path = "../../crates/runtime" }
+regional-runtime = { path = "../../crates/runtime", features = ["agent", "approval"] }
 regional-server = { path = "../../crates/server", default-features = false }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

@@ -531,7 +531,9 @@ fn admission_bounds_are_enforced() {
 
 #[test]
 fn builtin_registry_loads_only_enabled_handlers() {
-    let registry = Registry::builtin();
+    let dir = tempdir().unwrap();
+    let rt = Runtime::open(&dir.path().join("server.sqlite")).unwrap();
+    let registry = rt.registry();
     assert_eq!(registry.get("agent").is_some(), cfg!(feature = "agent"));
     assert_eq!(
         registry.get("approval").is_some(),
@@ -539,13 +541,12 @@ fn builtin_registry_loads_only_enabled_handlers() {
     );
 }
 
-#[cfg(feature = "approval")]
 #[test]
 fn shared_open_is_reusable_per_request() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("server.sqlite");
     for i in 0..3 {
-        let rt = Runtime::open(&path).unwrap();
+        let rt = Runtime::open_with(&path, config()).unwrap();
         rt.send(
             AP,
             &format!("e{i}"),
@@ -553,7 +554,7 @@ fn shared_open_is_reusable_per_request() {
         )
         .unwrap_err();
     }
-    let rt = Runtime::open(&path).unwrap();
+    let rt = Runtime::open_with(&path, config()).unwrap();
     assert_eq!(rt.events(AP, 0, 10).unwrap().unwrap().len(), 3);
 }
 

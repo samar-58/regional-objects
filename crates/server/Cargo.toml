@@ -20,7 +20,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 subtle = "2"
-regional-runtime = { path = "../runtime" }
+regional-runtime = { path = "../runtime", features = ["agent", "approval"] }
 regional-store = { path = "../regional-store", optional = true, features = ["s3"] }
 
 [dev-dependencies]
@@ -28,6 +28,7 @@ tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
 regional-log = { path = "../log" }
 rusqlite = { version = "0.43", features = ["bundled"] }
+png = "0.18"
 
 [[example]]
 name = "hot_object"
