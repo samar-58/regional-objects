@@ -20,6 +20,8 @@ jobs:
         run: |
           python3 -B -m unittest discover -s ops/regional-backup
           python3 -B -m unittest discover -s ops/tenant-data
+          python3 -B ops/test_workspace_snapshot.py
+          python3 -B ops/railway/test_start.py
       - name: Verify the handler upgrade fixture
         run: python3 ops/upgrade/drill.py
       - uses: actions/setup-node@v4

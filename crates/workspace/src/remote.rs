@@ -119,11 +119,12 @@ impl Catalog {
             return Err("EIO");
         }
         let (data, checksum) = bytes.split_at(bytes.len() - 32);
-        if !data.len().is_multiple_of(RECORD) || checksum != Self::checksum(scope, data) {
+        let (rows, remainder) = data.as_chunks::<RECORD>();
+        if !remainder.is_empty() || checksum != Self::checksum(scope, data) {
             return Err("EIO");
         }
         let mut catalog = Self::default();
-        for row in data.chunks_exact(RECORD) {
+        for row in rows {
             let id = row[..32].try_into().unwrap();
             if catalog
                 .rows

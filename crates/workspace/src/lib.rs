@@ -605,8 +605,8 @@ impl Tree {
             if changed {
                 e = self.store.manifest(entries, e.mode, stats)?;
             }
-        } else if n.dirty && e.kind == Kind::File && n.data.is_some() {
-            e.id = self.store.put_file(n.data.as_ref().unwrap(), stats)?;
+        } else if let (true, Kind::File, Some(bytes)) = (n.dirty, e.kind, &n.data) {
+            e.id = self.store.put_file(bytes, stats)?;
         }
         Ok((e, changed))
     }

@@ -19,7 +19,7 @@ impl Session {
             .duration_since(UNIX_EPOCH)
             .map_err(io)?
             .as_secs();
-        let key = format!("sessions/{}", &self.scope);
+        let key = format!("sessions/{}", self.scope);
         let Some((bytes, version)) = self.backend.0.read(&key, 128 * 1024, None)? else {
             return Ok((Sessions::new(), PutMode::Create, now));
         };
@@ -42,7 +42,7 @@ impl Session {
             if !f(&mut sessions, now)? {
                 return Ok(());
             }
-            let key = format!("sessions/{}", &self.scope);
+            let key = format!("sessions/{}", self.scope);
             if self
                 .backend
                 .0
