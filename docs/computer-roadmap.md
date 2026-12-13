@@ -2,7 +2,7 @@
 
 13 December 2026 · Baseline `aefb76d` on `main` · Scope limited to this repository
 
-**Start here.** Give a named Regional Object a durable Linux workspace where an agent can run a project's tests, repair a failure, fork a working copy and recover on another worker. An idle project should require no running guest. The [offline Node drill](../qualification/unkernel/durable-node.md) and [verified image measurements](../qualification/unkernel/node-startup.md) cover the first two local milestones. **Next, measure a one-byte project edit** in a large chunked file through a real mounted guest. Record bytes fetched, staged and stored on cold and warm workers before changing workspace reads.
+**Start here.** Give a named Regional Object a durable Linux workspace where an agent can run a project's tests, repair a failure, fork a working copy and recover on another worker. An idle project should require no running guest. The [offline Node drill](../qualification/unkernel/durable-node.md) and [verified image measurements](../qualification/unkernel/node-startup.md) cover the first two local milestones. The [mounted edit drill](../qualification/unkernel/workspace-chunks.md) covers range reads and incremental staging in Milestone 3. **Next, qualify recovery of a shared dependency layer.** Edit one chunk through a mount, then restore a matching backup on a fresh host. Verify the edited project, a peer and a fork with empty caches.
 
 The [accepted architecture](durable-agent-computer.md) defines the recovery contract. This file records the implementation baseline and proposes the work ahead. Sections labelled proposed describe future work. Recheck the linked code and the current branch before implementing a change. Keep client applications, provider credentials and production data outside local drills.
 
@@ -21,7 +21,7 @@ Keep guest execution outside the owner transaction. A child can be killed indepe
 | Area | Implemented | Limits and next questions |
 | --- | --- | --- |
 | Execution | Offline shell, cancellation, bounded retry, embedded V8 and Node hosts. Optional remote execution has separate grants. | One disposable guest per command. No general developer image, long-lived terminal or guest internet access on the offline path. |
-| Files | Immutable directory manifests, private writes, tenant dependency layers, verified cache, 256 KiB chunks for large files. | HTTP range reads fetch intersecting chunks. Guest reads still load a whole file on first access. The 8 MiB file limit and 64 MiB resident file budget are distinct. |
+| Files | Immutable directory manifests, private writes, tenant dependency layers, verified cache, 256 KiB chunks for large files. | Mounted and HTTP reads fetch intersecting chunks. Legacy single blobs load as a unit. The 8 MiB file limit and 64 MiB resident file budget are distinct. |
 | Versions | [Workspace API](workspace-api.md) supports pinned imports, resumable uploads, atomic writes, paged diffs, named checkpoints, restore and same-tenant forks. | Forking walks reachable hashes. No automatic three-way merge. Restore advances the generation, even when a digest repeats. |
 | Storage | Paired SQLite databases, [offline backup compaction](../ops/README.md), optional [S3 workspace storage](workspace-s3.md) with immutable packs and scoped indexes. | Replicating the authority alone leaves local artifacts behind. Qualify a real bucket, cross-host recovery and online reclamation separately. |
 | Isolation | Empty child environment, command limits, optional [Linux cgroups and seccomp](../crates/worker/README.md#linux-guest-isolation). | The personal deployment uses a restricted guest and lacks dedicated per-guest cgroup budgets. Treat it as trusted personal compute. |
@@ -67,6 +67,12 @@ These are historical measurements. They cover different machines, hosts and timi
 
 The [decision record](../qualification/unkernel/node-startup.md) includes queue and execution timings, the additional cold scan, rollback, [SQLite](../qualification/unkernel/node-blocks-sqlite.json) and [replicated-log](../qualification/unkernel/node-blocks-log.json) recovery. The [SDK comparison](../qualification/unkernel/node-lifecycle.json) evaluated precompilation, template restore and one waiting guest with the same six tests. Keep all three experimental. The prebooted process alone held about 203 MiB while waiting. Require deployment isolation, aggregate budgets and a representative workload before enabling a pool.
 
+## Milestone 3 — workspace files and recovery
+
+**Range reads and incremental staging qualified locally on macOS arm64, 13 December 2026.** The [mounted edit drill](../qualification/unkernel/workspace-chunks.md) changed one byte in an 8 MiB file. Cold artifact fetches and bytes staged per edit fell from 8,391,494 to 265,030. Warm fetches stayed at zero. Both builds added the same 265,030 bytes to storage. All 20 edits on SQLite and the three-replica log matched the baseline roots and full file hashes. Both used local SQLite artifacts. On each backend the worker discarded a private write when the shell masked a corrupt chunk read.
+
+The [file implementation](../crates/workspace/src/file.rs) reuses immutable parts across edits, forks and tenant layers. The [tests](../crates/workspace/tests/chunks.rs) cover private writes and cold reads of shared parts. Next, repeat that case across hosts. Restore the edited root, the original checkpoint and a fork from the same backup pair. Require the peer to keep the original bytes and check that the replacement worker needs no local checkout. Keep online reclamation separate until reachability and in-flight publication are proven safe.
+
 ## Further engine experiments
 
 Keep Unkernel as the Linux compatibility layer for the first developer image. Start at the boundary between the worker and SDK. Change one variable at a time against the same pinned workload.
@@ -80,7 +86,7 @@ Keep Unkernel as the Linux compatibility layer for the first developer image. St
 
 | Order | Work | Evidence required before enabling it |
 | --- | --- | --- |
-| 3 | Improve the filesystem. Add guest-side range reads, incremental dirty chunks, dependency reuse, cross-host recovery and safe garbage collection. | Measure bytes fetched and written for a one-byte edit in a large file. Prove reachability across current roots, history, origins, checkpoints, layers, forks, pending uploads and in-flight publication before reclaiming anything. Restore a matching backup on a fresh host. |
+| 3, remaining | Verify shared dependency reuse across hosts and design safe garbage collection. | Restore a matching backup on a fresh host. Prove reachability across current roots, history, origins, checkpoints, layers, forks, pending uploads and in-flight publication before reclaiming anything. |
 | 4 | Broaden toolchains. Add Python, Git, Bun, package caches and qualified builds one profile at a time. | For each image run a locked offline build, failing test, repair and cold restart. Document native addon, symlink and install script support. Separate Git metadata from archive imports, which supply a source snapshot. |
 | 5 | Add explicit network capabilities. Start with a trusted registry fetcher and integrity-checked cache. Then evaluate scoped outbound access, credential mediation and authenticated preview routing. | Prove default denial, grant revocation, bounded transfers, no credential leakage and safe handling of ambiguous external effects. Keep preview listeners separate from retryable offline calls. |
 | 6 | Add managed sessions. Define start, inspect, stream, signal, PTY reconnect, expiry and termination. Evaluate live suspend and resume separately. | Fence session ownership after worker loss. Specify when writes become visible, how output resumes, and what happens to sockets. Pair any execution snapshot with the exact filesystem generation, kernel, disks and devices. Reject incompatible restores. |
