@@ -1,0 +1,17 @@
+{
+  "profile": "offline-chromium-v1",
+  "platform": "linux",
+  "arch": "arm64",
+  "abi": "gnu",
+  "memory_mib": 512,
+  "index_bytes": 1048576,
+  "max_image_bytes": 536870912,
+  "entrypoints": ["bin/preview", "bin/node", "bin/chromium", "preview.mjs", "node_modules/playwright-core/package.json"],
+  "debian": {
+    "size": 77791232,
+    "sha256": "3287d779063081d036e1e616ef0b41c601736ad46ad778ad048644a26eaa7450"
+  },
+  "sdk": "0.3.0-261130-3ef745b",
+  "kernel_sha256": "a0a4efd7c0d321fab7fb1d287659550586fc7aad0cd41c645fe0e3f090ba12ab",
+  "core_sha256": "01e2ca81cb67d226c56673fd76ec778cbf0cf294297ecdd1c8fbe689441c4e7c"
+}
