@@ -1,6 +1,7 @@
 //! The only retryable executor has no external effects. Its private filesystem
 //! becomes visible solely through a fenced workspace_result turn.
 use super::*;
+use regional_handler::alarms;
 use sha2::{Digest, Sha256};
 
 const LEASE_SECONDS: i64 = 35; // The worker kills a guest after 30 seconds.
@@ -25,11 +26,7 @@ fn alarm_name(id: &str, attempt: u8) -> String {
 
 pub(super) fn disarm(tx: &Transaction, call: &Call) -> Result<(), String> {
     if let Some(pin) = &call.offline {
-        tx.execute(
-            "DELETE FROM rt_alarms WHERE name=?1",
-            [alarm_name(&call.call_id, pin.attempt)],
-        )
-        .map_err(error)?;
+        alarms::cancel(tx, &alarm_name(&call.call_id, pin.attempt))?;
     }
     Ok(())
 }
@@ -179,7 +176,7 @@ impl State {
         if image_digest.len() != 64 || !image_digest.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("invalid offline image digest".into());
         }
-        if !(0..=i64::MAX / 4 - LEASE_SECONDS).contains(&now) || previous >= MAX_ATTEMPTS {
+        if !(0..=alarms::MAX_TIME - LEASE_SECONDS).contains(&now) || previous >= MAX_ATTEMPTS {
             return Err("invalid offline attempt or time".into());
         }
         let attempt = previous + 1;
@@ -194,12 +191,7 @@ impl State {
         let receipt = json!({"claimed":true,"kind":"sandbox","call_id":id,
             "run_id":call.run_id,"command":command,"offline":pin});
         let expiry = json!({"op":"offline_expire","call_id":id,"attempt":attempt});
-        // The runtime's documented alarm ABI keeps this crate independent of the host.
-        tx.execute(
-            "INSERT INTO rt_alarms(name, due, command) VALUES (?1, ?2, ?3)",
-            rusqlite::params![alarm_name(&id, attempt), expires_at, expiry.to_string()],
-        )
-        .map_err(error)?;
+        alarms::schedule(tx, &alarm_name(&id, attempt), expires_at, &expiry)?;
         self.format_floor = self.format_floor.max(OFFLINE_STORAGE_VERSION);
         self.calls[c].offline = Some(pin);
         self.calls[c].status = Started;

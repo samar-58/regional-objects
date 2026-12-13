@@ -6,7 +6,8 @@ publish = false
 description = "Beta durable object engine: object-local SQLite turns published through a fenced regional authority."
 
 [features]
-default = ["agent"]
+default = ["approval", "agent"]
+approval = ["dep:regional-approval"]
 # Registers regional-agent under the `agent/` prefix in the builtin registry.
 agent = ["dep:regional-agent"]
 # Adapter for the async object-store authority in crates/regional-store.
@@ -16,16 +17,18 @@ replicated-log = ["dep:regional-log", "regional-log/sqlite"]
 
 [dependencies]
 regional-objects = { path = "../.." }
+regional-handler = { path = "../handler" }
+regional-approval = { path = "../approval", optional = true }
 regional-agent = { path = "../agent", optional = true }
 regional-store = { path = "../regional-store", optional = true }
 regional-log = { path = "../log", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
 rusqlite = { version = "0.43", features = ["bundled"] }
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 
 [dev-dependencies]
+regional-approval = { path = "../approval" }
 tempfile = "3"
 object_store = { version = "0.12", default-features = false }
 regional-store = { path = "../regional-store" }

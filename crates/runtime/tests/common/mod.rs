@@ -70,6 +70,10 @@ impl Handler for Counter {
 
 pub fn config() -> Config {
     let mut registry = Registry::builtin();
+    #[cfg(not(feature = "approval"))]
+    registry
+        .register("approval", regional_approval::Approval)
+        .unwrap();
     registry.register("counter", Counter).unwrap();
     Config {
         registry,

@@ -11,7 +11,6 @@
 //! See `README.md` for the exact ingress ABI.
 
 pub mod alarms;
-mod approval;
 mod backend;
 mod commit_metrics;
 mod error;
@@ -25,7 +24,6 @@ mod log_backend;
 mod runtime;
 mod store;
 
-pub use approval::Approval;
 #[cfg(feature = "regional-store")]
 pub use backend::RegionalStoreBackend;
 pub use backend::{Backend, BackendError, BackendResult, Head, HeadCheck, SqliteAuthority};
@@ -33,12 +31,14 @@ pub use backend::{Backend, BackendError, BackendResult, Head, HeadCheck, SqliteA
 pub use backend::{DeltaBackend, TurnDelta};
 pub use commit_metrics::{CommitMetricsSnapshot, CommitStageMetrics, COMMIT_STAGE_BOUNDS_NS};
 pub use error::{Error, Result};
-pub use handler::{
-    agent_readiness, AdmitFn, AgentHandler, ApplyFn, CleanupFn, FnHandler, Handler, InspectFn,
-    PendingFn, Registry,
-};
+pub use handler::Registry;
 pub use key::{validate_event_id, ObjectKey, MAX_EVENT_ID, RESERVED_EVENT_PREFIX};
 #[cfg(feature = "replicated-log")]
 pub use log_backend::LogBackend;
+#[cfg(feature = "agent")]
+pub use regional_agent::handler::{agent_readiness, AgentHandler, CleanupFn};
+#[cfg(feature = "approval")]
+pub use regional_approval::Approval;
+pub use regional_handler::{AdmitFn, ApplyFn, FnHandler, Handler, InspectFn, PendingFn};
 pub use runtime::{Config, Limits, PublishedInspection, Runtime, TickReport};
 pub use store::{OBJECT_FORMAT, RECEIPT_FORMAT};

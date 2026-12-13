@@ -1,10 +1,12 @@
 #![cfg(feature = "regional-store")]
 //! Same turn protocol over the object-store authority (in-memory provider).
 
+mod common;
+
 use std::sync::Arc;
 
 use object_store::memory::InMemory;
-use regional_runtime::{Config, RegionalStoreBackend, Runtime};
+use regional_runtime::{RegionalStoreBackend, Runtime};
 use regional_store::RegionalStore;
 use serde_json::json;
 use tempfile::tempdir;
@@ -16,8 +18,7 @@ fn approval_and_alarm_over_regional_store() {
     let backend = Arc::new(RegionalStoreBackend::new(store.clone(), 2, 16).unwrap());
     let key = "approval/acme/x";
     {
-        let rt =
-            Runtime::open_with_backend(backend.clone(), dir.path(), Config::default()).unwrap();
+        let rt = Runtime::open_with_backend(backend.clone(), dir.path(), common::config()).unwrap();
         let (fresh, r) = rt
             .send_fresh(
                 key,
@@ -29,7 +30,7 @@ fn approval_and_alarm_over_regional_store() {
         assert_eq!(r["revision"], 1);
     }
     // A second worker (fresh local dir, takes over) recovers the alarm.
-    let rt = Runtime::open_with_backend(backend, dir.path(), Config::default()).unwrap();
+    let rt = Runtime::open_with_backend(backend, dir.path(), common::config()).unwrap();
     assert_eq!(rt.tick(9).unwrap(), 0);
     assert_eq!(rt.tick(10).unwrap(), 1);
     assert_eq!(rt.inspect(key).unwrap().unwrap()["status"], "expired");

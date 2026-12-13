@@ -76,10 +76,19 @@ fn pending_sibling_wakes_only_after_uncertain_effect_is_resolved() {
             json!({"op":"model_result","call_id":"r:1","text":"","tools":[{"op":"exec","command":"echo ok"},{"op":"read_file","path":"result"}]}),
         ),
         ("exec", json!({"op":"claim","call_id":"r:2"})),
+        (
+            "legacy-plan",
+            json!({"op":"sandbox_plan","call_id":"r:2","execution":{"tenant":"acme","name":"ro-0123456789abcdef0123456789abcdef"}}),
+        ),
         ("lost", json!({"op":"mark_unknown","call_id":"r:2"})),
     ] {
         rt.send(KEY, id, cmd).unwrap();
     }
+    // Legacy cleanup evidence must survive without waking a native worker.
+    assert_eq!(
+        rt.inspect(KEY).unwrap().unwrap()["calls"][1]["cleanup_pending"],
+        true
+    );
     assert!(rt.ready_agents(0).unwrap().is_empty());
     rt.send(KEY, "resolve", json!({"op":"resolve_sandbox","call_id":"r:2","actor":"ops","reason":"verified","text":"ok","exit_code":0})).unwrap();
     assert_eq!(

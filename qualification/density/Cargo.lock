@@ -176,13 +176,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "regional-agent"
+name = "regional-approval"
 version = "0.1.0"
 dependencies = [
+ "regional-handler",
  "rusqlite",
  "serde",
  "serde_json",
- "sha2",
+]
+
+[[package]]
+name = "regional-handler"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "serde_json",
 ]
 
 [[package]]
@@ -196,10 +204,10 @@ dependencies = [
 name = "regional-runtime"
 version = "0.1.0"
 dependencies = [
- "regional-agent",
+ "regional-approval",
+ "regional-handler",
  "regional-objects",
  "rusqlite",
- "serde",
  "serde_json",
  "sha2",
 ]

@@ -10,7 +10,7 @@ description = "Representative regional agent benchmark: real RegionalStore, runt
 [workspace]
 
 [dependencies]
-regional-runtime = { path = "../../crates/runtime", features = ["regional-store"] }
+regional-runtime = { path = "../../crates/runtime", default-features = false, features = ["agent", "regional-store"] }
 regional-store = { path = "../../crates/regional-store" }
 agent-driver = { path = "../../crates/driver" }
 object_store = { version = "0.12", default-features = false }

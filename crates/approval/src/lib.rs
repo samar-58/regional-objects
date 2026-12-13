@@ -1,4 +1,4 @@
-//! Builtin approval object (`approval/<tenant>/<name>`).
+//! Optional approval object (`approval/<tenant>/<name>`).
 //!
 //! Commands (JSON, tagged by `type`, unknown fields rejected):
 //! - `{"type":"Request","request_id":s,"expires_at":t,"payload":any?}` opens a
@@ -17,8 +17,7 @@ use rusqlite::{params, OptionalExtension, Transaction};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::alarms;
-use crate::handler::Handler;
+use regional_handler::{alarms, Handler};
 
 #[derive(Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]

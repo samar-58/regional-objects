@@ -7,5 +7,5 @@ publish = false
 [workspace]
 
 [dependencies]
-regional-runtime = { path = "../../crates/runtime" }
+regional-runtime = { path = "../../crates/runtime", default-features = false, features = ["approval"] }
 serde_json = "1"

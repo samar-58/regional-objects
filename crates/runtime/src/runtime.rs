@@ -18,6 +18,8 @@ use crate::hint;
 use crate::key::{event_id_ok, validate_event_id, ObjectKey};
 use crate::store::{self, Staged, Stored, Turn};
 
+mod builtins;
+
 /// Resource bounds. Defaults suit the beta qualification envelope.
 #[derive(Debug, Clone)]
 pub struct Limits {
@@ -438,7 +440,7 @@ fn backend_err(e: BackendError) -> Error {
 
 impl Runtime {
     /// Open the process-shared worker on the SQLite authority file at `path`
-    /// with builtin types (`approval`, `agent`). Local object copies live in
+    /// with the enabled builtin types. Local object copies live in
     /// `<path>.objects/`.
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_with(path, Config::default())
@@ -621,31 +623,6 @@ impl Runtime {
         self.read_published(&k, |tx, _, _| handler.inspect(tx).map_err(Error::Handler))
     }
 
-    /// Read one agent run from the published head. Returns `None` when
-    /// either the object or the run is absent from that snapshot.
-    #[cfg(feature = "agent")]
-    pub fn inspect_agent_run(&self, key: &str, run_id: &str) -> Result<Option<Value>> {
-        let (k, _) = self.resolve(key)?;
-        if k.kind() != "agent" {
-            return Err(Error::InvalidKey(
-                "run inspection requires an agent key".into(),
-            ));
-        }
-        if !(1..=64).contains(&run_id.len())
-            || !run_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        {
-            return Err(Error::InvalidCommand("invalid run_id".into()));
-        }
-        let _admit = self.admit()?;
-        Ok(self
-            .read_published(&k, |tx, _, _| {
-                regional_agent::inspect_run(tx, run_id).map_err(Error::Handler)
-            })?
-            .flatten())
-    }
-
     /// Read the handler view, wake hint and latest receipt at a single published revision.
     pub fn inspect_evidence(&self, key: &str) -> Result<Option<PublishedInspection>> {
         let (k, handler) = self.resolve(key)?;
@@ -728,15 +705,6 @@ impl Runtime {
         Ok(keys)
     }
 
-    /// Ready `agent/` keys (claimable calls or pending cleanup), sorted.
-    /// Readiness is immediate, so `now` is only validated.
-    pub fn ready_agents(&self, now: i64) -> Result<Vec<String>> {
-        if now < 0 {
-            return Err(Error::InvalidCommand("now must be >= 0".into()));
-        }
-        self.ready("agent")
-    }
-
     /// Deliver due alarms. Returns the number delivered.
     pub fn tick(&self, now: i64) -> Result<usize> {
         self.tick_report(now).map(|r| r.fired)
@@ -749,10 +717,12 @@ impl Runtime {
         self.tick_matching(now, |_| true)
     }
 
-    /// Standalone agent workers can recover expired claims without taking
-    /// over alarm delivery for other object types on the same authority.
-    pub fn tick_agent_alarms(&self, now: i64) -> Result<TickReport> {
-        self.tick_matching(now, |key| key.starts_with("agent/"))
+    /// Deliver due alarms only for objects of the given type. A worker
+    /// dedicated to one type can safely share its authority with others.
+    pub fn tick_type(&self, type_name: &str, now: i64) -> Result<TickReport> {
+        ObjectKey::parse(&format!("{type_name}/t/n"))?;
+        let prefix = format!("{type_name}/");
+        self.tick_matching(now, |key| key.starts_with(&prefix))
     }
 
     fn tick_matching(&self, now: i64, matches: impl Fn(&str) -> bool) -> Result<TickReport> {

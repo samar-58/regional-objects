@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+pub mod handler;
 mod offline;
 mod tree;
 pub use tree::Root;
@@ -443,6 +444,11 @@ fn bounded(s: &str, max: usize) -> Result<(), String> {
     }
 }
 
+/// Identifier grammar shared by command admission and scoped run inspection.
+pub fn valid_run_id(id: &str) -> bool {
+    valid_name(id, 64)
+}
+
 fn valid_name(s: &str, max: usize) -> bool {
     !s.is_empty()
         && s.len() <= max
@@ -598,7 +604,7 @@ impl State {
         prompt: String,
         tools: Option<Vec<Tool>>,
     ) -> Result<Value, String> {
-        if !valid_name(&id, 64) {
+        if !valid_run_id(&id) {
             return Err("invalid run_id".into());
         }
         bounded(&prompt, MAX_TEXT)?;

@@ -17,7 +17,7 @@
 //! alarm due are `due_keys(-2)` minus `due_keys(-3 - now)`.
 //! Alarm times must lie in `0..=MAX_TIME`.
 
-pub const MAX_TIME: i64 = i64::MAX / 4;
+pub use regional_handler::alarms::MAX_TIME;
 
 pub fn encode(pending: bool, alarm: Option<i64>) -> Option<i64> {
     match (pending, alarm) {

@@ -530,6 +530,17 @@ fn admission_bounds_are_enforced() {
 }
 
 #[test]
+fn builtin_registry_loads_only_enabled_handlers() {
+    let registry = Registry::builtin();
+    assert_eq!(registry.get("agent").is_some(), cfg!(feature = "agent"));
+    assert_eq!(
+        registry.get("approval").is_some(),
+        cfg!(feature = "approval")
+    );
+}
+
+#[cfg(feature = "approval")]
+#[test]
 fn shared_open_is_reusable_per_request() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("server.sqlite");

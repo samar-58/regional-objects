@@ -11,6 +11,12 @@ Results are returned only after publication. Work that was staged but not publis
 
 Run `cargo test` for the default build. Run `cargo test --features regional-store` to include the object-store adapter test.
 
+## Choosing handlers
+
+For a standalone engine use `regional-runtime` with `default-features = false`. This builds the engine and the [handler SDK](../handler/src/lib.rs) with an empty builtin registry. Register application handlers in a `Registry` and pass it to `Runtime::open_with`. Handler crates can depend directly on `regional-handler` to define types and schedule alarms.
+
+The `agent` and `approval` features independently register the [agent adapter](../agent/src/handler.rs) and [approval object](../approval/src/lib.rs). Both are enabled by default for existing applications. `Registry::empty()` always gives you explicit control of registration, including when another crate enables a feature in the same build.
+
 ## Hot owner path (delta backends)
 
 With the `replicated-log` feature, a backend that implements `DeltaBackend` (currently `LogBackend`) switches the runtime to a different turn path. The snapshot path above stays unchanged for the SQLite and object-store authorities.
@@ -33,7 +39,7 @@ All of these are synchronous and take `&self`. `Runtime` is `Send + Sync`. Call 
 
 | Call | Returns |
 | --- | --- |
-| `Runtime::open(&Path)` | Shared worker on the SQLite authority file. It holds the builtin types `approval` and `agent`. Concurrent handles for the same file share an object cache under `<path>.objects/`. Keep a handle alive for the lifetime of a service. Dropping the last handle closes its connections and removes its cache. |
+| `Runtime::open(&Path)` | Shared worker on the SQLite authority file. It registers the enabled builtin types. Concurrent handles for the same file share an object cache under `<path>.objects/`. Keep a handle alive for the lifetime of a service. Dropping the last handle closes its connections and removes its cache. |
 | `open_with(&Path, Config)` / `open_worker(&Path, Config)` | Same as `open` with a custom `Registry` and `Limits`. `open_worker` gives an independent worker, which models a separate process. |
 | `open_with_backend(Arc<dyn Backend>, local_dir, Config)` | A worker on any authority, such as `RegionalStoreBackend::new(store, threads, max_concurrent)`. That constructor runs `qualify_provider` once. |
 | `send(key, event_id, command) -> Result<Value>` | The receipt. |
@@ -42,7 +48,8 @@ All of these are synchronous and take `&self`. `Runtime` is `Send + Sync`. Call 
 | `receipt(key, event_id) -> Result<Option<Value>>` | The receipt. This also covers alarm deliveries (`rt:alarm:<name>`). |
 | `events(key, after_revision, limit) -> Result<Option<Vec<Value>>>` | Entries in ascending revision order, at most 100. Each is `{"revision","event_id","status","reply"}` or `{"revision","event_id","status","error"}`. Command inputs are never returned. |
 | `tick(now) -> Result<usize>` / `tick_report(now)` | Delivers due alarms and returns how many were delivered. A failing key is reported in `tick_report` and does not block the others. |
-| `ready_agents(now) -> Result<Vec<String>>` / `ready(type)` | Sorted keys whose published head says they need a driver. Found by an authority scan only. |
+| `tick_type(type, now) -> Result<TickReport>` | Delivers only that type’s alarms, including objects that also have pending work. |
+| `ready(type) -> Result<Vec<String>>` | Sorted keys whose published head says they need a driver. Found by an authority scan only. |
 | `wake_state(key)` | `{"revision","pending","next_alarm"}` |
 
 Receipt JSON (format 1):
@@ -97,7 +104,7 @@ How a handler interacts with the turn:
 
 `tests/common/mod.rs` contains a complete custom type (`Counter`).
 
-Agent registration: `AgentHandler::new(regional_agent::apply, regional_agent::inspect, cleanup)`. An agent is ready when the first unfinished call in an active run is pending, or when `cleanup(tx)` returns true. A later pending tool waits for an earlier uncertain effect to be resolved. Calls that are `started` or `unknown` never make an agent ready, so the runtime never re-dispatches them.
+The `agent` feature also exposes `ready_agents(now)`, `tick_agent_alarms(now)` and `inspect_agent_run(key, run_id)`. The [agent adapter](../agent/src/handler.rs) decides which calls are ready and which commands public clients can submit.
 
 ## Wake index
 

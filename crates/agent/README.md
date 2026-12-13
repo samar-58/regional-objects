@@ -104,9 +104,11 @@ Each run admits at most 64 calls, including follow-up model requests. Each model
 
 Run the standalone suite with `cargo test --manifest-path crates/agent/Cargo.toml` from the repository root.
 
-## Durable sandbox dispatch
+## Handler and legacy dispatch records
 
-Each internal operation below takes a call_id. Only a fresh accepted plan authorizes allocation, and only a fresh accepted submit attempt authorizes submission. The worker must also have a fresh outer transaction receipt. An identical retry returns `{"accepted":false,"replayed":true}`. Replacing a recorded identity fails. An out-of-order operation returns `{"accepted":false}`.
+The [agent adapter](src/handler.rs) implements the trusted handler interface. It marks an agent ready when the first unfinished call in an active run is pending. An uncertain call parks only its own run. Existing cleanup records remain available for inspection. The native adapter excludes them from the wake hint when it next publishes a turn. A previously published cleanup hint remains visible until that publication.
+
+Older workspaces may contain the dispatch records below. The corresponding internal commands all take a `call_id`. Identical retries return `{"accepted":false,"replayed":true}`. Replacing a recorded identity fails.
 
 | Operation | Additional fields | Effect |
 | --- | --- | --- |
@@ -115,9 +117,7 @@ Each internal operation below takes a call_id. Only a fresh accepted plan author
 | sandbox_handle | command_id | Records the command after an attempt. A late handle may be recorded on an unknown call before cleanup. |
 | sandbox_cleaned | none | Clears cleanup_pending after the worker confirms absence for a completed, cancelled or unknown call. |
 
-Inspect returns the recorded fields on each call. Provider identity segments allow 1–128 ASCII letters, digits, underscores or hyphens. The host binds tenant to the object's trusted tenant and generates the execution name. Provider credentials stay in deployment configuration.
-
-Cleanup remains due even when allocation was ambiguous and no sandbox ID was recorded. The worker uses the plan to reconcile absence. A live started call holds its cleanup obligation while executing. The scheduler can probe `has_pending_cleanup(tx)` for terminal or unknown calls through the transactionally maintained readiness table. On provider failures the scheduler owns retry backoff. Version 1 objects without lifecycle fields load with no recorded obligations.
+Inspect returns these fields on each call. `has_pending_cleanup(tx)` reads the transactional index of unresolved records on terminal or unknown calls. Version 1 objects load with no recorded obligations.
 
 The internal `operator_mark_unknown` command takes call_id, actor and reason. The first transition from started to unknown stores immutable evidence in unknown_audit. A later operator resolution stores its own evidence in resolution.
 
