@@ -1,0 +1,27 @@
+{
+  "profile": "offline-bun-v1",
+  "platform": "linux",
+  "arch": "arm64",
+  "abi": "gnu",
+  "memory_mib": 192,
+  "debian": {
+    "size": 77791232,
+    "sha256": "3287d779063081d036e1e616ef0b41c601736ad46ad778ad048644a26eaa7450"
+  },
+  "sdk": "0.3.0-261130-3ef745b",
+  "kernel_sha256": "a0a4efd7c0d321fab7fb1d287659550586fc7aad0cd41c645fe0e3f090ba12ab",
+  "core_sha256": "01e2ca81cb67d226c56673fd76ec778cbf0cf294297ecdd1c8fbe689441c4e7c",
+  "fixture": {
+    "lockfile_sha256": "3c431f99f4c1ae445d2919afa33aa69f36233e3fd6c4fb175bc209671fb130a0",
+    "integrity": "sha512-41Cifkg6e8TylSpdtTpeLVMqvSBEVzTttHvERD741+pnZ8ANv0004MRL43QKPDlK9cGvNp6NZWZUBlbGXYxxng==",
+    "node_modules_digest": "23c6ad0f80fb5ec92a4f82e042a94aa47639a2e4ee0ea8db060542229abd7197",
+    "install": "prepared tarball, no scripts, no network",
+    "skipped": []
+  },
+  "runtime": {
+    "version": "1.3.1",
+    "size": 97474304,
+    "sha256": "27382f6ee89585f3a91bf91e1ca88a43633d9e2b04deaf4ebd55fb2d89ea6fa2",
+    "integrity": "sha512-ACn038SZL8del+sFnqCjf+haGB02//j2Ez491IMmPTvbv4a/D0iiNz9xiIB3ICbQd3EwQzi+Ut/om3Ba/KoHbQ=="
+  }
+}

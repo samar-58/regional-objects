@@ -1,15 +1,19 @@
 // The Python image starts with a fixed-size JSON index of [path, length]
 // pairs, then the file bytes in index order. The worker pins the whole image.
-// Node keeps its original single-file layout.
-export function runtimeMount(fs, size, read, indexed) {
+// Node and Bun each have a single executable.
+export function runtimeMount(fs, size, read, runtime) {
   const files = new Map();
   let start = 0;
-  let entries = [["bin/node", size]];
-  if (indexed) {
+  let entries;
+  if (runtime === "python") {
     const index = new Uint8Array(64 * 1024);
     read(0, index);
     entries = JSON.parse(new TextDecoder().decode(index));
     start = index.length;
+  } else if (runtime === "node" || runtime === "bun") {
+    entries = [["bin/" + runtime, size]];
+  } else {
+    throw new Error("invalid runtime");
   }
   for (const [name, length] of entries) {
     const path = "/" + name;

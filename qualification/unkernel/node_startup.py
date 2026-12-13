@@ -35,6 +35,21 @@ def summarize(rows):
     return stats
 
 
+def summarize_project_tests(report, pin, passed):
+    """Check the cold and warm image reads for the Python and Bun drills."""
+    size = pin["runtime"]["size"] + pin["debian"]["size"]
+    for cold in (True, False):
+        tests = [row for row in report["calls"] if row["coldWorker"] == cold
+                 and row["run"] in ("before", "fixed", "warm", "restart")]
+        require(len(tests) == 2, "missing successful test samples")
+        for row in tests:
+            require(row["exit"] == 0 and row["guest"]["indexedBytes"] == (size if cold else 0)
+                    and 0 < row["guest"]["imageBytes"] < size, "unexpected test result or image reads")
+            row["passed"] = passed
+        report["coldWorker" if cold else "warmWorker"] = summarize(
+            [{**row, **row["guest"], **row["peak"]} for row in tests])
+
+
 def measure(drill, mode, phase, pair, root, original):
     run = f"{pair}-{mode}-{phase}"
     require(drill.run(run, TEST, tests=6) == root, "test command changed the workspace")

@@ -10,35 +10,15 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Profile {
-    Node,
-    Python,
-}
+#[path = "../../../qualification/unkernel/embedded/src/profile.rs"]
+mod profile;
+pub use profile::Profile;
 
 impl Profile {
-    pub fn manifest(self) -> &'static str {
-        match self {
-            Self::Node => {
-                include_str!("../../../qualification/unkernel/embedded/src/node-toolchain.json")
-            }
-            Self::Python => {
-                include_str!("../../../qualification/unkernel/embedded/src/python-toolchain.json")
-            }
-        }
-    }
-
     pub fn filename(self) -> &'static str {
         match self {
-            Self::Node => "node",
             Self::Python => "python.img",
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Node => "node",
-            Self::Python => "python",
+            _ => self.name(),
         }
     }
 }

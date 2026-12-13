@@ -11,7 +11,7 @@ import tempfile
 from zipfile import ZipFile
 
 from durable_node import Drill, ROOT, damaged_inputs, interrupted, recover, replicas, require
-from node_startup import summarize
+from node_startup import summarize_project_tests
 from python_toolchain import FIXTURE, HERE, MANIFEST, PIN, RUNTIME, WHEEL, verify
 
 PACKAGE = "vendor/" + WHEEL
@@ -116,17 +116,7 @@ def exercise(args, work):
             recover(drill, cold, PACKAGE, wheel, pending, {"peer": mismatch})
             drill.report["recovery"]["busyboxToPythonRetry"] = "cancelled"
 
-    for cold in (True, False):
-        tests = [row for row in drill.report["calls"] if row["coldWorker"] == cold
-                 and row["run"] in ("before", "fixed", "warm", "restart")]
-        require(len(tests) == 2, "missing successful test samples")
-        for row in tests:
-            row["passed"] = 3
-            size = PIN["runtime"]["size"] + PIN["debian"]["size"]
-            require(row["guest"]["indexedBytes"] == (size if cold else 0)
-                    and 0 < row["guest"]["imageBytes"] < size, "unexpected image reads")
-        drill.report["coldWorker" if cold else "warmWorker"] = summarize(
-            [{**row, **row["guest"], **row["peak"]} for row in tests])
+    summarize_project_tests(drill.report, PIN, passed=3)
     return drill.report
 
 

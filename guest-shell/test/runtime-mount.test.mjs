@@ -3,11 +3,11 @@ import { test } from "node:test";
 import { MemoryFs } from "unkernel";
 import { runtimeMount } from "../../qualification/unkernel/embedded/src/runtime-mount.mjs";
 
-function mount(entries, payload) {
+function mount(entries, payload, runtime = "python") {
   const header = entries ? JSON.stringify(entries).padEnd(64 * 1024, " ") : "";
   const image = Buffer.from(header + payload);
   const read = (offset, dest) => dest.set(image.subarray(offset, offset + dest.length));
-  return runtimeMount(new MemoryFs(), image.length, read, !!entries);
+  return runtimeMount(new MemoryFs(), image.length, read, runtime);
 }
 
 test("verified runtime files have independent sizes and bounded reads", () => {
@@ -31,7 +31,11 @@ test("invalid runtime indexes fail before mounting", () => {
   ]) assert.throws(() => mount(entries, "abc"), /invalid runtime/);
 });
 
-test("the Node executable still starts at byte zero without an index", () => {
-  const fs = mount(null, "node");
-  assert.equal(Buffer.from(fs.open("/bin/node", {}).read(0, 8)).toString(), "node");
+test("single executables start at byte zero and only expose the selected runtime", () => {
+  for (const name of ["node", "bun"]) {
+    const fs = mount(null, "data", name);
+    assert.equal(Buffer.from(fs.open("/bin/" + name, {}).read(0, 8)).toString(), "data");
+    assert.throws(() => fs.getattr("/bin/" + (name === "node" ? "bun" : "node")));
+  }
+  assert.throws(() => mount(null, "data", "other"), /invalid runtime/);
 });

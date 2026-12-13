@@ -33,6 +33,7 @@ enum Engine {
         workspace_db: Option<PathBuf>,
         node_toolchain: Option<PathBuf>,
         python_toolchain: Option<PathBuf>,
+        bun_toolchain: Option<PathBuf>,
         #[serde(default)]
         eager_node_images: bool,
         #[serde(default)]
@@ -85,6 +86,10 @@ impl Config {
                 python_toolchain: Some(dir),
                 ..
             } => Some((Profile::Python, dir)),
+            Engine::Embedded {
+                bun_toolchain: Some(dir),
+                ..
+            } => Some((Profile::Bun, dir)),
             _ => None,
         }
     }
@@ -93,11 +98,17 @@ impl Config {
         if let Engine::Embedded {
             node_toolchain,
             python_toolchain,
+            bun_toolchain,
             eager_node_images,
             ..
         } = &self.engine
         {
-            if node_toolchain.is_some() && python_toolchain.is_some() {
+            if [node_toolchain, python_toolchain, bun_toolchain]
+                .into_iter()
+                .filter(|dir| dir.is_some())
+                .count()
+                > 1
+            {
                 return Err("choose one offline toolchain".into());
             }
             if *eager_node_images && node_toolchain.is_none() {
@@ -760,6 +771,7 @@ mod tests {
             json!({"tenants":[],"embedded_v8":"/bin","network":true}),
             json!({"tenants":[],"node":"/node","package_dir":"/dir","network":true}),
             json!({"tenants":[],"node":"/node","package_dir":"/dir","wasm_baseline_only":true}),
+            json!({"tenants":[],"node":"/node","package_dir":"/dir","bun_toolchain":"/tools"}),
             json!({"tenants":[],"node":"/node","package_dir":"/dir","python_toolchain":"/tools"}),
             json!({"tenants":[],"node":"/node","package_dir":"/dir","node_toolchain":"/tools"}),
             json!({"tenants":[],"node":"/node","package_dir":"/dir","eager_node_images":true}),
@@ -780,6 +792,10 @@ mod tests {
             config.fingerprint().unwrap()
         };
         for (extra, expected) in [
+            (
+                json!({"bun_toolchain":"/tools"}),
+                "choose one offline toolchain",
+            ),
             (
                 json!({"node_toolchain":"/tools"}),
                 "choose one offline toolchain",
@@ -805,6 +821,15 @@ mod tests {
         fs::write(temp.path().join("python.img"), "image").unwrap();
         fs::write(temp.path().join("debian.erofs"), "disk").unwrap();
         python.validate_toolchain().unwrap();
+        let bun: Config = serde_json::from_value(json!({
+            "tenants":["t"],"embedded_v8":path,"bun_toolchain":temp.path()
+        }))
+        .unwrap();
+        assert!(bun.validate_toolchain().is_err());
+        fs::write(temp.path().join("bun"), "binary").unwrap();
+        bun.validate_toolchain().unwrap();
+        assert_ne!(bun.fingerprint().unwrap(), python.fingerprint().unwrap());
+        assert_ne!(bun.fingerprint().unwrap(), node("/tools"));
         assert_ne!(python.fingerprint().unwrap(), node("/tools"));
         assert_ne!(first, python.fingerprint().unwrap());
         assert_ne!(first, node("/tools"));

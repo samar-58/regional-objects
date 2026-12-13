@@ -1,5 +1,6 @@
 //! The worker and guest must agree on the manifest before boot. The eager
 //! profile remains available to older supervisors and as a measurement control.
+use crate::profile::Profile;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{fs::File, io::Read, path::Path};
@@ -8,8 +9,6 @@ pub const KERNEL: &[u8] =
     include_bytes!("../../../../guest-shell/node_modules/unkernel/dist/unkernel.wasm");
 pub const CORE: &str =
     include_str!("../../../../guest-shell/node_modules/unkernel/dist/_chunks/core.mjs");
-const PYTHON: &str = include_str!("python-toolchain.json");
-const MANIFEST: &str = include_str!("node-toolchain.json");
 
 #[derive(Deserialize)]
 struct Image {
@@ -29,7 +28,7 @@ struct Manifest {
 
 pub struct Toolchain {
     pub source: Source,
-    pub python: bool,
+    pub profile: Profile,
     pub memory_mib: u32,
 }
 
@@ -61,14 +60,27 @@ impl Image {
     }
 }
 
+pub fn block_profile(flag: &str) -> Option<Profile> {
+    let name = flag
+        .split_once('=')?
+        .0
+        .strip_prefix("--")?
+        .strip_suffix("-blocks")?;
+    [Profile::Node, Profile::Python, Profile::Bun]
+        .into_iter()
+        .find(|profile| profile.name() == name)
+}
+
 pub fn load(flag: &str) -> Result<Toolchain, &'static str> {
-    let python = flag.strip_prefix("--python-blocks=");
-    let bundled = if python.is_some() { PYTHON } else { MANIFEST };
+    let blocks = block_profile(flag);
+    let profile = blocks.unwrap_or(Profile::Node);
+    let bundled = profile.manifest();
     let manifest: Manifest =
         serde_json::from_str(bundled).map_err(|_| "invalid bundled toolchain manifest")?;
     verify(KERNEL, &manifest.kernel_sha256)?;
     verify(CORE.as_bytes(), &manifest.core_sha256)?;
-    let source = if let Some(pin) = python.or_else(|| flag.strip_prefix("--node-blocks=")) {
+    let source = if blocks.is_some() {
+        let (_, pin) = flag.split_once('=').ok_or("missing manifest digest")?;
         verify(bundled.as_bytes(), pin)?;
         Source::Blocks {
             runtime: manifest.runtime.size,
@@ -89,7 +101,7 @@ pub fn load(flag: &str) -> Result<Toolchain, &'static str> {
     };
     Ok(Toolchain {
         source,
-        python: python.is_some(),
+        profile,
         memory_mib: manifest.memory_mib,
     })
 }
@@ -100,14 +112,24 @@ mod tests {
 
     #[test]
     fn block_mode_requires_the_same_manifest() {
-        assert!(load("--node-blocks=wrong").is_err());
-        let pin = format!("--node-blocks={:x}", Sha256::digest(MANIFEST));
-        assert!(matches!(load(&pin).unwrap().source, Source::Blocks { .. }));
-        assert!(!load(&pin).unwrap().python);
-        assert!(load(&pin.replace("node", "python")).is_err());
-        let python = format!("--python-blocks={:x}", Sha256::digest(PYTHON));
-        assert!(load(&python).unwrap().python);
-        assert!(load(&python.replace("python", "node")).is_err());
+        let profiles = [Profile::Node, Profile::Python, Profile::Bun];
+        for profile in profiles {
+            for pin in profiles {
+                let flag = format!(
+                    "--{}-blocks={:x}",
+                    profile.name(),
+                    Sha256::digest(pin.manifest())
+                );
+                if profile == pin {
+                    let loaded = load(&flag).unwrap();
+                    assert!(loaded.profile == profile);
+                    assert!(matches!(loaded.source, Source::Blocks { .. }));
+                } else {
+                    assert!(load(&flag).is_err());
+                }
+            }
+        }
+        assert!(load("--unknown-blocks=wrong").is_err());
     }
 
     #[test]

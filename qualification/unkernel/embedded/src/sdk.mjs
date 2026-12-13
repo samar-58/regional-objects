@@ -45,11 +45,11 @@ export function offlineToolchain() {
   const ops = Deno.core.ops;
   const profile = ops.op_toolchain_profile();
   if (!profile) return null;
-  const [memoryMiB, startupMs, python, sizes] = profile;
+  const [memoryMiB, startupMs, runtime, sizes] = profile;
   const timings = { startupMs, imageBytes: 0, imageRpcUs: 0 };
   let tools, diskSize, read;
   if (sizes) {
-    tools = runtimeMount(new MemoryFs(), sizes[0], blockReader(true, sizes[0], timings), python);
+    tools = runtimeMount(new MemoryFs(), sizes[0], blockReader(true, sizes[0], timings), runtime);
     diskSize = sizes[1];
     read = blockReader(false, diskSize, timings);
   } else {
