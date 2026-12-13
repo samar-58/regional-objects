@@ -248,7 +248,7 @@ struct Credential {
 }
 /// Shared owner runtime and admission state for one HTTP server.
 pub struct App {
-    workspace_db: Option<PathBuf>,
+    workspaces: Option<regional_workspace::ArtifactCache>,
     diffs: workspace::DiffCache,
     limits: Limits,
     runtime: Runtime,
@@ -378,7 +378,7 @@ impl App {
             });
         }
         Ok(Arc::new(Self {
-            workspace_db: None,
+            workspaces: None,
             diffs: workspace::DiffCache::default(),
             runtime,
             credentials,
@@ -1010,13 +1010,17 @@ async fn run_env(registry: Registry, limits: Limits) -> Result<(), Box<dyn std::
         grants.as_deref(),
         worker_token.as_deref(),
     )?;
-    if let Some(path) = env::var_os("REGIONAL_WORKSPACE_DB") {
-        let path = PathBuf::from(path);
-        if !path.is_absolute() || !path.is_file() {
-            return Err("expected absolute existing REGIONAL_WORKSPACE_DB".into());
-        }
-        Arc::get_mut(&mut app).unwrap().workspace_db = Some(path);
+    let path = env::var_os("REGIONAL_WORKSPACE_DB").map(PathBuf::from);
+    if path
+        .as_ref()
+        .is_some_and(|p| !p.is_absolute() || !p.is_file())
+    {
+        return Err("expected absolute existing REGIONAL_WORKSPACE_DB".into());
     }
+    let workspaces =
+        tokio::task::spawn_blocking(move || regional_workspace::ArtifactCache::configured(path))
+            .await??;
+    Arc::get_mut(&mut app).unwrap().workspaces = workspaces;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     serve(listener, app).await
 }

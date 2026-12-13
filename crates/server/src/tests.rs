@@ -1989,7 +1989,8 @@ async fn offline_expiry_is_scheduler_only_and_operator_sees_automatic_recovery()
 fn workspace_fixture(dir: &FsPath) -> (Arc<App>, Router, String) {
     let mut app = open_app(dir, None);
     let path = dir.join("artifacts");
-    Arc::get_mut(&mut app).unwrap().workspace_db = Some(path.clone());
+    Arc::get_mut(&mut app).unwrap().workspaces =
+        Some(regional_workspace::ArtifactCache::new(path.clone()));
     let mut base = String::new();
     for key in ["agent/a/job", "agent/a/fork"] {
         if app.runtime.inspect(key).unwrap().is_none() {

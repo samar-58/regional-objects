@@ -2,6 +2,8 @@
 //! No host paths or content hashes are accepted from the guest.
 pub mod archive;
 mod bridge;
+#[cfg(feature = "s3")]
+mod remote;
 mod store;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};

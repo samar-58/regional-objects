@@ -100,6 +100,13 @@ impl RegionalStore {
     }
     #[cfg(feature = "s3")]
     pub fn from_s3_env(bucket: &str, prefix: &str) -> Result<Self> {
+        Self::new(Self::s3_client(bucket)?, prefix)
+    }
+
+    /// Share the authority's timeout and conditional-write configuration with
+    /// other stores. Call qualify_provider before relying on compare-and-swap.
+    #[cfg(feature = "s3")]
+    pub fn s3_client(bucket: &str) -> Result<Arc<dyn ObjectStore>> {
         use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
         let store = AmazonS3Builder::from_env()
             .with_bucket_name(bucket)
@@ -126,7 +133,7 @@ impl RegionalStore {
             })
             .with_conditional_put(S3ConditionalPut::ETagMatch)
             .build()?;
-        Self::new(Arc::new(store), prefix)
+        Ok(Arc::new(store))
     }
     /// Call once during startup before serving authority operations.
     pub async fn qualify_provider(&self) -> Result<()> {

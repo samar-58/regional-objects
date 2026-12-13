@@ -170,7 +170,7 @@ pub fn import(store: Store, reader: impl Read, sha: &str) -> Result<(String, Imp
 
 impl Tree {
     fn stage_import(&mut self, pending: &mut Vec<usize>) -> Result<()> {
-        self.store.stage(|| {
+        self.store.stage_files(|| {
             for i in pending.drain(..) {
                 let n = &mut self.nodes[i];
                 let data = n.data.take().ok_or("EIO")?;

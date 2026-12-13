@@ -4,7 +4,15 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[features]
+s3 = ["dep:object_store", "dep:regional-store", "dep:tokio", "dep:futures", "dep:rand"]
+
 [dependencies]
+object_store = { version = "0.12", default-features = false, optional = true }
+regional-store = { path = "../regional-store", features = ["s3"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
+futures = { version = "0.3", optional = true }
+rand = { version = "0.9", optional = true }
 base64 = "0.22"
 flate2 = "1"
 hashlink = "0.12"

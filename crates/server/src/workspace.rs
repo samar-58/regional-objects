@@ -6,7 +6,7 @@ use axum::{
     http::{header, HeaderMap, Method},
 };
 use futures_util::StreamExt;
-use regional_workspace::{archive, Change, Store, Tree, Upload, CHUNK, MAX_FILE};
+use regional_workspace::{archive, Change, Tree, Upload, CHUNK, MAX_FILE};
 use std::collections::HashMap;
 
 // Avoid re-walking the same tree for every page. Entries carry no authority.
@@ -227,8 +227,8 @@ pub(super) async fn handle(
     if !a.external_tools {
         return Err(ApiError::forbidden("external tool grant required"));
     }
-    let db = app
-        .workspace_db
+    let artifacts = app
+        .workspaces
         .clone()
         .ok_or_else(|| ApiError::not_found("workspace service disabled"))?;
     let key = key(&app, &a, "agent", &path["name"])?;
@@ -270,7 +270,7 @@ pub(super) async fn handle(
         let _leases = leases;
         let rt = &app.runtime;
         let state = inspect(rt, &key)?;
-        let store = || Store::open(&db, &key).map_err(fs_err);
+        let store = || artifacts.open(&key).map_err(fs_err);
         let open = |id: &str| Tree::open(store()?, id).map_err(fs_err);
         let publish = |base, action| publish(rt, &key, &q.id, base, action);
         let write = |base: Value, path: &str, data: &[u8]| {
@@ -416,7 +416,8 @@ pub(super) async fn handle(
                 let source = src.unwrap();
                 let source_state = inspect(rt, &source)?;
                 let digest = pinned(&source_state, &q.head)?;
-                Store::open(&db, &source)
+                artifacts
+                    .open(&source)
                     .map_err(fs_err)?
                     .fork_into(digest, &key)
                     .map_err(fs_err)?;

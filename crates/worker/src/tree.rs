@@ -3,7 +3,9 @@
 use super::{event_id, guest, DriverRuntime, Object, Receipt, Result};
 use regional_agent::Tool;
 use regional_runtime::ObjectKey;
-use regional_workspace::{Store, Tree};
+#[cfg(test)]
+use regional_workspace::Store;
+use regional_workspace::Tree;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -32,11 +34,11 @@ pub(super) fn import_layer(config: &guest::Config, tenant: &str, source: &Path) 
     if !config.tenants.contains(tenant) {
         return Err("layer import requires a guest grant for this tenant".into());
     }
-    let path = config
-        .database()
-        .ok_or("embedded_v8 and workspace_db required")?;
-    check_source(path, source)?;
-    let (digest, stats) = Store::open_layers(path, tenant)?.import(source)?;
+    let artifacts = config.artifacts()?;
+    if let Some(path) = config.database() {
+        check_source(path, source)?;
+    }
+    let (digest, stats) = artifacts.open(&format!("layer/{tenant}"))?.import(source)?;
     println!("{}", json!({"digest":digest,"artifacts":stats}));
     Ok(())
 }
@@ -46,9 +48,7 @@ pub(super) fn import(object: &mut Object, config: &guest::Config, args: &[String
     if key.kind() != "agent" || !config.tenants.contains(key.tenant()) {
         return Err("workspace import requires a guest grant for this agent".into());
     }
-    let path = config
-        .database()
-        .ok_or("embedded_v8 and workspace_db required")?;
+    let artifacts = config.artifacts()?;
     let state = object
         .runtime
         .inspect(&object.key)?
@@ -64,7 +64,9 @@ pub(super) fn import(object: &mut Object, config: &guest::Config, args: &[String
             return Err("directory import requires an empty inline workspace".into());
         }
         let source = Path::new(source);
-        check_source(path, source)?;
+        if let Some(path) = config.database() {
+            check_source(path, source)?;
+        }
         let mut layers = Vec::new();
         for flag in flags.chunks(3) {
             match flag {
@@ -74,9 +76,11 @@ pub(super) fn import(object: &mut Object, config: &guest::Config, args: &[String
                 _ => return Err("expected --layer NAME DIGEST after source directory".into()),
             }
         }
-        Store::open(path, &object.key)?.import_with_layers(source, &layers)?
+        artifacts
+            .open(&object.key)?
+            .import_with_layers(source, &layers)?
     } else {
-        let mut tree = Tree::empty(Store::open(path, &object.key)?);
+        let mut tree = Tree::empty(artifacts.open(&object.key)?);
         for (name, content) in files {
             tree.write_file(&name, content.as_bytes())?;
         }

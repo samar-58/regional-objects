@@ -22,29 +22,91 @@ struct Entries {
 /// enter it. Mutable inodes and authorization decisions stay outside it.
 #[derive(Clone)]
 pub struct ArtifactCache {
-    path: PathBuf,
+    path: Option<PathBuf>,
+    #[cfg(feature = "s3")]
+    remote: Option<remote::Remote>,
     entries: Arc<Mutex<Entries>>,
 }
 
 impl ArtifactCache {
     pub fn new(path: PathBuf) -> Self {
         Self {
-            path,
+            path: Some(path),
+            #[cfg(feature = "s3")]
+            remote: None,
             entries: Arc::default(),
         }
     }
 
+    #[cfg(feature = "s3")]
+    pub(super) fn with_remote(remote: remote::Remote) -> Self {
+        Self {
+            path: None,
+            entries: Arc::default(),
+            remote: Some(remote),
+        }
+    }
+
+    #[cfg(feature = "s3")]
+    pub fn s3(bucket: &str, prefix: &str) -> Result<Self> {
+        Ok(Self::with_remote(remote::Remote::s3(bucket, prefix)?))
+    }
+
+    /// Explicit opt-in, shared by the owner and the worker. Never fall back to
+    /// an empty local database on a missing feature or invalid S3 configuration.
+    pub fn configured(path: Option<PathBuf>) -> Result<Option<Self>> {
+        use std::env;
+        fn setting(key: &str) -> Result<Option<String>> {
+            match env::var(key) {
+                Ok(v) if !v.trim().is_empty() => Ok(Some(v)),
+                Err(env::VarError::NotPresent) => Ok(None),
+                _ => Err("invalid workspace configuration"),
+            }
+        }
+        let bucket = setting("REGIONAL_WORKSPACE_S3_BUCKET")?;
+        let prefix = setting("REGIONAL_WORKSPACE_S3_PREFIX")?;
+        match setting("REGIONAL_WORKSPACE_BACKEND")?.as_deref() {
+            None | Some("sqlite") if bucket.is_none() && prefix.is_none() => {
+                Ok(path.map(Self::new))
+            }
+            Some("s3") if path.is_some() => {
+                Err("remove workspace_db and REGIONAL_WORKSPACE_DB for S3 workspaces")
+            }
+            #[cfg(feature = "s3")]
+            Some("s3") => Self::s3(
+                &bucket.ok_or("missing REGIONAL_WORKSPACE_S3_BUCKET")?,
+                &prefix.ok_or("missing REGIONAL_WORKSPACE_S3_PREFIX")?,
+            )
+            .map(Some),
+            #[cfg(not(feature = "s3"))]
+            Some("s3") => Err("REGIONAL_WORKSPACE_BACKEND=s3 requires the s3 feature"),
+            _ => Err("set REGIONAL_WORKSPACE_BACKEND to sqlite or s3 and check workspace settings"),
+        }
+    }
+
     pub fn open(&self, scope: &str) -> Result<Store> {
-        let mut store = Store::open(&self.path, scope)?;
+        #[cfg(feature = "s3")]
+        if let Some(remote) = &self.remote {
+            return Ok(Store {
+                db: None,
+                scope: scope.to_owned(),
+                layers: layer_scope(scope),
+                cache: Some(self.entries.clone()),
+                remote: Some(Box::new(remote::Session::new(remote.clone(), scope)?)),
+            });
+        }
+        let mut store = Store::open(self.path.as_ref().ok_or("EINVAL")?, scope)?;
         store.cache = Some(self.entries.clone());
         Ok(store)
     }
 }
 
 pub struct Store {
-    db: Connection,
+    db: Option<Connection>,
+    #[cfg(feature = "s3")]
+    remote: Option<Box<remote::Session>>,
     scope: String,
-    layers: Option<String>,
+    pub(super) layers: Option<String>,
     cache: Option<Arc<Mutex<Entries>>>,
 }
 
@@ -57,6 +119,13 @@ fn digest(kind: Kind, data: &[u8]) -> String {
     });
     h.update(data);
     format!("{:x}", h.finalize())
+}
+
+fn layer_scope(scope: &str) -> Option<String> {
+    scope
+        .strip_prefix("agent/")
+        .and_then(|key| key.split_once('/'))
+        .map(|(tenant, _)| format!("layer/{tenant}"))
 }
 
 impl Store {
@@ -89,14 +158,17 @@ impl Store {
         )
         .map_err(io)?;
         Ok(Self {
-            db,
+            db: Some(db),
+            #[cfg(feature = "s3")]
+            remote: None,
             scope: scope.into(),
             cache: None,
-            layers: scope
-                .strip_prefix("agent/")
-                .and_then(|key| key.split_once('/'))
-                .map(|(tenant, _)| format!("layer/{tenant}")),
+            layers: layer_scope(scope),
         })
+    }
+
+    fn sqlite(&self) -> Result<&Connection> {
+        self.db.as_ref().ok_or("EIO")
     }
 
     /// Only the operator can populate a tenant's immutable dependency pool.
@@ -106,8 +178,15 @@ impl Store {
     }
 
     fn fetch(&self, scope: &str, kind: Kind, id: &str) -> Result<Option<Vec<u8>>> {
-        let data: Option<Vec<u8>> = self
-            .db
+        #[cfg(feature = "s3")]
+        if let Some(remote) = &self.remote {
+            let data = remote.fetch(scope, id)?;
+            if data.as_ref().is_some_and(|bytes| digest(kind, bytes) != id) {
+                return Err("EIO");
+            }
+            return Ok(data);
+        }
+        let data: Option<Vec<u8>> = self.sqlite()?
             .query_row(
                 "SELECT CASE WHEN length(body)<=?3 THEN body END
              FROM workspace_artifacts WHERE scope=?1 AND digest=?2
@@ -161,8 +240,13 @@ impl Store {
             return Err("EFBIG");
         }
         let id = digest(kind, data);
+        #[cfg(feature = "s3")]
+        if let Some(remote) = &self.remote {
+            remote.put(&id, data, stats)?;
+            return Ok(id);
+        }
         if self
-            .db
+            .sqlite()?
             .execute(
                 "INSERT OR IGNORE INTO workspace_artifacts VALUES(?1,?2,?3)",
                 params![self.scope, id, data],
@@ -175,7 +259,7 @@ impl Store {
             }
         } else {
             let n = self
-                .db
+                .sqlite()?
                 .execute(
                     "INSERT INTO workspace_usage VALUES(?1,?2,1)
                 ON CONFLICT(scope) DO UPDATE SET bytes=bytes+excluded.bytes,objects=objects+1
@@ -192,9 +276,24 @@ impl Store {
         Ok(id)
     }
 
+    // Streaming imports keep uncommitted S3 pack locations in this session
+    // until finish publishes the complete index. SQLite uses short transactions.
+    pub(super) fn stage_files<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        #[cfg(feature = "s3")]
+        if self.remote.is_some() {
+            return f();
+        }
+        self.stage(f)
+    }
+
     pub(super) fn stage<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)
-            .map_err(io)?;
+        #[cfg(feature = "s3")]
+        if let Some(remote) = &self.remote {
+            return remote.stage(f);
+        }
+        let tx =
+            rusqlite::Transaction::new_unchecked(self.sqlite()?, TransactionBehavior::Immediate)
+                .map_err(io)?;
         let result = f()?;
         tx.commit().map_err(io)?;
         Ok(result)
@@ -426,15 +525,19 @@ impl Store {
         {
             return Err("EINVAL");
         }
+        #[cfg(feature = "s3")]
+        if let Some(remote) = &self.remote {
+            return remote.begin(id, spec);
+        }
         self.stage(|| {
-            self.db
+            self.sqlite()?
                 .execute(
                     "DELETE FROM workspace_uploads WHERE scope=?1 AND expires<=unixepoch()",
                     [&self.scope],
                 )
                 .map_err(io)?;
             let count: i64 = self
-                .db
+                .sqlite()?
                 .query_row(
                     "SELECT count(*) FROM workspace_uploads WHERE scope=?1",
                     [&self.scope],
@@ -451,7 +554,7 @@ impl Store {
             if count >= 8 {
                 return Err("ENOSPC");
             }
-            self.db
+            self.sqlite()?
                 .execute(
                     "INSERT INTO workspace_uploads VALUES(?1,?2,?3,unixepoch()+3600)",
                     params![self.scope, id, serde_json::to_string(spec).map_err(io)?],
@@ -464,7 +567,7 @@ impl Store {
         const SPEC: &str = "SELECT spec FROM workspace_uploads
             WHERE scope=?1 AND id=?2 AND expires>unixepoch()";
         let raw: String = self
-            .db
+            .sqlite()?
             .query_row(SPEC, params![self.scope, id], |r| r.get(0))
             .optional()
             .map_err(io)?
@@ -472,6 +575,10 @@ impl Store {
         serde_json::from_str(&raw).map_err(io)
     }
     pub fn part(&self, id: &str, offset: usize, data: &[u8]) -> Result<()> {
+        #[cfg(feature = "s3")]
+        if let Some(remote) = &self.remote {
+            return remote.part(id, offset, data);
+        }
         const INSERT: &str = "INSERT OR IGNORE INTO workspace_parts VALUES (?1,?2,?3,?4)";
         const SAME: &str = "SELECT data=?4 FROM workspace_parts
             WHERE scope=?1 AND id=?2 AND offset=?3";
@@ -484,8 +591,11 @@ impl Store {
                 return Err("EINVAL");
             }
             let values = params![self.scope, id, offset as i64, data];
-            if self.db.execute(INSERT, values).map_err(io)? == 0 {
-                let same: bool = self.db.query_row(SAME, values, |r| r.get(0)).map_err(io)?;
+            if self.sqlite()?.execute(INSERT, values).map_err(io)? == 0 {
+                let same: bool = self
+                    .sqlite()?
+                    .query_row(SAME, values, |r| r.get(0))
+                    .map_err(io)?;
                 if !same {
                     return Err("ECONFLICT");
                 }
@@ -494,9 +604,13 @@ impl Store {
         })
     }
     pub fn parts(&self, id: &str) -> Result<Vec<i64>> {
+        #[cfg(feature = "s3")]
+        if let Some(remote) = &self.remote {
+            return remote.parts(id);
+        }
         self.upload(id)?;
         let mut stmt = self
-            .db
+            .sqlite()?
             .prepare("SELECT offset FROM workspace_parts WHERE scope=?1 AND id=?2 ORDER BY offset")
             .map_err(io)?;
         let rows = stmt
@@ -505,10 +619,14 @@ impl Store {
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(io)
     }
     pub fn assemble(&self, id: &str) -> Result<(Upload, Vec<u8>)> {
+        #[cfg(feature = "s3")]
+        if let Some(remote) = &self.remote {
+            return remote.assemble(id);
+        }
         let spec = self.upload(id)?;
         let mut bytes = Vec::with_capacity(spec.size);
         let mut stmt = self
-            .db
+            .sqlite()?
             .prepare(
                 "SELECT offset,data FROM workspace_parts WHERE scope=?1 AND id=?2 ORDER BY offset",
             )
@@ -532,7 +650,11 @@ impl Store {
         Ok((spec, bytes))
     }
     pub fn discard(&self, id: &str) -> Result<()> {
-        self.db
+        #[cfg(feature = "s3")]
+        if let Some(remote) = &self.remote {
+            return remote.discard(id);
+        }
+        self.sqlite()?
             .execute(
                 "DELETE FROM workspace_uploads WHERE scope=?1 AND id=?2",
                 params![self.scope, id],
@@ -553,13 +675,20 @@ impl Store {
         if !dest.starts_with(&format!("agent/{tenant}/")) || dest == self.scope {
             return Err("EINVAL");
         }
+        #[cfg(feature = "s3")]
+        if let Some(remote) = &self.remote {
+            return remote.fork(self, root, dest);
+        }
         const OWNER: &str = "SELECT scope FROM workspace_artifacts WHERE scope=?1 AND digest=?2
             UNION ALL SELECT owner FROM workspace_links WHERE scope=?1 AND digest=?2
             UNION ALL SELECT scope FROM workspace_artifacts WHERE scope=?3 AND digest=?2 LIMIT 1";
         const LINK: &str = "INSERT OR IGNORE INTO workspace_links VALUES(?1,?2,?3)";
         const COUNT: &str = "SELECT count(*) FROM workspace_links WHERE scope=?1";
         self.stage(|| {
-            let mut linked: i64 = self.db.query_row(COUNT, [dest], |r| r.get(0)).map_err(io)?;
+            let mut linked: i64 = self
+                .sqlite()?
+                .query_row(COUNT, [dest], |r| r.get(0))
+                .map_err(io)?;
             let mut queue = vec![(Kind::Dir, root.to_string())];
             let mut seen = std::collections::HashSet::new();
             while let Some((kind, id)) = queue.pop() {
@@ -572,12 +701,12 @@ impl Store {
                 let part = id.strip_prefix("chunks:");
                 let hash = part.unwrap_or(&id);
                 let owner: String = self
-                    .db
+                    .sqlite()?
                     .query_row(OWNER, params![self.scope, hash, self.layers], |r| r.get(0))
                     .map_err(io)?;
                 if owner != dest {
                     linked += self
-                        .db
+                        .sqlite()?
                         .execute(LINK, params![dest, hash, owner])
                         .map_err(io)? as i64;
                     if linked > 250000 {

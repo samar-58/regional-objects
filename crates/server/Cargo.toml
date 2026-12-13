@@ -6,7 +6,7 @@ edition = "2021"
 [features]
 log = ["regional-runtime/replicated-log", "dep:regional-replica", "dep:url"]
 default = ["s3", "log"]
-s3 = ["regional-runtime/regional-store", "dep:regional-store"]
+s3 = ["regional-workspace/s3", "regional-runtime/regional-store", "dep:regional-store"]
 
 [dependencies]
 regional-workspace = { path = "../workspace" }
