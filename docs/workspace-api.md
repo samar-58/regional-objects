@@ -48,4 +48,4 @@ cargo build --release --locked --no-default-features -p regional-server -p regio
 python3 ops/demo/repo_import.py
 ```
 
-The drill streams 128 synthetic 8 MiB files with distinct chunks, kills the owner after staging begins, checks the old root, retries and restores a compacted backup. It verifies a byte range in the last chunk after restart. The generated data compresses well. This exercises storage size and recovery, with no external network or production latency measurement.
+The drill streams 128 synthetic 8 MiB files with distinct chunks, kills the owner after staging begins, checks the old root and retries. It compacts a backup and runs the [restore command](../ops/README.md#restore-a-workspace-pair) with the recorded manifest hash. The owner opens the restored copy and serves a byte range from the last chunk. The generated data compresses well. This exercises storage size and recovery, with no external network or production latency measurement.

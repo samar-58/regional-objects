@@ -1,0 +1,110 @@
+{
+  "host": {
+    "system": "Darwin",
+    "kernel": "25.0.0",
+    "machine": "arm64",
+    "python": "3.14.2",
+    "sqlite": "3.50.4"
+  },
+  "binaries": {
+    "regional-server": "1113cc5b1c43231001f268eb30e365637341ff42c1090431cfa2bfb5f3aeda56",
+    "regional-worker": "504550bed51ed761699dd37cf67f55afb2c17715827cc39bebd79e435af10d07",
+    "regional-embedded-guest": "9057d47123cd78e213c77ab28b64fa67d0a6af89d78742796aeca2c522c95871"
+  },
+  "calls": [
+    {
+      "name": "project",
+      "run": "first",
+      "root": {
+        "digest": "ae2dc483f462ed89a477f389dbec86f880b500d98ef0dc62f353e46b3415ccc9",
+        "generation": 1
+      },
+      "attempt": 1,
+      "wallMs": 1561,
+      "staging": {
+        "blobs_read": 1,
+        "bytes_fetched": 264656,
+        "bytes_read": 262144,
+        "bytes_rechecked": 0,
+        "bytes_staged": 264656,
+        "bytes_stored": 264656,
+        "cache_hits": 0,
+        "manifests_read": 2,
+        "new_objects": 4
+      },
+      "image": "db729d994c49784d5703f4fb4de3a8baa5523b08a51a0cfa72f431b28c43e222",
+      "receiptSha256": "8558e6feaa86ad7dbb4d68a30d66477008a18bf3c5e0ea3592e398ebd92da3cb",
+      "fileSha256": "c507561426efb706acee44f4da2f77a65ccf0d0b6e0f0451df120b18fe8383a5"
+    },
+    {
+      "name": "project",
+      "run": "second",
+      "root": {
+        "digest": "a6849cb76d6c0c7e4775542f18e74a75e9011f63a88ed2e01591f6419bb8187a",
+        "generation": 2
+      },
+      "attempt": 1,
+      "wallMs": 1576,
+      "staging": {
+        "blobs_read": 1,
+        "bytes_fetched": 264656,
+        "bytes_read": 262144,
+        "bytes_rechecked": 0,
+        "bytes_staged": 264656,
+        "bytes_stored": 264656,
+        "cache_hits": 0,
+        "manifests_read": 2,
+        "new_objects": 4
+      },
+      "image": "db729d994c49784d5703f4fb4de3a8baa5523b08a51a0cfa72f431b28c43e222",
+      "receiptSha256": "6ccf71b632a79a9e3f1d381577f6f13a74cc5a1f7efdff3bf0de1cb83767173a",
+      "fileSha256": "279a2ffcd654a17dcc3e894f21882f1bed6bbf1c4f8c7db7d05879369f9791c6"
+    }
+  ],
+  "layer": "1b52f9a256e33e902e09e038318d285e0d14c79947e2b1a0c29154bb44cd5ffd",
+  "fileBytes": 8388608,
+  "offset": 4198400,
+  "files": {
+    "project": "279a2ffcd654a17dcc3e894f21882f1bed6bbf1c4f8c7db7d05879369f9791c6",
+    "peer": "b78e01932466c0b8921c5edd96eeafdb62687991d655b6c83b0a8a9e098a02db",
+    "fork": "c507561426efb706acee44f4da2f77a65ccf0d0b6e0f0451df120b18fe8383a5"
+  },
+  "checkpointFileSha256": "b78e01932466c0b8921c5edd96eeafdb62687991d655b6c83b0a8a9e098a02db",
+  "heads": {
+    "project": {
+      "digest": "e259435378bdf000c9dc7ffa05f95c3b29bafd6f974119ce899d763720298b97",
+      "generation": 69
+    },
+    "peer": {
+      "digest": "b33bf56533d0c281bf7d391d1c2bbf58b599dbe1d264f1c28a77f8ec3036f724",
+      "generation": 0
+    },
+    "fork": {
+      "digest": "ae2dc483f462ed89a477f389dbec86f880b500d98ef0dc62f353e46b3415ccc9",
+      "generation": 1
+    }
+  },
+  "checkpoint": {
+    "digest": "6c4a0eb40a2df5c67ad4e8ca73ad82e0293f734bb0967fb4ab2259b18a77b2bc",
+    "generation": 0
+  },
+  "states": {
+    "project": "96b5ff25e20af2429b8d2ffb6c7ffe3d1d441fc46dbe4b60fb3c16bdae58aa30",
+    "peer": "c0914794e7c13c396192f83ac05166db838f647ba4ac174c98b93548e1d0665a",
+    "fork": "2a78400c7afeb0f45ad6724ea35e7b218d1bc0742f0a17cb692f06a6997edf59"
+  },
+  "forkReceipt": "7b8621fcbda804119e1ef8b8644dc4398bb5f8907ed54cb5ae9cebd7e10ff8f7",
+  "backup": {
+    "agents": 3,
+    "removedArtifacts": 5,
+    "sha256": {
+      "authority.sqlite": "000e0240ca948f7e8a11c5f92d07df26bd42fae7a8c97aa3c0c21172c68b3455",
+      "artifacts.sqlite": "9d10ed966e23524370ed76e02bc1e63dc4e40202e6e709869aa9c5f27b30948b"
+    }
+  },
+  "manifestSha256": "8585415fa6ed5b18299ee91c137636f7d48eafaadb426c7d0a96dbd13e83eba6",
+  "storedChunks": {
+    "agent/fixture/project": 2,
+    "layer/fixture": 32
+  }
+}

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Stream a synthetic Git archive over loopback, kill the owner mid-import and retry."""
+"""Interrupt a loopback Git import, retry, and recover a verified backup."""
+import hashlib
 from http.client import HTTPConnection
 import io
 import sys
@@ -50,19 +51,24 @@ def exercise(work):
         if phase == "recover":
             # Leave a real staged, unpublished file behind. Verify compaction
             # releases it in the copy and preserves the original database.
-            import hashlib
             orphan = hashlib.sha256(b"regional-file-v1\0orphan").hexdigest()
             with closing(sqlite3.connect(artifacts)) as db:
                 db.execute("INSERT INTO workspace_artifacts VALUES (?,?,?)",
                            ("agent/fixture/demo", orphan, b"orphan"))
                 db.commit()
-            destination = work / "compact"
+            backup = work / "compact"
             manifest = json.loads(subprocess.check_output(
-                [sys.executable, ROOT / "ops/workspace_snapshot.py", authority, artifacts, destination]))
+                [sys.executable, ROOT / "ops/workspace_snapshot.py", authority, artifacts, backup]))
             require(manifest["removedArtifacts"] == 1, "expected one unpublished file")
             with closing(sqlite3.connect(artifacts)) as db:
                 require(db.execute("SELECT 1 FROM workspace_artifacts WHERE digest=?", (orphan,)).fetchone(),
                         "source was changed")
+            pin = hashlib.sha256((backup / "manifest.json").read_bytes()).hexdigest()
+            destination = work / "restored"
+            restored = json.loads(subprocess.check_output(
+                [sys.executable, ROOT / "ops/workspace_restore.py", backup, destination, "--manifest-sha256", pin]))
+            require(restored["manifestSha256"] == pin and restored["sha256"] == manifest["sha256"],
+                    "recovered a different backup")
             authority = str(destination / "authority.sqlite")
             artifacts = destination / "artifacts.sqlite"
         port = loopback_port()

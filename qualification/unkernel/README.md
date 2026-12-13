@@ -10,6 +10,8 @@ The [Rust/V8 host](embedded/README.md) runs the pinned BusyBox guest without a N
 
 ## Cold project recovery
 
+The [workspace recovery drill](workspace-recovery.md) moved a compacted SQLite pair from macOS to a fresh Ubuntu VM. It checks the real mounted worker, shared dependency chunks, checkpoints, forks and a pending upload. The earlier SDK experiment below uses an inline tree.
+
 The [project harness](tree.py) ran the same four-file Node project on the SQLite authority and a three-replica log. Each stage starts a new owner with a fresh cache and a [new 64 MiB Debian guest](tree.mjs) on the candidate SDK. The trusted Python driver uses the worker HTTP API and the real offline claims. It stores a generation and SHA-256 root in a single inline file named `tree`. The guest only sees the materialized project, read-only tools and a separately mounted read-only dependency. No guest sees the object credential or artifact directory.
 
 1. All six tests passed. The guest introduced a deliberate regression. The store wrote the 6,628-byte source file and two manifests, 7,083 bytes total. The compact JSON completion command was 268 bytes.

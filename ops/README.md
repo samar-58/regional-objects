@@ -6,12 +6,27 @@ An agent with a tree needs both its owner and its artifact database. For local S
 
 ```sh
 python3 ops/workspace_snapshot.py /data/regional/authority.sqlite /data/regional/artifacts.sqlite /backups/pair-001
-python3 ops/test_workspace_snapshot.py
+shasum -a 256 /backups/pair-001/manifest.json
 ```
 
 The tool captures both databases under writer locks and compacts only the copy. It checks published snapshot identities and walks current roots, prior roots, imported baselines, named checkpoints, their original baselines and physical fork links. It verifies reachable hashes, preserves tenant layers and version 9 history, drops expired uploads, recalculates quota usage and checks the copied graph again. Active runs, unsupported versions and missing or damaged reachable artifacts stop publication. Only retained roots are covered. Historical receipts and externally saved digests do not pin files.
 
-Keep the new directory and its SHA-256 manifest together on separate private storage. Check the hashes before restoring both databases together into a fresh location. Keep old writers stopped, reconcile pending effects and restore the matching Agent Cloud project metadata separately. Preserve the original pair until verification succeeds. This tool targets the SQLite authority. S3 and replicated-log deployments need separate, coordinated backups of their authority and artifacts.
+Keep the whole directory on separate private storage. Record the 64-character manifest digest **before transfer** in a trusted location separate from the backup. On the recovery host, set `MANIFEST_SHA256` from that record. Computing it from the received copy would allow a replaced manifest and databases to pass together.
+
+### Restore a workspace pair
+
+Use an existing private parent directory with space for both files. The destination must be unused. Keep old writers and external dispatchers stopped.
+
+```sh
+python3 ops/workspace_restore.py /backups/pair-001 /restore/pair-001 \
+  --manifest-sha256 "$MANIFEST_SHA256"
+```
+
+The [restore command](workspace_restore.py) checks the manifest digest, rejects SQLite sidecars and verifies the SHA-256 of each private copy. It checks SQLite integrity, foreign keys, the tree agent count and reachable artifact hashes before publishing the directory in one rename. It leaves the backup untouched. Omitting the optional digest checks the files against the supplied manifest alone. Use only trusted backups.
+
+Start an isolated owner with `REGIONAL_DB=/restore/pair-001/authority.sqlite` and `REGIONAL_WORKSPACE_DB=/restore/pair-001/artifacts.sqlite`. Point the worker's `workspace_db` at that same artifact file. Verify expected heads, files and receipts with fresh caches. Preserve the original pair until verification succeeds. Restore matching Agent Cloud project metadata separately and reconcile pending effects before enabling dispatch. S3 and replicated-log deployments need separate, coordinated backups of their authority and artifacts.
+
+Run [focused tests](test_workspace_snapshot.py) with `python3 -B ops/test_workspace_snapshot.py`. The [recovery drill](../qualification/unkernel/workspace-recovery.md) exercises a transfer to a fresh Linux VM.
 
 ## Authority alone
 

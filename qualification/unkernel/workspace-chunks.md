@@ -60,7 +60,7 @@ The full workspace suite passed 412 Rust tests with nine ignored. Formatting, Cl
 
 **Rollback.** No storage or pipe format changed. Drain active calls and restore the previous worker to return to whole-file buffering. Keep the same guest and matching authority and artifacts. The older worker can consume the same roots at the earlier resource cost.
 
-**Next.** Restore a private edit to a shared layer, a peer and a fork on a second host with empty caches. Local process recovery and simulated S3 do not establish cross-host durability. Keep online collection disabled pending a reachability proof.
+**Follow-up.** The [SQLite recovery drill](workspace-recovery.md) restored a private edit to a shared layer, a peer and a fork on a fresh Ubuntu VM with empty worker caches. Independent hardware remains untested. Keep online collection disabled pending a reachability proof.
 
 ## Reproduce
 

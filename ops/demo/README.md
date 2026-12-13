@@ -62,3 +62,9 @@ python3 -B ops/demo/guest_recovery.py --tree --embedded-v8 "$guest" --backend lo
 The workspace drill imports the Rust workspace crate and 4,096 distinct fixture files. Half the fixture data lives in a shared tenant layer. The default uses 16 MiB. The large variant uses 2 GiB and needs several GiB of temporary disk space for the import and backup. It checks lazy reads, incremental writes, cache hits, native and shell edits, binary data, permissions, symlinks and receipt replay. After stopping the owner and worker it restores the artifact database to a fresh path, removes the source directories, and starts two workers with two agents. The peer must see the original dependency. The final command masks a corrupted file read with `true` and must return exit 125 with its original root digest.
 
 The recovery drill supports the same four interruption cases in tree mode. It checks the exact root at restart, then verifies one committed append or model continuation after the alarm. All processes run on one machine.
+
+## Recover a shared workspace on another host
+
+The [two-phase drill](workspace_recovery.py) prepares a compacted SQLite backup and a trusted report on the source. A second installation restores a private copy, checks the edited project, peer, fork and checkpoint, resumes an upload and restarts the owner. Each shell command starts a fresh worker.
+
+Follow the [build and transfer instructions](../../qualification/unkernel/workspace-recovery.md#reproduce). Finish verification within the upload's one-hour lifetime. The [operator guide](../README.md#restore-a-workspace-pair) covers restoring an existing backup outside the synthetic drill.
