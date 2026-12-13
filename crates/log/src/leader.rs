@@ -1730,6 +1730,9 @@ mod tests {
         let (mem, reps) = cluster(3);
         let mut a = Leader::recover("k", 1, reps.clone()).unwrap();
         a.append(turn(1)).unwrap();
+        // A quorum can return before the last replica receives the append.
+        // Finish replication before the new epoch can fence that request.
+        settle_mem(&mem);
         drop(a);
         let mut b = Leader::recover_lazy("k", 2, reps.clone(), Duration::from_secs(5)).unwrap();
         assert!(!b.is_settled());
@@ -1738,6 +1741,7 @@ mod tests {
         let pos = b.append_batch(vec![turn(2), turn(3)]).unwrap();
         assert!(b.is_settled());
         assert_eq!(pos.len(), 2, "one position per payload, not for EpochStart");
+        settle_mem(&mem);
         let tail = mem[0].entries("k");
         assert!(matches!(tail[2].entry.payload, Payload::EpochStart));
         assert_eq!(tail[2].entry.epoch, 2);
