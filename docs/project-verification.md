@@ -40,6 +40,38 @@ A 200 response with `accepted: true` means queued. `workspace` is the scratch in
 - If the check passed and `output` is present, read artifacts on the scratch agent, e.g. `GET /v1/agent/checks/workspace/files?path=dist%2Fapp.js&head=<build-digest>`. Collect them before reusing the agent. A report omits the output root by returning `null` after the destination advances. Never substitute the latest files. A failed check may also have a diagnostic tree.
 - If submission times out, query the report and `GET /v1/agent/checks/workspace/receipts?id=check-1`. A retry of the original POST may return 409 after admission. Verify the receipt matches the intended operation. A missing receipt can still mean in flight. Keep the original request and ID for retries. Save completed reports in the client. The agent retains 32 recent runs and the owner has bounded receipt retention. Expired reports may return 410 or 404.
 
+## Capability discovery
+
+Use the same two grants and pinned source digest for a read-only preflight.
+
+```http
+GET /v1/agent/checks/workspace/verify-capabilities?source=project&head=<source-digest>
+```
+
+The response describes the operator's configured profile, eligible install modes, cache mismatch reason, preview support and limits. An unconfigured verifier returns 422. A changed head returns 409. An omitted profile with a Bun cache implies Bun. An omitted profile without a cache reports a null profile and allows commands with `install: none`. Set `profile` to `node`, `python` or `bun` to identify a routed toolchain. Keep the worker routes consistent with the owner configuration. The owner does not monitor workers. A null `worker_available` means unknown. A cache match checks the source bytes and reserved paths. Admission still has to mount the verified layer.
+
+## Experimental static previews
+
+Keep this capability disabled until the [Chromium guest](../qualification/unkernel/embedded/README.md#chromium-profile) passes a capture drill on the target deployment. The default configuration rejects preview requests with HTTP 422. A browser image is a separate operator-reviewed deployment input. The [capture script](../profiles/chromium/preview.mjs) runs only inside the offline guest.
+
+1. Initialize a third scratch agent, for example `screens`. Grant access to the project, build and preview agents. Route `screens` to the dedicated Chromium pool. Add `{"tenant":"acme","agent":"screens","profile":"chromium"}` to `REGIONAL_VERIFIERS`. This verification target accepts only preview requests.
+2. Complete a build and require a current passing report. Use its exact output digest as the preview head. Capture the preview agent's current digest and generation. Persist a new run ID and the original build ID before submitting.
+3. Submit the preview before reusing the build agent.
+
+```http
+POST /v1/agent/screens/workspace/verify?id=view-1&source=checks&head=<build-digest>&base=<screens-digest>&generation=<screens-generation>
+Content-Type: application/json
+
+{"preview":{"build_id":"check-1","directory":"dist","path":"/"}}
+```
+
+The owner checks the upstream report and forks the pinned build tree into the preview agent. The browser receives static assets from the selected directory (`dist`, `out`, `build`, `public` or `.`) through intercepted requests. The page path must start with one slash. Keep the root name `.regional-preview` free. Symlinks and external requests cannot supply assets.
+
+4. Poll `GET /v1/agent/screens/workspace/verify?id=view-1`. Verify the new run ID and build digest. Match `verification.evidence` to the original project, digest and build run. Check both top-level `ok` and `source_current`. A change to the project invalidates the preview even when the build agent still holds the same output.
+5. On completion, `preview.pages` contains the title, overflow in CSS pixels, clipped text samples, errors, PNG path and SHA-256 for each of 375, 768 and 1280 pixels. Each viewport is 800 pixels tall. Fetch each image through the preview agent's workspace files endpoint with the report's exact `output.digest`. Verify its checksum. Persist the report and images together before bounded history expires. Preview output roots remain readable across reuse while the run, receipt and root are retained.
+
+Any recorded browser error, overflow or clipped text fails the check. A launch failure or missing capture also prevents a pass. Check `preview.error`, `preview.unsupported` and the bounded command log. Use the normal cancel event against the preview agent for a pending or started capture. Never retry via a different executor.
+
 ## Operator setup
 
 Use a trusted, single-tenant deployment for this first release. Upgrade owners before enabling the endpoint. [Configure workspace storage](workspace-api.md#enable-and-upgrade) for owner and workers. Prepare a separate scratch agent with `regional-worker import-workspace agent/acme/checks` once. **Every accepted check replaces that agent's working tree.** Never register a user's project as a verifier. Use a dedicated scratch agent per project or trust boundary. Its files, history, receipts and storage quota persist across checks. A fork includes all source files, so keep credentials and sensitive materials outside the source workspace.
@@ -57,4 +89,4 @@ The [preparation tool](../ops/prepare_bun_cache.py) reads existing archives, che
 
 The helper supports a single-project Bun v1 text lock with simple unscoped npm records and one stable version per package. It bounds preparation to 256 packages, 8 MiB per file and 64 MiB of expanded tar streams. Scoped or aliased packages, native modules, links, lifecycle-dependent installs and general dependency resolution remain outside this path. The [local drill](../qualification/unkernel/verification.md) covers one real pure JavaScript package.
 
-The request body is limited to 8 KiB. The command including the install prefix and the result text each have a 4 KiB limit. Installation and the command share the 20-second guest deadline. Use a client timeout and cancellation policy. Browser rendering, screenshots, long builds and registry downloads are unsupported. Removing the verifier setting stops new submissions. Drain or cancel existing runs before removing their worker profiles. No storage version change is required.
+The request body is limited to 8 KiB. The command including the install prefix and the result text each have a 4 KiB limit. Installation and the command share the 20-second guest deadline. Use a client timeout and cancellation policy. Ordinary build profiles cannot render pages or take screenshots. Long builds and registry downloads remain unsupported. Removing the verifier setting stops new submissions. Drain or cancel existing runs before removing their worker profiles. No storage version change is required.
