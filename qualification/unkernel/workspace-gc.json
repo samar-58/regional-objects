@@ -1,0 +1,227 @@
+{
+  "host": {
+    "system": "Darwin",
+    "kernel": "25.0.0",
+    "machine": "arm64",
+    "python": "3.14.2",
+    "sqlite": "3.50.4"
+  },
+  "binaries": {
+    "regional-server": "1113cc5b1c43231001f268eb30e365637341ff42c1090431cfa2bfb5f3aeda56",
+    "regional-worker": "504550bed51ed761699dd37cf67f55afb2c17715827cc39bebd79e435af10d07",
+    "regional-embedded-guest": "9057d47123cd78e213c77ab28b64fa67d0a6af89d78742796aeca2c522c95871"
+  },
+  "beforeCompaction": {
+    "liveDeletionAllowed": false,
+    "treeAgents": 3,
+    "activeAgents": 0,
+    "rootPins": 69,
+    "retained": {
+      "artifacts": 176,
+      "bytes": 8943382,
+      "links": 36
+    },
+    "unreferenced": {
+      "artifacts": 5,
+      "bytes": 937,
+      "links": 0
+    },
+    "uploads": {
+      "pending": {
+        "sessions": 1,
+        "parts": 1,
+        "bytes": 262144
+      },
+      "expired": {
+        "sessions": 0,
+        "parts": 0,
+        "bytes": 0
+      }
+    }
+  },
+  "removedArtifacts": 5,
+  "restored": {
+    "liveDeletionAllowed": false,
+    "treeAgents": 3,
+    "activeAgents": 0,
+    "rootPins": 69,
+    "retained": {
+      "artifacts": 176,
+      "bytes": 8943382,
+      "links": 36
+    },
+    "unreferenced": {
+      "artifacts": 0,
+      "bytes": 0,
+      "links": 0
+    },
+    "uploads": {
+      "pending": {
+        "sessions": 1,
+        "parts": 1,
+        "bytes": 262144
+      },
+      "expired": {
+        "sessions": 0,
+        "parts": 0,
+        "bytes": 0
+      }
+    }
+  },
+  "import": {
+    "beforeFooter": {
+      "liveDeletionAllowed": false,
+      "treeAgents": 4,
+      "activeAgents": 0,
+      "rootPins": 70,
+      "retained": {
+        "artifacts": 177,
+        "bytes": 8943384,
+        "links": 36
+      },
+      "unreferenced": {
+        "artifacts": 17,
+        "bytes": 4195377,
+        "links": 0
+      },
+      "uploads": {
+        "pending": {
+          "sessions": 1,
+          "parts": 1,
+          "bytes": 262144
+        },
+        "expired": {
+          "sessions": 0,
+          "parts": 0,
+          "bytes": 0
+        }
+      }
+    },
+    "published": {
+      "liveDeletionAllowed": false,
+      "treeAgents": 4,
+      "activeAgents": 0,
+      "rootPins": 71,
+      "retained": {
+        "artifacts": 195,
+        "bytes": 13138890,
+        "links": 36
+      },
+      "unreferenced": {
+        "artifacts": 0,
+        "bytes": 0,
+        "links": 0
+      },
+      "uploads": {
+        "pending": {
+          "sessions": 1,
+          "parts": 1,
+          "bytes": 262144
+        },
+        "expired": {
+          "sessions": 0,
+          "parts": 0,
+          "bytes": 0
+        }
+      }
+    },
+    "fullFileVerified": true
+  },
+  "oldestRecent": "e9aaf676f4bab26543deb54161b4199d31695a00c822d8f195b5412cc66def38",
+  "beforePublication": {
+    "liveDeletionAllowed": false,
+    "treeAgents": 4,
+    "activeAgents": 1,
+    "rootPins": 71,
+    "retained": {
+      "artifacts": 195,
+      "bytes": 13138890,
+      "links": 36
+    },
+    "unreferenced": {
+      "artifacts": 4,
+      "bytes": 264774,
+      "links": 0
+    },
+    "uploads": {
+      "pending": {
+        "sessions": 1,
+        "parts": 1,
+        "bytes": 262144
+      },
+      "expired": {
+        "sessions": 0,
+        "parts": 0,
+        "bytes": 0
+      }
+    }
+  },
+  "afterCrash": {
+    "liveDeletionAllowed": false,
+    "treeAgents": 4,
+    "activeAgents": 1,
+    "rootPins": 71,
+    "retained": {
+      "artifacts": 195,
+      "bytes": 13138890,
+      "links": 36
+    },
+    "unreferenced": {
+      "artifacts": 4,
+      "bytes": 264774,
+      "links": 0
+    },
+    "uploads": {
+      "pending": {
+        "sessions": 1,
+        "parts": 1,
+        "bytes": 262144
+      },
+      "expired": {
+        "sessions": 0,
+        "parts": 0,
+        "bytes": 0
+      }
+    }
+  },
+  "activeBackupRejected": true,
+  "afterRetry": {
+    "liveDeletionAllowed": false,
+    "treeAgents": 4,
+    "activeAgents": 0,
+    "rootPins": 71,
+    "retained": {
+      "artifacts": 197,
+      "bytes": 13403312,
+      "links": 36
+    },
+    "unreferenced": {
+      "artifacts": 2,
+      "bytes": 352,
+      "links": 0
+    },
+    "uploads": {
+      "pending": {
+        "sessions": 1,
+        "parts": 1,
+        "bytes": 262144
+      },
+      "expired": {
+        "sessions": 0,
+        "parts": 0,
+        "bytes": 0
+      }
+    }
+  },
+  "attempt": 2,
+  "head": {
+    "digest": "49b4ec47d0734a6afd1fdf94745bdbd4dee30982ba0d204c3eedd0aa7a087f02",
+    "generation": 70
+  },
+  "lateResultRejected": true,
+  "image": "db729d994c49784d5703f4fb4de3a8baa5523b08a51a0cfa72f431b28c43e222",
+  "removedAfterRetry": {
+    "root": "e9aaf676f4bab26543deb54161b4199d31695a00c822d8f195b5412cc66def38",
+    "counter": "dcb71bb59fced27b1db2936df04387808a3a9dbd021856b58521d204493547d3"
+  }
+}

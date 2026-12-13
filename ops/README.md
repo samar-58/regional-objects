@@ -2,7 +2,17 @@
 
 ## Tree workspaces
 
-An agent with a tree needs both its owner and its artifact database. For local SQLite installations use Python 3.11+ with SQLite deserialization support. Drain all agents and stop dispatchers, workers and servers. Write a new private backup directory and allow space for both the copy and a temporary SQLite vacuum.
+An agent with a tree needs both its owner and its artifact database. For local SQLite installations use Python 3.11+ with SQLite deserialization support. For a read-only observation of a matching local pair, run
+
+```sh
+python3 -B ops/workspace_inventory.py /data/regional/authority.sqlite /data/regional/artifacts.sqlite
+```
+
+The command checks the artifact database and hashes reachable data. It can be expensive. Long read transactions can delay writers or WAL cleanup. Retry if the authority changed during capture. Counts cover physical artifact bodies and fork links. Upload sessions and part bytes are separate. Body bytes exclude SQLite overhead. **Never delete from the reported counts.** Even with zero active agents, a [partially staged import](../qualification/unkernel/workspace-gc.md) can need every unreferenced artifact. The tool always reports `liveDeletionAllowed: false`.
+
+### Back up a workspace pair
+
+Drain all agents and stop dispatchers, workers and servers. Write a new private backup directory and allow space for both the copy and a temporary SQLite vacuum.
 
 ```sh
 python3 ops/workspace_snapshot.py /data/regional/authority.sqlite /data/regional/artifacts.sqlite /backups/pair-001
