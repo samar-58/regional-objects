@@ -1,0 +1,491 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="An illustrated introduction to Regional Objects, from a first command to replicated storage, disposable Linux guests, and workspace recovery.">
+<title>Regional Objects · Architecture guide</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --page: #f4f8f6;
+    --paper: #fff;
+    --panel: #e8f1ee;
+    --ink: #102823;
+    --muted: #435b54;
+    --accent: #006557;
+    --rule: #b5ccc4;
+    --hero: #102b27;
+    --hero-ink: #f1fffa;
+    --hero-muted: #bed8d0;
+    --hero-line: #547c71;
+    --glow: #98f5da;
+    --sans: system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+    --serif: Georgia, "Times New Roman", serif;
+    --mono: ui-monospace, SFMono-Regular, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --page: #101c19;
+      --paper: #162622;
+      --panel: #20352f;
+      --ink: #edf9f4;
+      --muted: #b8cec5;
+      --accent: #99efd5;
+      --rule: #49695e;
+    }
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  body { margin: 0; background: var(--page); color: var(--ink); font: 1rem/1.68 var(--sans); }
+  a { color: var(--accent); text-underline-offset: .2em; }
+  a:hover { text-decoration-thickness: .15em; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+  h1, h2 { font-family: var(--serif); font-weight: 500; letter-spacing: -.045em; }
+  h1, h2, h3, p, figure, dl { margin: 0; }
+  h3 { line-height: 1.32; }
+  p + p { margin-top: .85rem; }
+  code, kbd, pre, .eyebrow { font-family: var(--mono); }
+  code { font-size: .88em; overflow-wrap: anywhere; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: .85rem 0; padding: 1rem; background: var(--panel); border: 1px solid var(--rule); border-radius: .5rem; line-height: 1.55; }
+  ul, ol { padding-inline-start: 1.4rem; }
+  li + li { margin-top: .45rem; }
+  .wrap { width: min(100% - 2rem, 76rem); margin-inline: auto; }
+  .skip { position: absolute; inset: .5rem auto auto .5rem; transform: translateY(-160%); z-index: 2; padding: .65rem 1rem; background: var(--paper); }
+  .skip:focus { transform: none; }
+  .hero {
+    color: var(--hero-ink);
+    background-color: var(--hero);
+    background-image: radial-gradient(circle, var(--hero-line) .65px, transparent .8px);
+    background-size: 24px 24px;
+  }
+  .hero :focus-visible { outline-color: var(--glow); }
+  .mast { display: flex; align-items: center; gap: .75rem 1rem; flex-wrap: wrap; padding-block: 1rem; border-bottom: 1px solid var(--hero-line); background: var(--hero); }
+  .mark { width: 1rem; height: 1rem; display: inline-block; border: 1px solid var(--glow); box-shadow: inset 0 0 0 3px var(--hero); background: var(--glow); border-radius: 50%; }
+  .mast strong { letter-spacing: -.02em; }
+  .mast a { margin-left: auto; color: var(--hero-muted); font-size: .875rem; min-height: 2.5rem; display: inline-flex; align-items: center; }
+  .hero-grid { display: grid; gap: 2rem; padding-block: clamp(2.5rem, 7vw, 6rem); align-items: center; }
+  .hero-copy { background: var(--hero); }
+  .eyebrow { color: var(--accent); font-size: .78rem; font-weight: 700; letter-spacing: .09em; text-transform: uppercase; }
+  .hero .eyebrow { color: var(--glow); }
+  h1 { font-size: clamp(2.65rem, 6.5vw, 5.85rem); line-height: .99; margin-block: .85rem 1.25rem; max-width: 12ch; }
+  .deck { max-width: 51ch; color: var(--hero-muted); font-size: clamp(1.02rem, 1.5vw, 1.25rem); }
+  .hero-map { padding: clamp(1rem, 3vw, 1.7rem); background: var(--hero); border: 1px solid var(--hero-line); border-radius: .75rem; }
+  .hero-map figcaption { padding-bottom: .9rem; border-bottom: 1px solid var(--hero-line); }
+  .hero-map .layers { list-style: none; margin: .9rem 0 0; padding: 0; display: grid; gap: .65rem; }
+  .layers li { margin: 0; display: grid; gap: .35rem .8rem; padding: .65rem .75rem; border: 1px solid var(--hero-line); border-radius: .4rem; }
+  .layers strong { color: var(--glow); font-size: .83rem; }
+  .layers span { color: var(--hero-muted); font-size: .88rem; line-height: 1.4; }
+  .layout { display: grid; gap: 1.5rem; }
+  nav { border-bottom: 1px solid var(--rule); padding: 1.2rem 0; }
+  nav ul { list-style: none; padding: 0; margin: .55rem 0 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 9.2rem), 1fr)); gap: .2rem .5rem; }
+  nav li { margin: 0; }
+  nav a { display: flex; align-items: center; min-height: 2.5rem; padding: .3rem .5rem; border-radius: .35rem; color: var(--muted); font-size: .9rem; text-decoration: none; line-height: 1.25; }
+  nav a:hover, nav a[aria-current="location"] { color: var(--accent); background: var(--panel); }
+  main { min-width: 0; }
+  section { scroll-margin-top: 1.25rem; padding-block: clamp(2rem, 5vw, 4rem); border-bottom: 1px solid var(--rule); }
+  h2 { font-size: clamp(2rem, 3.9vw, 3.4rem); line-height: 1.04; margin: .35rem 0 1rem; }
+  h3 { font-size: 1.23rem; margin: 1.55rem 0 .6rem; }
+  section > p, section > ul, section > ol { max-width: 72ch; }
+  .lede { font-size: 1.12rem; color: var(--muted); }
+  .note, .figure, .card, details { background: var(--paper); border: 1px solid var(--rule); border-radius: .65rem; }
+  .note { padding: 1rem 1.15rem; margin-block: 1.25rem; border-inline-start: .25rem solid var(--accent); }
+  .figure { margin-block: 1.35rem; padding: clamp(.9rem, 2.4vw, 1.45rem); }
+  figcaption strong { display: block; }
+  figcaption p, .card p, .flow span, .map-list p, .sources { color: var(--muted); }
+  figcaption p, .card p, .map-list p { margin-top: .2rem; }
+  .system-map { margin-top: 1rem; display: grid; gap: .8rem; }
+  .system-map div { padding: .75rem; border: 1px solid var(--rule); border-radius: .4rem; background: var(--panel); }
+  .system-map dt { font-weight: 700; line-height: 1.3; }
+  .system-map dd { margin: .25rem 0 0; color: var(--muted); font-size: .9rem; line-height: 1.45; }
+  .system-map .owner { border-color: var(--accent); }
+  .flow { list-style: none; margin: 1rem 0 0; padding: 0; display: grid; gap: .8rem; counter-reset: step; }
+  .flow li { counter-increment: step; position: relative; display: grid; grid-template-columns: 2rem 1fr; gap: .15rem .65rem; padding: .7rem; margin: 0; border: 1px solid var(--rule); border-radius: .4rem; background: var(--panel); line-height: 1.43; }
+  .flow li::before { content: counter(step, decimal-leading-zero); color: var(--accent); font: 700 .8rem/1.8 var(--mono); grid-row: span 2; }
+  .flow li + li::after { content: ""; position: absolute; width: 1px; height: .85rem; background: var(--accent); top: -.85rem; left: 1.65rem; }
+  .flow span { font-size: .92rem; }
+  .cards { display: grid; gap: .8rem; margin-block: 1.1rem; }
+  .card { padding: 1rem; }
+  .card h3:first-child { font-size: 1rem; }
+  .tag { color: var(--accent); font-size: .81rem; font-weight: 700; }
+  .card h3 { margin: .25rem 0 .4rem; }
+  .matrix { margin: 1.15rem 0; border: 1px solid var(--rule); border-radius: .55rem; background: var(--paper); overflow: hidden; }
+  .matrix div { display: grid; gap: .2rem .9rem; padding: .7rem .9rem; }
+  .matrix div + div { border-top: 1px solid var(--rule); }
+  .matrix dt { font-weight: 700; }
+  .matrix dd { margin: 0; color: var(--muted); }
+  .sources { font-size: .88rem; margin-block: .85rem 0; }
+  .sources a { display: inline-block; margin-right: .8rem; }
+  details { margin-block: .65rem; }
+  summary { font-weight: 700; cursor: pointer; padding: .75rem 1rem; min-height: 2.75rem; }
+  details[open] summary { border-bottom: 1px solid var(--rule); }
+  .detail { padding: .85rem 1rem 1rem; }
+  .map-list { list-style: none; margin: 0; padding: 0; }
+  .map-list li { padding-block: .65rem; margin: 0; }
+  .map-list li + li { border-top: 1px solid var(--rule); }
+  .map-list li:first-child { padding-top: 0; }
+  .map-list li:last-child { padding-bottom: 0; }
+  footer { padding: 1.5rem 0 2.25rem; color: var(--muted); font-size: .9rem; }
+  @media (min-width: 36rem) {
+    .wrap { width: min(100% - 3rem, 76rem); }
+    .layers li { grid-template-columns: 6.2rem 1fr; }
+    .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .matrix div { grid-template-columns: minmax(0, 1fr) minmax(0, 2.2fr); }
+    .system-map { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .system-map .client, .system-map .owner { grid-column: 1 / -1; }
+  }
+  @media (min-width: 58rem) {
+    .hero-grid { grid-template-columns: 1.23fr 1fr; gap: 3rem; }
+    .layout { grid-template-columns: 13rem minmax(0, 1fr); gap: clamp(2rem, 4vw, 4rem); }
+    nav { align-self: start; border: 0; padding-top: 3rem; }
+    nav ul { grid-template-columns: 1fr; }
+  }
+  @media (min-width: 58rem) and (min-height: 41rem) {
+    nav { position: sticky; top: 1rem; }
+  }
+  @media print {
+    :root { color-scheme: light; --page: white; --paper: white; --panel: #f1f5f3; --ink: #102823; --muted: #435b54; --accent: #006557; --rule: #b5ccc4; --hero: white; --hero-ink: #102823; --hero-muted: #435b54; --hero-line: #b5ccc4; --glow: #006557; }
+    .hero { background-image: none; }
+    .wrap { width: 100%; }
+    .hero-grid, .layout { display: block; }
+    .hero-grid { padding-block: 1.5rem; }
+    .hero-map { margin-top: 1rem; }
+    nav, .skip { display: none; }
+    .figure, .card, .note, .matrix div { break-inside: avoid; }
+    section { padding-block: 1rem; }
+    h2, h3, summary { break-after: avoid; }
+    details:not([open]) > .detail { display: block; content-visibility: visible; }
+  }
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to the guide</a>
+<header class="hero" id="top">
+  <div class="wrap">
+    <div class="mast"><span class="mark" aria-hidden="true"></span><strong>Regional Objects</strong><a href="../README.md">Repository README ↗</a></div>
+    <div class="hero-grid">
+      <div class="hero-copy">
+        <p class="eyebrow">Architecture guide · December 2026</p>
+        <h1>A durable computer for each agent.</h1>
+        <p class="deck">Run a project's tests, fix a file, and come back tomorrow to the same work. Regional Objects keeps the files and decisions that matter, then starts a fresh Linux guest when there is another command to run.</p>
+      </div>
+      <figure class="hero-map">
+        <figcaption class="eyebrow">From request to recovery</figcaption>
+        <ol class="layers">
+          <li><strong>Client</strong><span>Submits a command over HTTP or MCP and keeps its event ID.</span></li>
+          <li><strong>Owner</strong><span>Publishes an ordered SQLite turn and its receipt.</span></li>
+          <li><strong>Worker</strong><span>Claims authorized work and starts a disposable guest when needed.</span></li>
+          <li><strong>Storage</strong><span>Preserves published turns and the files their roots reference.</span></li>
+        </ol>
+      </figure>
+    </div>
+  </div>
+</header>
+
+<div class="wrap layout">
+<nav aria-label="Guide contents">
+  <p class="eyebrow">Contents</p>
+  <ul>
+    <li><a href="#purpose">What we’re building</a></li>
+    <li><a href="#system">System architecture</a></li>
+    <li><a href="#turns">Turns, receipts and alarms</a></li>
+    <li><a href="#storage">Storage and replication</a></li>
+    <li><a href="#agent">Agent and worker</a></li>
+    <li><a href="#guest">The Linux guest</a></li>
+    <li><a href="#workspace">Workspace and artifacts</a></li>
+    <li><a href="#recovery">Failure and recovery</a></li>
+    <li><a href="#operations">Deploy and verify</a></li>
+    <li><a href="#code">Codebase map</a></li>
+    <li><a href="#roadmap">Status and goals</a></li>
+    <li><a href="#try">Try it locally</a></li>
+  </ul>
+</nav>
+
+<main id="main" tabindex="-1">
+<section id="purpose">
+  <p class="eyebrow">Purpose</p>
+  <h2>Come back to the same work</h2>
+  <p class="lede">An agent can make changes, wait days for approval, then run another test on a replacement worker using the exact files it committed.</p>
+  <p>A process holds live memory and can disappear when a machine restarts. Keeping a virtual machine (VM) running for each waiting project also consumes resources. Regional Objects saves the run, tool history and workspace separately from the process. The project can wait in storage, and a worker starts compute for the next command.</p>
+  <div class="cards">
+    <article class="card"><h3>Regional Object</h3><p>A named unit of state with its own SQLite database, a database stored as a file. <code>agent/acme/review</code> identifies the <code>review</code> agent in the <code>acme</code> tenant. Commands advance this object in order. Independent objects can progress concurrently.</p></article>
+    <article class="card"><h3>Agent</h3><p>A built-in object type that keeps runs, approvals, a transcript, tool calls and workspace state. A model can choose tools, or an external client can supply the tools directly.</p></article>
+    <article class="card"><h3>Durable</h3><p>A committed result can be recovered after a process restart. The configured storage backend determines what happens when a disk, host or region is lost.</p></article>
+    <article class="card"><h3>Regional</h3><p>Each installation serves a home region. The design gives the owner and its durable state a regional boundary. Cross-region routing and live failover remain extensions.</p></article>
+  </div>
+  <p class="note"><strong>The recovery boundary is a completed command.</strong> Published files, decisions and receipts survive. Each shell starts with fresh processes, memory, environment, scratch space and working directory.</p>
+  <p class="sources"><a href="durable-agent-computer.md">Accepted computer architecture</a><a href="architecture.md">Regional runtime design</a></p>
+</section>
+
+<section id="system">
+  <p class="eyebrow">System architecture</p>
+  <h2>One owner decides. A worker executes.</h2>
+  <p class="lede">The owner controls what the rest of the system can see. A companion worker runs slow operations outside the owner’s SQLite transaction.</p>
+  <figure class="figure">
+    <figcaption><strong>Processes and storage boundaries</strong><p>The server can publish a turn without running a guest. Worker completions come back through the owner.</p></figcaption>
+    <dl class="system-map">
+      <div class="client"><dt>HTTP client or MCP bridge ↓</dt><dd>Submit events and read published receipts, runs and files.</dd></div>
+      <div class="owner"><dt>HTTP server + object runtime</dt><dd>Authenticate requests, run handlers, schedule alarms and control publication.</dd></div>
+      <div><dt>Owner ↔ object authority</dt><dd>SQLite snapshots, S3 snapshots or a replicated page log. Stores the object state and workspace root pointers.</dd></div>
+      <div><dt>Owner ↔ companion worker</dt><dd>Discover work, publish claims and send results back to the owner.</dd></div>
+      <div><dt>Server and worker ↔ artifact store</dt><dd>Read and stage file bytes here. Only the owner advances the visible root.</dd></div>
+      <div><dt>Worker ↔ execution</dt><dd>A disposable offline guest or an explicitly granted model, GitHub or Daytona adapter.</dd></div>
+    </dl>
+  </figure>
+  <figure class="figure">
+    <figcaption><strong>How a request moves through the system</strong><p>An offline test uses all five stages. A pure approval or a normal state update can finish after the owner publishes its turn.</p></figcaption>
+    <ol class="flow">
+      <li><strong>Client → HTTP ingress</strong><span>A human, service or MCP bridge submits a command. The server derives the tenant from its bearer credential and checks object and method access.</span></li>
+      <li><strong>Ingress → runtime → authority</strong><span>The runtime selects the named object's handler, updates its state, and publishes the head and receipt through the configured backend.</span></li>
+      <li><strong>Published wake hint → companion worker</strong><span>The scheduler discovers ready work from small metadata records. The worker requests a claim through the owner’s internal API in remote mode.</span></li>
+      <li><strong>Worker → effect adapter or Linux guest</strong><span>A fresh claim lets the worker call a model or provider, execute a native tool, or launch a bounded guest with private workspace access.</span></li>
+      <li><strong>Completion → runtime → client</strong><span>The owner validates the result against the active call and publishes it. The client inspects the run or looks up a receipt after reconnecting.</span></li>
+    </ol>
+  </figure>
+  <dl class="matrix">
+    <div><dt>Tenant surface</dt><dd><code>/v1</code> submits eligible events, reads committed state and history, and can expose workspace operations to an explicitly enabled client.</dd></div>
+    <div><dt>Worker surface</dt><dd><code>/internal/v1</code> uses a separate credential for discovery, inspect, limits, claims and completions. The worker credential spans tenants, so its grants and placement matter.</dd></div>
+    <div><dt>Operator surface</dt><dd><code>/operator/v1</code> uses a separate tenant-scoped operator identity for evidence and audited reconciliation. Evidence reads inspect published state.</dd></div>
+    <div><dt>MCP bridge</dt><dd>A Node process receives Model Context Protocol (MCP) requests over standard input and output, translates them to HTTP, and polls the run. Its configured credential and agent determine what the external client can do.</dd></div>
+  </dl>
+  <p class="sources"><a href="../crates/server/README.md">HTTP contracts and routing</a><a href="../integrations/mcp/README.md">External agents and MCP</a></p>
+</section>
+
+<section id="turns">
+  <p class="eyebrow">Runtime</p>
+  <h2>What counts as done</h2>
+  <p>A <strong>turn</strong> is one bounded SQLite transaction against an object. A Rust <strong>handler</strong> defines the object’s logic. It may update state and schedule an alarm or record work for a worker. Ingress and inspection use the same committed object history.</p>
+  <figure class="figure">
+    <figcaption><strong>An event becomes a durable receipt</strong></figcaption>
+    <ol class="flow">
+      <li><strong>Identify the command</strong><span>The caller supplies a stable event ID. A retained ID with the same command returns its existing receipt. The same ID with different content conflicts.</span></li>
+      <li><strong>Prepare locally</strong><span>The owner runs the handler against SQLite. The transaction records the turn’s state, receipt and wake information. On handler rejection its changes roll back and a rejected receipt can still publish.</span></li>
+      <li><strong>Publish under the current epoch</strong><span>An epoch is an increasing ownership number. Publication checks ownership and continuity from the prior head, the latest committed version.</span></li>
+      <li><strong>Return the receipt</strong><span>The authority’s publication is the acknowledgment boundary. If the response disappears, receipt lookup or replay with the same event ID can settle it.</span></li>
+    </ol>
+  </figure>
+  <h3>Alarms wake objects with no open connection</h3>
+  <p>Handlers store due times, and the authority exposes a wake hint carrying the next due time and whether a worker is needed. A scheduler can rediscover them from durable metadata. The built-in approval object can schedule an expiration and accept a decision before it fires. Which transition wins depends on the committed order. The scheduled-job example shows how to register a custom handler and keep alarm-only commands out of public ingress.</p>
+  <p class="note">The runtime’s default retention is the latest <strong>4,096 event receipts per object</strong>. A repeated event ID may execute again once its old receipt has aged out. Agent run status and workspace versions have their own retention rules.</p>
+  <p class="sources"><a href="../crates/runtime/README.md">Runtime and handler SDK</a><a href="../examples/scheduled-job/README.md">Scheduled-job example</a></p>
+</section>
+
+<section id="storage">
+  <p class="eyebrow">Storage architecture</p>
+  <h2>Three ways to publish object state</h2>
+  <p>Each backend publishes the same logical object turns. All three use SQLite for the object’s working database. They differ in how the published version survives a restart.</p>
+  <dl class="matrix">
+    <div><dt>Local SQLite authority</dt><dd>The default. One persistent SQLite authority stores the object images, heads, epochs and wake hints. Simple to run on a single machine. Host or volume loss requires recovery from a preserved backup.</dd></div>
+    <div><dt>S3-compatible snapshot authority</dt><dd>Upload the checksummed database image, then conditionally replace a sharded head record holding its reference, epoch and wake metadata. An uploaded image is visible to callers once the head points to it.</dd></div>
+    <div><dt>Replicated page log</dt><dd>Keep hot databases open and publish only changed pages to a fixed set of replicas. A group succeeds once a majority durably records it. The epoch source is configured separately and can use SQLite or S3.</dd></div>
+  </dl>
+  <figure class="figure">
+    <figcaption><strong>Replicated-log write and read paths</strong><p>With three distinct replicas, two durable acknowledgments form a quorum. This describes replica loss with the required surviving infrastructure.</p></figcaption>
+    <ol class="flow">
+      <li><strong>Runtime SQLite → write-ahead log</strong><span>The hot owner stages the turn locally. SQLite’s write-ahead log (WAL) supplies changed pages and the new database size.</span></li>
+      <li><strong>Per-object queue → hash-chained entries</strong><span>The owner batches staged turns. Each entry identifies its epoch and sequence and extends a hash chain so replicas can verify a common prefix.</span></li>
+      <li><strong>Owner → replicas → acknowledgment</strong><span>Replica servers persist entries before replying and can group local commits. The owner acknowledges after quorum. Consistent reads drain staged turns and confirm ownership with a quorum read barrier.</span></li>
+      <li><strong>Compacted base + verified tail → replacement owner</strong><span>Replicas fold confirmed prefixes into a base image. Takeover seals a majority at a new epoch, verifies a recovered prefix and commits a new-epoch marker before serving new turns.</span></li>
+    </ol>
+  </figure>
+  <p>Whole-file publication favors a smaller deployment and a simple recovery model. The page log reduces bytes on the hot write path and adds replica membership, epoch storage, catch-up and compaction to operate. A lost quorum interrupts publication. The workspace file bytes have their own backend, described below.</p>
+  <p class="sources"><a href="../crates/regional-store/README.md">Conditional head store</a><a href="../crates/log/README.md">Log protocol</a><a href="../crates/replica/README.md">Replica service</a><a href="v1-vs-v2-architecture.html">Earlier architecture comparison</a></p>
+</section>
+
+<section id="agent">
+  <p class="eyebrow">Agent architecture</p>
+  <h2>Runs, calls and permissions</h2>
+  <p>A run is an ordered sequence of calls inside a named agent. The agent allows one active run at a time. A call ID combines its run ID and ordinal, for example <code>review:2</code>. The ledger records each call, its status and the evidence available to recover it.</p>
+  <div class="cards">
+    <article class="card"><p class="tag">Model-driven</p><h3>The worker asks a model</h3><p><code>start</code> queues a model call. The driver reads the committed transcript and invokes the configured provider after claiming. Its accepted response can add native tools, a shell call, an approval or a final reply.</p></article>
+    <article class="card"><p class="tag">Externally driven</p><h3>The client chooses tools</h3><p>A client with external-tool access submits <code>run_tools</code> directly or uses MCP. It supplies the tool intents and reads their results. The service can run in external mode without a model account.</p></article>
+  </div>
+  <figure class="figure">
+    <figcaption><strong>How the call ledger advances</strong></figcaption>
+    <ol class="flow">
+      <li><strong>Pending</strong><span>A published intent makes the first eligible call discoverable. Later calls wait behind it.</span></li>
+      <li><strong>Started</strong><span>The driver checks capabilities and publishes a claim. Only the fresh claim authorizes external dispatch. A replay can include the original successful claim body and still be ineligible.</span></li>
+      <li><strong>Completed, awaiting approval, cancelled or unknown</strong><span>A completion records the eligible result. A human approval parks the run without an executing guest. Cancellation prevents later eligible work and can terminate a supervised offline guest. An uncertain provider outcome blocks later work until resolved.</span></li>
+    </ol>
+  </figure>
+  <dl class="matrix">
+    <div><dt>Host file tools</dt><dd>The agent reads and updates logical project paths in its durable workspace. Inline file edits can complete inside the same turn.</dd></div>
+    <div><dt>Offline shell</dt><dd>Unkernel runs a command with private writes. A successful eligible publication commits both the patch and the result.</dd></div>
+    <div><dt>Model providers</dt><dd>Use a scripted model for local drills or an enabled OpenAI-compatible HTTP provider with tenant-specific limits. A lost provider response can still incur cost.</dd></div>
+    <div><dt>Native GitHub</dt><dd>A worker-owned repository grant permits file reads, check inspection, run-branch changes, and PR operations. PR recovery can look up an existing PR by the saved branch and repository.</dd></div>
+    <div><dt>Daytona</dt><dd>An optional remote adapter records sandbox and execution identity for reconciliation. It receives a bounded workspace input and returns bounded logs and status. Remote file edits are ephemeral.</dd></div>
+  </dl>
+  <p class="sources"><a href="../crates/agent/README.md">Agent state and commands</a><a href="../crates/driver/README.md">Driver interface</a><a href="../crates/worker/README.md">Worker configuration and adapters</a></p>
+</section>
+
+<section id="guest">
+  <p class="eyebrow">Execution architecture</p>
+  <h2>Linux for one command</h2>
+  <p>Unkernel supplies a Linux environment inside WebAssembly. The worker launches a disposable host process and sends it a bounded request. A Node SDK host supports inline files. The embedded Rust/V8 host also supports mounted trees and pinned toolchain images. BusyBox supplies the small shell profile. The optional Node image runs Node inside Linux; the separate Node SDK host runs the guest itself.</p>
+  <figure class="figure">
+    <figcaption><strong>Lifecycle of an offline attempt</strong></figcaption>
+    <ol class="flow">
+      <li><strong>Claim pins identity</strong><span>The owner records the call, attempt number, input workspace and image fingerprint, and arms an expiry alarm.</span></li>
+      <li><strong>Child boots → guest mounts <code>/work</code></strong><span>Inline mode passes a bounded file map. Mounted mode uses the worker’s private pipe to serve files and collect changes. The optional Node image can serve verified blocks on demand.</span></li>
+      <li><strong>Run within budgets</strong><span>The supervisor bounds elapsed time, guest memory, output and slots. The child receives a clean environment. The offline guest has no network access. Optional Linux cgroups and seccomp add host-side process controls.</span></li>
+      <li><strong>Stage changed files → submit result</strong><span>The worker validates the output and proposes a patch or new root. A valid nonzero exit can still publish edits. Invalid filesystem or image reads discard the private changes.</span></li>
+      <li><strong>Owner publishes → next command starts fresh</strong><span>The owner rechecks the active run, call, attempt and input version. Published files and output become visible together. The disposable process exits.</span></li>
+    </ol>
+  </figure>
+  <p>Changing the guest binary, image or execution settings can change retry identity. A replacement worker must honor the pinned setup and still hold the appropriate grant. The current guest deadline is 20 seconds, followed by a 30-second supervisor deadline and a 35-second claim lease.</p>
+  <div class="note"><p><strong>Example.</strong> An agent writes a fix to <code>/work/src/parser.js</code> and returns a valid test result. The owner publishes the changed file and result. If the agent then parks for approval, the project needs no running guest. After approval a worker starts a fresh guest from the published root and sees the fixed parser.</p></div>
+  <p class="sources"><a href="../guest-shell/README.md">Runner protocol and limits</a><a href="../qualification/unkernel/embedded/README.md">Embedded host and engines</a><a href="../crates/worker/README.md#linux-guest-isolation">Linux isolation setup</a></p>
+</section>
+
+<section id="workspace">
+  <p class="eyebrow">Workspace architecture</p>
+  <h2>A project is a published tree</h2>
+  <p>Small inline workspaces keep a text file map in the agent database. Mounted workspaces keep a versioned reference in the agent and store file contents separately as immutable artifacts. This makes larger projects, incremental edits, checkpoints and forks practical.</p>
+  <figure class="figure">
+    <figcaption><strong>From the published root to the bytes</strong><p>A digest identifies content. A generation identifies a publication of that content, including a later restore to the same digest.</p></figcaption>
+    <ol class="flow">
+      <li><strong>Agent state → root digest and generation</strong><span>The owner also retains recent roots, named checkpoints and pinned import origin where applicable. The root is the public pointer to the project.</span></li>
+      <li><strong>Root → directory manifests → file entries</strong><span>Directory manifests describe names and child references. Unchanged subtrees can keep their existing IDs. Tenant dependency layers and same-tenant forks can share immutable bytes.</span></li>
+      <li><strong>File → bytes or chunk manifest</strong><span>New files above 256 KiB use immutable chunks. Reads can fetch only the required ranges. A one-byte edit stages its changed chunk and affected manifests while other chunks retain their IDs.</span></li>
+      <li><strong>Artifacts → conditional owner publication</strong><span>First stage verified data in SQLite or the shared S3 workspace backend. Then publish only if the request still matches the run or expected base and generation. Failed or interrupted stages can leave unreachable bytes.</span></li>
+    </ol>
+  </figure>
+  <h3>Workspace API</h3>
+  <p>Authorized clients can list a tree, read file ranges at a pinned head, stream a commit-pinned repository archive, resume file uploads, publish edits, page through a diff, checkpoint, restore and fork within the tenant. A fork shares immutable input data and gets its own subsequent writes. A stale base or conflicting active run returns a conflict.</p>
+  <h3>Artifact backends</h3>
+  <dl class="matrix">
+    <div><dt>Local SQLite</dt><dd>The artifact database is separate from the object authority. A local workspace backup must preserve both, including roots, referenced artifacts and resumable work.</dd></div>
+    <div><dt>Shared S3</dt><dd>Immutable packs store data. Scoped checksummed indexes map digests to ranges. Conditional writes update indexes after pack upload. Separate session metadata tracks pending upload parts.</dd></div>
+  </dl>
+  <p class="note">Object-state replication and artifact replication are separate deployment choices. A replica can recover a root pointer only if the files and manifests that root references are also recoverable.</p>
+  <p class="sources"><a href="workspace-api.md">Workspace HTTP API</a><a href="workspace-s3.md">S3 artifact format and migration</a><a href="../qualification/unkernel/workspace-chunks.md">Measured incremental edit drill</a><a href="../ops/README.md#tree-workspaces">Workspace backup and restore</a></p>
+</section>
+
+<section id="recovery">
+  <p class="eyebrow">Failure architecture</p>
+  <h2>What survives a crash</h2>
+  <dl class="matrix">
+    <div><dt>Client loses the response</dt><dd>Look up the receipt or submit the identical command and event ID within its retention window. A timeout can happen after publication.</dd></div>
+    <div><dt>Owner dies before publication</dt><dd>The local work can be staged again from the authority’s recoverable head. A log takeover can also inherit previously unacknowledged entries. Confirm the exact receipt before interpreting an uncertain write.</dd></div>
+    <div><dt>Worker disappears mid-command</dt><dd>The expiry alarm invalidates the first offline attempt and can requeue it once. A replacement verifies the original input, image and grant. A stale result cannot publish. A second expiry ends the run.</dd></div>
+    <div><dt>Provider result is uncertain</dt><dd>Preserve the logical call and provider identity. Reconcile through provider evidence or an audited operator decision. A blind replay could repeat a charge, mutation or external command.</dd></div>
+    <div><dt>Workspace upload is interrupted</dt><dd>The previous published root stays visible. A surviving upload session can resume. An archive retry restarts its stream and may reuse existing artifacts.</dd></div>
+    <div><dt>Authority or quorum is unavailable</dt><dd>New turns cannot be acknowledged without publication. Use the recovered authority to resolve uncertain outcomes. Regional loss is an operational restore scenario.</dd></div>
+  </dl>
+  <p class="note"><strong>One visible result per offline call.</strong> A recovering worker may repeat the computation. Private changes from expired attempts never become the project's files.</p>
+  <p class="sources"><a href="durable-agent-computer.md#implemented-recovery-protocol">Offline retry and upgrade protocol</a><a href="../crates/server/README.md#operator-recovery-contract">Operator evidence and reconciliation</a><a href="../ops/demo/README.md#offline-guest-recovery">Worker and owner restart drill</a></p>
+</section>
+
+<section id="operations">
+  <p class="eyebrow">Deployment and evidence</p>
+  <h2>Run it, recover it, measure it</h2>
+  <div class="cards">
+    <article class="card"><h3>Local development</h3><p>Run the server and worker over loopback with a SQLite authority and scripted model. Enable a guest and an artifact store to exercise workspace execution.</p></article>
+    <article class="card"><h3>Personal Railway setup</h3><p>One service runs the owner and embedded guest worker on a persistent volume, with authenticated project access. It is configured for trusted personal use and shares service-level CPU and memory.</p></article>
+    <article class="card"><h3>Regional operation</h3><p>Select conditional snapshots or the fixed replica set and shared epoch source. Configure artifact persistence separately, give workers scoped capabilities, and qualify the actual provider and failure domains.</p></article>
+    <article class="card"><h3>Backups and upgrades</h3><p>Local tools can inventory, copy, compact and restore an authority/artifact pair offline. Regional backup tooling covers the snapshot authority. Preserve matching artifact backups separately. Upgrade drills exercise compatibility and recovery.</p></article>
+  </div>
+  <h3>How the repository builds confidence</h3>
+  <ul>
+    <li><strong>Unit and integration tests</strong> exercise handler decisions, retention, HTTP boundaries, replica faults, workspace chunking and guest protocols. Process tests restart binaries and read published state.</li>
+    <li><strong>Operational drills</strong> exercise approval, sandbox, model and agent recovery, repository imports, backup, upgrades, tenant export and deletion, and regional failover.</li>
+    <li><strong>Qualification harnesses</strong> pin workloads and record latency, memory, bytes and outcomes. They cover ingress, end-to-end agents, worker capacity, endurance, log soaks, storage and Unkernel. Result files describe the experiment that produced them.</li>
+  </ul>
+  <p class="sources"><a href="../.github/workflows/rust.yml">CI workflow</a><a href="../ops/railway/README.md">Railway deployment</a><a href="../ops/regional-backup/README.md">Regional backup and restore</a><a href="../qualification/README.md">Qualification entry point</a></p>
+</section>
+
+<section id="code">
+  <p class="eyebrow">Repository anatomy</p>
+  <h2>Find your way through the code</h2>
+  <p class="lede">Start with the entry point for the behavior you care about. Expand a group to follow that behavior into its main modules, adapters and tests.</p>
+  <details open>
+    <summary>HTTP entry point and object engine</summary>
+    <div class="detail"><ul class="map-list">
+      <li><strong><a href="../crates/server/src/main.rs">regional-server</a></strong><p><a href="../crates/server/src/lib.rs">lib.rs</a> builds the HTTP app, public handlers and scheduler. <a href="../crates/server/src/grants.rs">grants.rs</a> controls which objects a tenant can address. <a href="../crates/server/src/internal.rs">internal.rs</a> serves workers. <a href="../crates/server/src/recovery.rs">recovery.rs</a> serves operators. <a href="../crates/server/src/workspace.rs">workspace.rs</a> handles file transfer and version endpoints. <a href="../crates/server/src/backend.rs">backend.rs</a> selects storage.</p></li>
+      <li><strong><a href="../crates/runtime/src/lib.rs">regional-runtime</a></strong><p><a href="../crates/runtime/src/runtime.rs">runtime.rs</a> coordinates sends, reads and ticks. <a href="../crates/runtime/src/store.rs">store.rs</a> handles per-object SQLite state. <a href="../crates/runtime/src/handler.rs">handler.rs</a> defines the handler registry and admission rules. <a href="../crates/runtime/src/approval.rs">approval.rs</a> implements the standalone approval object. <a href="../crates/runtime/src/alarms.rs">alarms.rs</a> and <a href="../crates/runtime/src/hint.rs">hint.rs</a> implement timed delivery and discovery.</p></li>
+      <li><strong>Runtime internals</strong><p><a href="../crates/runtime/src/key.rs">key.rs</a> validates identities. <a href="../crates/runtime/src/error.rs">error.rs</a> maps errors and retryability. <a href="../crates/runtime/src/backend.rs">backend.rs</a> defines storage contracts and snapshot adapters. <a href="../crates/runtime/src/hot.rs">hot.rs</a> stages and groups log-backed turns. <a href="../crates/runtime/src/log_backend.rs">log_backend.rs</a> connects the runtime to the replicated protocol. <a href="../crates/runtime/src/commit_metrics.rs">commit_metrics.rs</a> tracks timing.</p></li>
+    </ul></div>
+  </details>
+  <details>
+    <summary>Authority, replicated log and replica service</summary>
+    <div class="detail"><ul class="map-list">
+      <li><strong><a href="../crates/regional-store/src/lib.rs">regional-store</a></strong><p>Probes conditional-write semantics and implements sharded ownership records, immutable snapshots and wake scans.</p></li>
+      <li><strong><a href="../crates/log/src/lib.rs">regional-log</a></strong><p><a href="../crates/log/src/entry.rs">entry.rs</a> defines entries and their hash chain. <a href="../crates/log/src/replica.rs">replica.rs</a> defines seal, append and install rules. <a href="../crates/log/src/leader.rs">leader.rs</a> handles takeover, catch-up and quorum. <a href="../crates/log/src/dispatch.rs">dispatch.rs</a> sends replica operations. <a href="../crates/log/src/wal.rs">wal.rs</a> captures SQLite changes and <a href="../crates/log/src/pages.rs">pages.rs</a> applies them.</p></li>
+      <li><strong><a href="../crates/replica/src/main.rs">regional-replica</a></strong><p><a href="../crates/replica/src/sqlite.rs">sqlite.rs</a> persists promises, entries and compacted bases. <a href="../crates/replica/src/server.rs">server.rs</a>, <a href="../crates/replica/src/client.rs">client.rs</a> and <a href="../crates/replica/src/wire.rs">wire.rs</a> expose that storage over authenticated HTTP and define its binary messages.</p></li>
+      <li><strong><a href="../src/lib.rs">Root regional-objects crate</a></strong><p>The small early prototype uses <a href="../src/authority.rs">authority.rs</a> and <a href="../src/object.rs">object.rs</a> to model snapshot fencing and receipt recovery. The root <a href="../tests/process_recovery.rs">process test</a> exercises that prototype. The service engine lives in <code>crates/runtime</code>.</p></li>
+    </ul></div>
+  </details>
+  <details>
+    <summary>Agent state, driver, worker and effects</summary>
+    <div class="detail"><ul class="map-list">
+      <li><strong><a href="../crates/agent/src/lib.rs">regional-agent</a></strong><p>The main state machine owns the transcript, calls, approvals, cancellation and logical file operations. <a href="../crates/agent/src/offline.rs">offline.rs</a> implements attempt identity and expiry. <a href="../crates/agent/src/tree.rs">tree.rs</a> implements tree publication and version metadata.</p></li>
+      <li><strong><a href="../crates/driver/src/lib.rs">agent-driver</a></strong><p>Provides the embedding and dispatch interface for claims and results. <a href="../crates/driver/src/http.rs">http.rs</a> adds the optional HTTP model client.</p></li>
+      <li><strong><a href="../crates/worker/src/main.rs">regional-worker</a></strong><p>The executable wires grants, discovery, commands and shutdown together. <a href="../crates/worker/src/runtime.rs">runtime.rs</a> supplies the local and remote runtime connection. <a href="../crates/worker/src/schedule.rs">schedule.rs</a> bounds scheduling. <a href="../crates/worker/src/effects.rs">effects.rs</a> configures providers and runs effect I/O. <a href="../crates/worker/src/github.rs">github.rs</a> connects the native adapter to the ledger and recovery.</p></li>
+      <li><strong>Provider adapters</strong><p><a href="../crates/github/src/lib.rs">regional-github</a> is the GitHub REST adapter for repository and PR actions. <a href="../crates/sandbox/src/lib.rs">regional-sandbox</a> handles the Daytona execution lifecycle, and its <a href="../crates/sandbox/src/workspace.rs">workspace.rs</a> defines the bounded input for remote jobs.</p></li>
+    </ul></div>
+  </details>
+  <details>
+    <summary>Guest hosts, filesystems and client integrations</summary>
+    <div class="detail"><ul class="map-list">
+      <li><strong>Guest supervision in the worker</strong><p><a href="../crates/worker/src/guest.rs">guest.rs</a> supervises and validates the child. <a href="../crates/worker/src/linux.rs">linux.rs</a> handles Linux process policy. <a href="../crates/worker/src/toolchain_image.rs">toolchain_image.rs</a> verifies and serves toolchain images. <a href="../crates/worker/src/tree.rs">tree.rs</a> configures and prepares tree access.</p></li>
+      <li><strong><a href="../crates/workspace/src/lib.rs">regional-workspace</a></strong><p>The library opens and stages private trees. <a href="../crates/workspace/src/file.rs">file.rs</a> manages copy-on-write file parts. <a href="../crates/workspace/src/bridge.rs">bridge.rs</a> serves filesystem requests. <a href="../crates/workspace/src/archive.rs">archive.rs</a> decodes bounded imports. <a href="../crates/workspace/src/store.rs">store.rs</a> provides the artifact store, cache and uploads. <a href="../crates/workspace/src/remote.rs">remote.rs</a> implements S3 indexes and packs, with separate modules for <a href="../crates/workspace/src/remote/transport.rs">transport</a>, <a href="../crates/workspace/src/remote/uploads.rs">upload sessions</a> and <a href="../crates/workspace/src/remote/migration.rs">migration</a>.</p></li>
+      <li><strong><a href="../guest-shell/README.md">guest-shell</a></strong><p>The Node entry point <a href="../guest-shell/src/main.mjs">main.mjs</a> invokes the shared <a href="../guest-shell/src/runner.mjs">runner</a>. The <a href="../guest-shell/src/sdk.mjs">SDK adapter</a> starts Unkernel and the <a href="../guest-shell/src/protocol.mjs">protocol</a> and <a href="../guest-shell/src/limited-fs.mjs">bounded filesystem</a> enforce input and output limits. Unit tests and benchmarks live alongside them.</p></li>
+      <li><strong><a href="../qualification/unkernel/embedded/README.md">Embedded V8 host</a></strong><p>A separate Cargo workspace containing the <a href="../qualification/unkernel/embedded/src/main.rs">Rust process</a>, JavaScript bootstrap and SDK bridge, mounted-tree integration, isolation and toolchain definitions.</p></li>
+      <li><strong><a href="../integrations/mcp/server.mjs">MCP integration</a></strong><p>The stdio adapter exposes agent and workspace tools. Its <a href="../integrations/mcp/smoke.mjs">smoke script</a> and <a href="../integrations/mcp/workspace.test.mjs">workspace tests</a> exercise the client surface.</p></li>
+    </ul></div>
+  </details>
+  <details>
+    <summary>Examples, operations, qualification and design records</summary>
+    <div class="detail"><ul class="map-list">
+      <li><strong><a href="../examples/scheduled-job/README.md">examples/scheduled-job</a></strong><p>A custom Rust object with a public scheduling API and scheduler-only completion, including restart coverage.</p></li>
+      <li><strong><a href="../ops/README.md">ops</a></strong><p><a href="../ops/demo/README.md">Demos and crash recovery</a>, <a href="../ops/railway/README.md">Railway launcher</a>, <a href="../ops/upgrade/README.md">version upgrades</a>, <a href="../ops/tenant-data/README.md">tenant data tools</a>, <a href="../ops/regional-drill/README.md">regional failover</a>, <a href="../ops/agent-recovery/README.md">agent recovery</a>, <a href="../ops/model-drill/README.md">model qualification</a>, and <a href="../ops/sandbox-drill/README.md">sandbox qualification</a>. Local helpers inventory, copy and restore SQLite data. The regional backup package handles the S3 authority.</p></li>
+      <li><strong><a href="../qualification/README.md">qualification</a></strong><p>The HTTP harness and fixtures underpin <a href="../qualification/results/README.md">ingress results</a>, <a href="../qualification/endurance/README.md">endurance</a> and <a href="../qualification/soak/README.md">log soaks</a>. Specialized harnesses cover <a href="../qualification/storage/README.md">storage baselines</a>, <a href="../qualification/v2-commit/README.md">commit path</a>, <a href="../qualification/regional-agent/README.md">agent workloads</a>, <a href="../qualification/density/REPORT.md">density</a>, <a href="../qualification/shell-mix/README.md">shell scheduling</a>, <a href="../qualification/guest-cli/README.md">guest CLI compatibility</a> and <a href="../qualification/unkernel/README.md">Unkernel experiments</a>.</p></li>
+      <li><strong>Design records and CI</strong><p><a href="research.md">Research</a> captures comparisons with other actor and workflow systems. <a href="v2-plan.md">The v2 plan</a> records the log transition. <a href="regressions.md">The regression checklist</a> preserves expected behavior across changes. <a href="beta.md">Beta gates</a> define qualification goals. The <a href="../.github/workflows/rust.yml">CI workflow</a> runs the main automated checks.</p></li>
+    </ul></div>
+  </details>
+</section>
+
+<section id="roadmap">
+  <p class="eyebrow">Project status</p>
+  <h2>What works today and what comes next</h2>
+  <dl class="matrix">
+    <div><dt>Implemented</dt><dd>Named objects, receipts, alarms, agent runs and approvals, offline shell execution with bounded retry, tree workspaces, version operations and the three authority options. Artifact storage supports local SQLite and an optional shared S3 backend.</dd></div>
+    <div><dt>Qualified locally</dt><dd>A pinned offline Node project passed edit, fail, repair and restart tests on SQLite and the replicated log. An incremental edit drill checked output roots and file hashes. A compacted workspace pair recovered on an Ubuntu VM using a fresh disk. The transfer used one physical machine.</dd></div>
+    <div><dt>Next local milestone</dt><dd>The experimental Python profile and qualification harness exercise locked dependencies, a failing test, a repair and a cold restart. Qualification of that profile and workspace recovery on independent hardware are separate milestones. <a href="../qualification/unkernel/durable_python.py">Python qualification harness</a></dd></div>
+    <div><dt>Proposed</dt><dd>Broader toolchains, scoped network capabilities, managed terminal sessions, a computer SDK and conflict-aware merging. Workspace collection has a read-only inventory and an offline compactor. Online deletion still needs a verified publication fence.</dd></div>
+    <div><dt>Deployment gates</dt><dd>Measure isolation, capacity under representative workloads, real storage behavior, noisy neighbors and host-loss recovery on the intended deployment. A local or loopback benchmark supplies evidence for its particular setup.</dd></div>
+  </dl>
+  <p class="sources"><a href="computer-roadmap.md">Current roadmap and milestones</a><a href="../qualification/unkernel/durable-node.md">Offline Node evidence</a><a href="../qualification/unkernel/workspace-recovery.md">Workspace recovery evidence</a><a href="beta.md">Beta gates</a></p>
+</section>
+
+<section id="try">
+  <p class="eyebrow">First run</p>
+  <h2>See a receipt survive a restart</h2>
+  <p>From the repository root with stable Rust and Python 3, run the local smoke demo. It builds the server and worker, uses loopback HTTP and temporary storage, exercises an approval and a scripted file workflow, then restarts both processes and checks receipts. It uses built-in file tools and needs no model account.</p>
+  <pre><code>python3 ops/demo/smoke.py</code></pre>
+  <p>For the next step, try the offline guest recovery drill to watch an interrupted command requeue, or use the MCP guide to connect an external client. The workspace API guide walks through pinned reads, upload and recovery for a tree-backed agent.</p>
+  <p class="sources"><a href="../ops/demo/README.md">Demo and guest recovery</a><a href="../integrations/mcp/README.md">Connect an MCP client</a><a href="workspace-api.md">Use the workspace API</a></p>
+</section>
+</main>
+</div>
+
+<footer class="wrap"><a href="#top">Back to top ↑</a></footer>
+<script>
+  const links = new Map(
+    Array.from(document.querySelectorAll("nav a"), link => [link.hash, link])
+  );
+
+  function markLocation() {
+    for (const [hash, link] of links) {
+      if (hash === window.location.hash) {
+        link.setAttribute("aria-current", "location");
+      } else {
+        link.removeAttribute("aria-current");
+      }
+    }
+  }
+
+  window.addEventListener("hashchange", markLocation);
+  markLocation();
+</script>
+</body>
+</html>

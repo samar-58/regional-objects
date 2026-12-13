@@ -2,6 +2,8 @@
 
 Regional Objects runs named, durable Rust objects. Each object owns a SQLite database, accepts idempotent commands, and can wake on an alarm. The included approval object runs entirely on the host. The [agent object](docs/durable-agent-computer.md) owns its files, transcript, approvals and tool history. A worker runs authorized offline commands in disposable Unkernel guests. An interrupted command can retry once without duplicating committed edits. An idle agent needs no running VM.
 
+Read the [illustrated architecture guide](docs/field-guide.html) for the project’s goals, request flows, recovery model, and a map of the codebase.
+
 ## Try it locally
 
 Install stable Rust and Python 3. Run the scripted demo from the repository root:
