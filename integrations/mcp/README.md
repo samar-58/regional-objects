@@ -38,7 +38,7 @@ REGIONAL_MODEL=external target/debug/regional-worker &
 worker_pid=$!
 ```
 
-Use `kill "$worker_pid" "$server_pid"` to stop this deployment. A remote deployment needs HTTPS at the service boundary. `REGIONAL_MODEL=external` serves tools without making model calls. The same guest executor can serve the built-in model loop in scripted or HTTP model mode. Each tenant can have one configured `exec` backend. Choose Unkernel for durable workspace edits or Daytona for the existing remote command contract.
+Use `kill "$worker_pid" "$server_pid"` to stop this deployment. A remote deployment needs HTTPS at the service boundary. `REGIONAL_MODEL=external` serves tools without making model calls. The same offline guest executor serves the built-in model loop with the optional `scripted-model` or `http-model` feature.
 
 ### MCP client configuration
 
@@ -98,7 +98,7 @@ The optional [Claude Code guest qualification](../../qualification/guest-cli/REA
 
 ## GitHub from an external agent
 
-Grant the named object a repository in the [worker configuration](../../crates/worker/README.md#native-github-tools). With `REGIONAL_MODEL=external` the client can submit the following arguments to `regional_run` and poll `regional_status` for the same run ID. GitHub credentials stay on the worker. This batch creates a real branch, commit and pull request when connected to GitHub.
+Build `regional-worker` with `--features github`. Grant the named object a repository in the [worker configuration](../../crates/worker/README.md#native-github-tools). With `REGIONAL_MODEL=external` the client can submit the following arguments to `regional_run` and poll `regional_status` for the same run ID. GitHub credentials stay on the worker. This batch creates a real branch, commit and pull request when connected to GitHub.
 
 ```json
 {"run_id":"docs-change-1","tools":[{"op":"github_create_branch"},{"op":"github_write_file","path":"docs/agent-note.md","content":"Updated by the agent.\n","message":"Add agent note"},{"op":"github_open_pr","title":"Add agent note","body":"A small documentation update."}]}

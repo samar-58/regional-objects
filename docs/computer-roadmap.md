@@ -4,7 +4,7 @@
 
 **Start here.** Give a named Regional Object a durable Linux workspace where an agent can run a project's tests, repair a failure, fork a working copy and recover on another worker. An idle project should require no running guest.
 
-**Ferry verification runs only on Regional Objects.** Do not integrate E2B or any other external sandbox provider, even as an optional fallback. Keep project execution inside the runtime's isolated workers. If a check needs an unavailable toolchain, dependency or browser, report it as unsupported. Never count a skipped check as a pass.
+**Ferry verification runs only on Regional Objects.** Keep project execution inside the runtime's isolated workers. If a check needs an unavailable toolchain, dependency or browser, report it as unsupported. Never count a skipped check as a pass.
 
 - Milestones 1 and 2 cover the [offline Node drill](../qualification/unkernel/durable-node.md) and [verified image measurements](../qualification/unkernel/node-startup.md).
 - Milestone 3 covers [incremental edits](../qualification/unkernel/workspace-chunks.md), [recovery on a fresh Linux VM](../qualification/unkernel/workspace-recovery.md) and [storage inventory](../qualification/unkernel/workspace-gc.md). Keep live deletion disabled. Independent physical host recovery remains open.
@@ -28,7 +28,7 @@ Keep guest execution outside the owner transaction. A child can be killed indepe
 
 | Area | Implemented | Limits and next questions |
 | --- | --- | --- |
-| Execution | Offline shell, cancellation, bounded retry, embedded V8 and Node hosts. Optional remote execution has separate grants. | One disposable guest per command. No general developer image, long-lived terminal or guest internet access on the offline path. |
+| Execution | Offline shell, cancellation, bounded retry, embedded V8 and Node hosts. | One disposable guest per command. No general developer image, long-lived terminal or guest internet access on the offline path. |
 | Placement | Optional tenant routes and exact agent overrides select a pool before scheduling. A retry keeps its original execution fingerprint. | A missing pool or incompatible worker can leave a call pending indefinitely. Queue positions live within one worker process. |
 | Files | Immutable directory manifests, private writes, tenant dependency layers, verified cache, 256 KiB chunks for large files. | Mounted and HTTP reads fetch intersecting chunks. Legacy single blobs load as a unit. The 8 MiB file limit and 64 MiB resident file budget are distinct. |
 | Versions | [Workspace API](workspace-api.md) supports pinned imports, resumable uploads, atomic writes, paged diffs, named checkpoints, restore and same-tenant forks. | Forking walks reachable hashes. No automatic three-way merge. Restore advances the generation, even when a digest repeats. |
@@ -163,7 +163,7 @@ npm ci --ignore-scripts --prefix guest-shell
 cargo build --release --locked --manifest-path qualification/unkernel/embedded/Cargo.toml
 guest="$PWD/qualification/unkernel/embedded/target/release/regional-embedded-guest"
 REGIONAL_TEST_GUEST_BIN="$guest" npm test --prefix guest-shell
-cargo build --locked -p regional-server -p regional-worker -p regional-replica
+cargo build --locked -p regional-server -p regional-worker -p regional-replica --features regional-worker/scripted-model
 python3 -B ops/demo/workspace.py
 python3 -B ops/demo/guest_recovery.py --tree --embedded-v8 "$guest"
 python3 -B ops/demo/guest_recovery.py --tree --embedded-v8 "$guest" --backend log

@@ -35,7 +35,7 @@ The Node entry point requires Node 24.6 or later. `--timeout-ms` sets the intern
   - Exit code **3**: the run failed. The codes are `file_limit`, `path`, `encoding`, `unsupported_entry`, `output_limit`, `timeout` and `guest_failure`.
   - No partial file map is ever returned.
 
-**Paths.** Paths follow the regional-agent grammar in `crates/agent/src/lib.rs`: at most 240 bytes, made of `/`-separated segments. Each segment has 1 to 64 characters from `[A-Za-z0-9._-]` and is not `.` or `..`. As in `crates/sandbox`, a key cannot also be another key's directory. Input and output paths are both checked.
+**Paths.** Paths follow the regional-agent grammar in `crates/agent/src/lib.rs`: at most 240 bytes, made of `/`-separated segments. Each segment has 1 to 64 characters from `[A-Za-z0-9._-]` and is not `.` or `..`. A key cannot also be another key's directory. Input and output paths are both checked.
 
 **Limits.** At most 64 files, and at most 4096 bytes of valid UTF-8 per file. A UTF-8 BOM is kept as content. Both inputs and the final state are checked.
 

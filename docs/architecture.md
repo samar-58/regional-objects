@@ -6,7 +6,7 @@ An installation serves one home region. The deployed key is `<kind>/<tenant>/<na
 
 The local authority stores the full published database image in SQLite. The regional backend uploads a SHA-256-addressed image and then conditionally publishes its head, owner epoch and wake hint in the shared bucket. A worker may cache or evict its local copy. The [replicated log](../crates/runtime/README.md) publishes changed SQLite pages through a fenced owner. Automatic geographic routing and direct cross-object sends remain design extensions. The current handler and client contracts are documented in the [runtime guide](../crates/runtime/README.md) and [HTTP API](../crates/server/README.md).
 
-The agent worker claims a persisted effect before contacting a provider. A call with an uncertain outcome can park until reconciliation. The Daytona adapter records an exit code and bounded text. The offline Unkernel guest can also commit workspace edits with the command result. The [durable agent architecture](durable-agent-computer.md) defines automatic recovery for interrupted offline commands and the next milestone for repository-sized workspaces.
+The agent worker claims a persisted effect before contacting a provider. A call with an uncertain outcome can park until reconciliation. Commands run in an offline Unkernel guest. Workspace edits commit with the command result. The [durable agent architecture](durable-agent-computer.md) defines automatic recovery for interrupted offline commands and the next milestone for repository-sized workspaces.
 
 ## Product and deployment boundary
 
@@ -48,9 +48,9 @@ Each effect ID derives from object key, committed turn and ordinal. Claim and re
 | Regional authority becomes unreachable | Pause publishing and reconcile uncertain commits against the recovered authority. |
 | Region is lost | Mark the namespace unavailable. Restore through a manual drill with old writers and dispatchers fenced. Reconcile external effects since the recovery point before enabling dispatch. |
 
-Model calls can cost money twice and generate different answers. Persist the accepted model response before selecting any tool. Sandbox execution follows the same protocol. Use a scripted provider first and qualify Daytona as the first real adapter. Record its sandbox, session and command IDs. A provider-generated command ID in a lost response leaves uncertainty unless the adapter can find the command by a previously recorded identity. Test this boundary before advertising automatic recovery.
+Model calls can cost money twice and generate different answers. Persist the accepted model response before selecting any tool. An offline guest can retry a command under its original pinned profile and input manifest. The owner fences late results by attempt.
 
-Only the executor receives scoped sandbox credentials. Cap CPU, memory, egress, wall time and output independently of model instructions. An agent can operate for its entire lifetime without this executor. A session may reuse a warm workspace. Publish an immutable output manifest before reporting durable file changes, using a compare-and-swap against the input manifest. Treat a stale result as a conflict and make both manifests inspectable.
+The worker selects a deployment-owned guest profile and verifies the tenant grant before execution. Cap CPU, memory, egress, wall time and output independently of model instructions. An agent can operate for its entire lifetime without this executor. Publish an immutable output manifest before reporting durable file changes, using a compare-and-swap against the input manifest. Treat a stale result as a conflict and make both manifests inspectable.
 
 ## Storage decision and qualification
 

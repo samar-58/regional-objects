@@ -63,9 +63,9 @@ The supervisor owns cancellation, the execution deadline and the durable claim. 
 | --- | --- |
 | Inline file edit | Apply the edit and complete the call in the same SQLite turn. Recover its receipt. |
 | Offline command with private writes | Discard an unpublished attempt. Permit a bounded retry from the same input after fencing the old attempt. |
-| Model call, GitHub mutation, remote execution or any command with external effects | Recover by provider evidence or a verified idempotency contract. Preserve uncertain outcomes for reconciliation. |
+| Model call, GitHub mutation or any operation with external effects | Recover by provider evidence or a verified idempotency contract. Preserve uncertain outcomes for reconciliation. |
 
-Keep GitHub and model calls in their existing adapters. For the first repository workload, import a pinned source tree and a verified dependency bundle through the trusted host. Run tests offline. Giving a command unrestricted network access would invalidate the retry rule. Daytona stays available for existing grants. The new path must work with zero Daytona credentials.
+Keep GitHub and model calls in their existing adapters. For the first repository workload, import a pinned source tree and a verified dependency bundle through the trusted host. Run tests offline. Giving a command unrestricted network access would invalidate the retry rule.
 
 ## Implemented recovery protocol
 

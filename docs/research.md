@@ -12,7 +12,7 @@
 
 **Unkernel is a likely match for the spoken product name.** The previous project explicitly uses it. Its Linux-to-WebAssembly work answers how a shell can run in a constrained environment. This beta can test the more basic economic premise before choosing a guest technology. The identification is tentative. [Unkernel](https://github.com/pithings/unkernel)
 
-**Provider persistence and command deduplication are separate capabilities.** E2B documents pause/resume including memory and filesystem. Daytona documents sessions and command lookup. Neither fact establishes that resubmitting a command after a lost initial response is safe. Qualify that failure independently. [E2B sandbox persistence](https://docs.e2b.dev/sandbox/persistence) · [Daytona process and code execution](https://www.daytona.io/docs/en/process-code-execution/)
+**Persistence and command deduplication are separate capabilities.** A persistent filesystem alone cannot establish whether resubmitting a command after a lost response is safe. [Offline recovery](durable-agent-computer.md) relies on isolated execution and fenced publication.
 
 **Postgres has primitives suited to a durable mailbox.** Use SKIP LOCKED to distribute claims on ready objects. Within an object, assign order under the object lock. Skipping a locked earlier message to execute a later one would break ordering. [PostgreSQL locking clause](https://www.postgresql.org/docs/current/sql-select.html#SQL-FOR-UPDATE-SHARE)
 

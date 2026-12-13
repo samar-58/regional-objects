@@ -37,7 +37,7 @@ Run from the repository root on macOS or Linux with Node 24.6 or later, Python 3
 
 ```sh
 npm ci --prefix guest-shell
-cargo build --locked -p regional-server -p regional-worker -p regional-replica
+cargo build --locked -p regional-server -p regional-worker -p regional-replica --features regional-worker/scripted-model
 python3 -B ops/demo/guest_recovery.py
 python3 -B ops/demo/guest_recovery.py --backend log
 ```

@@ -904,10 +904,10 @@
           <span class="comp-name">Runtime &amp; Store</span>
           <span class="badge b-shared">Shared Core</span>
         </div>
-        <div class="comp-path">crates/runtime/src/{runtime,store,handler,approval}.rs</div>
+        <div class="comp-path">crates/runtime/src/{runtime,store,handler}.rs, crates/approval/src/lib.rs</div>
         <p>Executes deterministic synchronous object turns inside bounded SQLite transactions. Guarantees at-most-once event admission (idempotent receipts retained up to 4,096 events/object), cursor-based history, and durable alarm generations.</p>
         <ul>
-          <li><code>store.rs</code> &amp; <code>approval.rs</code>: fixed SQL queries now use <code>prepare_cached</code> (helps v2's persistent connections; v1 drops connections each turn so stays unchanged).</li>
+          <li><code>store.rs</code> &amp; <code>regional-approval</code>: fixed SQL queries now use <code>prepare_cached</code> (helps v2's persistent connections; v1 drops connections each turn so stays unchanged).</li>
           <li><code>Runtime::landed()</code>: reconciles uncertain/ambiguous commits by checking committed receipt history.</li>
         </ul>
         <div class="comp-foot"><strong>v1 → v2 change:</strong> Delegates to <code>HotRuntime</code> when <code>Backend::deltas()</code> is present; keeps v1 cold path completely intact.</div>
@@ -1096,13 +1096,13 @@
 
       <div class="comp" data-cat="agent">
         <div class="comp-top">
-          <span class="comp-name">regional-sandbox &amp; regional-github</span>
+          <span class="comp-name">Guest execution &amp; optional GitHub tools</span>
           <span class="badge b-agent">Isolated Side Effects</span>
         </div>
-        <div class="comp-path">crates/sandbox/src/{lib,workspace}.rs, crates/github/src/lib.rs</div>
-        <p>Capability-scoped execution adapters for external side effects triggered by agents.</p>
+        <div class="comp-path">crates/worker/src/guest.rs, crates/github/src/lib.rs</div>
+        <p>The worker checks the deployment grant for each operation.</p>
         <ul>
-          <li><code>regional-sandbox</code>: runs bounded workspace commands with CPU/memory/egress/output caps and immutable manifest CAS so stale workspace outputs fail cleanly as conflicts.</li>
+          <li>The offline guest runs bounded workspace commands. A manifest check fences stale outputs.</li>
           <li><code>regional-github</code>: enforces capability &amp; persisted budget checks before PR/repo actions and redacts provider results for operator evidence.</li>
         </ul>
         <div class="comp-foot"><strong>Invariant:</strong> Never executes an unpersisted intent; stale claims are fenced before dispatch.</div>

@@ -256,7 +256,7 @@
 <figcaption>The sandbox exists only while the command runs. File edits and the result are saved together, or not at all.</figcaption>
 </figure>
 
-<p>Your code for this lives in <code>guest-shell/</code> (the Node.js runner) and <code>crates/worker/src/guest.rs</code> (which starts it). For bigger jobs, such as real repositories, package installs or the internet, the plan is <strong>Daytona</strong>, a hosted sandbox provider. Its adapter is written but hasn't run against the real service yet.</p>
+<p>The <code>guest-shell/</code> runner and <code>crates/worker/src/guest.rs</code> provide the offline shell. <a href="project-verification.md">Project checks</a> run in isolated workspace forks with a verified dependency cache when required.</p>
 
 <div class="sep">• • •</div>
 
@@ -337,7 +337,7 @@
   <tr><td>Handler interface</td><td class="y">Keep</td><td>Simple and correct: run one message in one SQLite transaction.</td></tr>
   <tr><td>Receipts, event IDs, idempotency</td><td class="y">Keep</td><td>Exactly the right semantics.</td></tr>
   <tr><td>Agent layer: ledger, approvals, cancel</td><td class="y">Keep</td><td>The differentiator, and already tested.</td></tr>
-  <tr><td>Sandbox adapters</td><td class="y">Keep</td><td>Unkernel works, and Daytona is next.</td></tr>
+  <tr><td>Offline execution</td><td class="y">Keep</td><td>Unkernel runs commands in disposable guests.</td></tr>
   <tr><td>Epoch ownership via conditional write</td><td class="y">Keep, used rarely</td><td>Still how a worker claims an object, but only on takeover, not on every turn.</td></tr>
   <tr><td>Whole-snapshot upload per turn</td><td class="n">Replace</td><td>Becomes "send only changed pages to 3 replicas".</td></tr>
   <tr><td>Per-turn head check</td><td class="n">Replace</td><td>The owner stays the owner until it's fenced.</td></tr>
@@ -446,14 +446,16 @@ v2: send ~4–16 KB of changed pages        every turn</pre>
 <p class="sub">Where each idea lives.</p>
 <table>
   <tr><th>Folder</th><th>What it is</th></tr>
-  <tr><td><code>crates/runtime</code></td><td>The object engine: turns, receipts, alarms, the handler interface. <code>approval.rs</code> is the simplest object; read it first.</td></tr>
+  <tr><td><code>crates/runtime</code></td><td>The object engine coordinates turns, receipts and alarms.</td></tr>
+  <tr><td><code>crates/handler</code></td><td>The handler interface and alarm operations.</td></tr>
+  <tr><td><code>crates/approval</code></td><td>A standalone approval object using the handler interface.</td></tr>
   <tr><td><code>crates/agent</code></td><td>The agent object: runs, tools, the effect ledger, approvals, cancellation.</td></tr>
   <tr><td><code>crates/worker</code></td><td>Background process that runs model calls, tools and sandboxes for agents.</td></tr>
   <tr><td><code>crates/server</code></td><td>The HTTP front door: authentication, tenants, routes, operator tools.</td></tr>
   <tr><td><code>crates/regional-store</code></td><td>v1's S3 storage: snapshots and shard records. Becomes ownership-only in v2.</td></tr>
   <tr><td><code>crates/log</code> <span class="tag">new</span></td><td>v2's replicated log protocol.</td></tr>
   <tr><td><code>crates/replica</code> <span class="tag">new</span></td><td>v2's durable replica server.</td></tr>
-  <tr><td><code>crates/sandbox</code>, <code>guest-shell</code></td><td>Daytona adapter; the Unkernel shell runner.</td></tr>
+  <tr><td><code>guest-shell</code></td><td>Unkernel shell runner.</td></tr>
   <tr><td><code>integrations/mcp</code></td><td>Lets Claude Code and other MCP clients drive an agent object.</td></tr>
   <tr><td><code>qualification</code>, <code>ops</code></td><td>Benchmarks, endurance runs, crash drills and their evidence.</td></tr>
 </table>

@@ -5,8 +5,8 @@
 //
 // Paths follow the regional-agent workspace grammar (crates/agent/src/lib.rs): at most
 // 240 bytes, slash-separated segments of 1 to 64 ASCII letters, digits, dots, underscores
-// or hyphens, never "." or "..". As in crates/sandbox/src/workspace.rs, a key may not
-// also be the directory of another key ("a" and "a/b" together are rejected).
+// or hyphens, never "." or "..". A key cannot be another key’s directory.
+// For example, "a" and "a/b" together are rejected.
 
 export const LIMITS = Object.freeze({
   maxFiles: 64,

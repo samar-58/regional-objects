@@ -5,17 +5,17 @@ This companion runs agent effects for regional-server. By default it opens the s
 ```sh
 REGIONAL_DB=/absolute/path/regional.sqlite REGIONAL_MODEL=scripted \
   REGIONAL_PAUSE_FILE=/absolute/path/worker.paused \
-  cargo run --manifest-path crates/worker/Cargo.toml
+  cargo run --manifest-path crates/worker/Cargo.toml --features scripted-model
 ```
 
 For the replicated-log backend, run the worker in remote mode against the server that owns the objects. Set `REGIONAL_WORKER_TOKEN` on that server, then give the worker the same token and the owner's HTTP(S) base URL. Use TLS when accessing the server across a network. For example, with the matching secret already exported:
 
 ```sh
 REGIONAL_RUNTIME_URL=http://127.0.0.1:8080 REGIONAL_MODEL=scripted \
-  cargo run --manifest-path crates/worker/Cargo.toml
+  cargo run --manifest-path crates/worker/Cargo.toml --features scripted-model
 ```
 
-Set both `REGIONAL_RUNTIME_URL` and `REGIONAL_WORKER_TOKEN` for remote mode, or leave both unset for local mode. Supplying only one fails startup. Remote mode fetches the owner's command limit at startup and sends discovery, inspection and all turns to the owner, including both recovery subcommands. The worker opens no database, cache or replica connections and needs no storage features or replica credentials. HTTP calls use a 3-second connection timeout and a 35-second total timeout per attempt. A send retries once on a transport failure, an unconfirmed publication, or a server request timeout, with the original event ID and command. A replayed claim never dispatches an effect.
+Set both `REGIONAL_RUNTIME_URL` and `REGIONAL_WORKER_TOKEN` for remote mode, or leave both unset for local mode. Supplying only one fails startup. Remote mode fetches the owner's command limit at startup and sends discovery, inspection and all turns to the owner, including enabled recovery subcommands. The worker opens no database, cache or replica connections and needs no storage features or replica credentials. HTTP calls use a 3-second connection timeout and a 35-second total timeout per attempt. A send retries once on a transport failure, an unconfirmed publication, or a server request timeout, with the original event ID and command. A replayed claim never dispatches an effect.
 
 ## Shared queue routing
 
@@ -36,10 +36,10 @@ REGIONAL_WORKER_ROUTES=/etc/regional/routes.json REGIONAL_WORKER_POOL=data \
   REGIONAL_GUEST_CONFIG=/etc/regional/python.json REGIONAL_MODEL=external regional-worker
 ```
 
-- The [worker](src/routing.rs) reads the policy at startup and filters discovered keys before scheduling or inspection. An exact agent entry overrides the tenant default for the entire agent, including model calls, file tools and cleanup. Unmatched agents and agents whose pool is down stay queued. There is no automatic fallback to another pool or from a routed guest to Daytona.
+- The [worker](src/routing.rs) reads the policy at startup and filters discovered keys before scheduling or inspection. An exact agent entry overrides the tenant default for the entire agent, including model calls, file tools and guest commands. Unmatched agents and agents whose pool is down stay queued. Only the selected pool may dispatch the work.
 - Tenant, agent and pool names use 1–64 ASCII letters, digits, hyphens or underscores. Omit `agent` for a tenant default. Startup rejects a missing environment variable in the pair, duplicate routes, unknown fields, invalid names, mixed profiles in one pool, an absent pool or a profile mismatch.
-- `host` means no guest configuration. `inline` means the Node SDK host. `busybox` selects embedded V8 without a toolchain. `node`, `python` and `bun` refer to the corresponding embedded toolchain. The worker checks its configured profile. A retry also needs the exact original fingerprint and access to the workspace.
-- Routing controls placement only. It grants no provider or guest access. The worker credential remains trusted across tenants, and the owner does not enforce the worker's route file. Keep execution settings, model and tool grants, and budgets consistent within a pool. Give the selected pool access to pending cleanup before moving an agent.
+- `host` means no guest configuration. `inline` means the Node SDK host. `busybox` selects embedded V8 without a toolchain. `node`, `python`, `bun` and `chromium` select a pinned embedded toolchain. The worker checks its configured profile. A retry also needs the exact original fingerprint and access to the workspace.
+- Routing controls placement only. It grants no provider or guest access. The worker credential remains trusted across tenants, and the owner does not enforce the worker's route file. Keep execution settings, model and tool grants, and budgets consistent within a pool.
 
 With **both variables unset**, a worker still considers the full queue. A missing local grant leaves a queued call pending for another worker. This can keep a key visible on every discovery pass. A worker with the relevant grant still enforces its run budget. Use identical configurations for workers sharing an unrouted queue. An unrouted worker can claim fresh work intended for another profile.
 
@@ -51,7 +51,7 @@ The [scheduler](src/schedule.rs) keeps separate queues for tenants and for objec
 
 ## Model configuration
 
-Start a run through the server. In scripted mode, ordinary prompts receive a text response. The exact prompt `demo:file` writes and reads the logical file `demo.txt`. The exact prompt `demo:sandbox` requests a fixed remote command. The exact prompt `demo:approval` parks the run on a human approval. Send `{"op":"decide_approval","call_id":"<run>:2","approved":true}` through the server to continue it with a text reply, or false to end it. A tenant without a sandbox capability receives a terminal model reply explaining the disabled capability. The scripted model derives each reply from the durable transcript so a process restart can continue between calls.
+The default worker accepts external tool batches with `REGIONAL_MODEL=external`. Build the demo fixture with `--features scripted-model` and select `REGIONAL_MODEL=scripted`. Ordinary prompts receive a text response. The exact prompt `demo:file` writes and reads the logical file `demo.txt`. The exact prompt `demo:sandbox` requests a fixed offline guest command. The exact prompt `demo:approval` parks the run on a human approval. Send `{"op":"decide_approval","call_id":"<run>:2","approved":true}` through the server to continue it with a text reply, or false to end it. A tenant without a sandbox capability receives a terminal model reply explaining the disabled capability. The scripted model derives each reply from the durable transcript so a process restart can continue between calls.
 
 To select an HTTPS OpenAI-compatible endpoint, build with `--features http-model` and select `REGIONAL_MODEL=http`. Model capability is per tenant. A worker never dispatches a model call for a tenant it is not configured for. Two configurations are supported, and they are mutually exclusive. Startup fails if `REGIONAL_MODEL_CONFIG` is combined with any legacy variable, and scripted mode refuses `REGIONAL_MODEL_CONFIG`.
 
@@ -74,7 +74,7 @@ The worker validates every entry at startup:
 
 Errors name the tenant and the variable but never the token value. Configuration parse errors report only a line number.
 
-Before claiming model work, the worker selects the provider by the object's tenant. A missing model grant blocks the call without a claim or provider request. Only an explicitly assigned worker can cancel for that missing grant. Cleanup for admitted objects still runs first, regardless of model capability. The driver also applies 90 seconds per external call. Model and sandbox timeouts can leave ambiguous outcomes.
+Before claiming model work, the worker selects the provider by the object's tenant. A missing model grant blocks the call without a claim or provider request. Only an explicitly assigned worker can cancel for that missing grant. The driver also applies 90 seconds per external call. Model timeouts can leave ambiguous outcomes.
 
 Create the configured pause file to stop admitting turns. Delete it to resume. SIGINT and SIGTERM stop new admissions and drain admitted turns. On each 500 ms discovery tick, a free slot can accept another tenant while slower turns are still running. Individual synchronous provider requests can extend shutdown beyond a call deadline.
 
@@ -84,7 +84,7 @@ A local-mode worker can open a log backend directly with `--features log` for SQ
 
 ## Offline guest and external agents
 
-Set `REGIONAL_GUEST_CONFIG` to a JSON file containing an absolute Node executable path (`node`), the deployed `guest-shell` directory (`package_dir`) and the authorized `tenants` array. This selects the offline workspace executor for those tenants. Overlapping Daytona and Unkernel grants fail at startup. `REGIONAL_MODEL=external` lets external clients drive the tools with their own model. The [external agent guide](../../integrations/mcp/README.md) includes the deployment commands and MCP configuration.
+For the Node SDK host, set `REGIONAL_GUEST_CONFIG` to a JSON file containing an absolute Node executable path (`node`), the deployed `guest-shell` directory (`package_dir`) and the authorized `tenants` array. This selects the offline workspace executor for those tenants. `REGIONAL_MODEL=external` lets external clients drive the tools with their own model. The [external agent guide](../../integrations/mcp/README.md) includes the deployment commands and MCP configuration.
 
 Set `"disable_jit": true` in that file to pass `--no-jit` to the guest runner for all configured tenants. Deploy the updated runner before enabling this option. It reduces host memory for short commands at the cost of slower CPU-intensive guest programs. Omit the field or set it to `false` to keep the default JIT. [Memory measurements](../../qualification/unkernel/README.md#host-memory-per-guest)
 
@@ -95,6 +95,18 @@ An experimental alternative bundles V8, Unkernel and the runner in a single Rust
 ```
 
 Use a trusted, immutable absolute executable path. The [build and qualification guide](../../qualification/unkernel/embedded/README.md) describes the tested host and limitations. The worker still starts one killable process per command and clears its environment. The embedded option fingerprints the binary and JIT setting. Switching hosts changes the execution identity. Existing Node configurations continue to select Node.
+
+For a mounted workspace, set one deployment-owned `execution_profile` in the guest configuration. The [shared profile definitions](../profiles/src/lib.rs) determine which image and entrypoints the guest can use. For example, a Bun worker uses the following settings with its configured artifact store.
+
+```json
+{
+  "embedded_v8": "/opt/regional/bin/regional-embedded-guest",
+  "tenants": ["demo"],
+  "execution_profile": {"name": "bun", "directory": "/opt/regional/bun"}
+}
+```
+
+Node, Python and Bun use built-in image pins. Chromium requires the operator to supply a trusted `runtime` pin with the image size and SHA-256 digest. See the [embedded host guide](../../qualification/unkernel/embedded/README.md) for deployment details. Existing installations can use the following equivalent settings.
 
 For the [experimental offline Node project](../../qualification/unkernel/durable-node.md), add `"node_toolchain": "/opt/regional/node"` to an embedded worker with workspace storage. This selects the 192 MiB Debian guest for all its granted tenants and requires a mounted tree. Keep the pinned `node` and `debian.erofs` files in a trusted, immutable directory. Prepare project dependencies separately in the workspace.
 
@@ -199,19 +211,9 @@ The worker checks SHA-256 digests on storage reads and caches up to 16 MiB or 4,
 
 The owner persists the digest and generation. With local artifact storage the separate SQLite database holds the file data even with replicated-log ownership. For a cold move, stop writers, back up both stores, restore the matching artifact database and configure the replacement worker before resuming. An owner-only backup omits file contents. See the [workspace drill](../../ops/demo/README.md#durable-workspace-drill).
 
-## Daytona
-
-Set `REGIONAL_DAYTONA_CONFIG` to a deployment-owned JSON file. Each entry binds the authenticated object tenant to a trusted snapshot, target, two HTTPS URL prefixes and an environment variable holding the deployment token.
-
-```json
-{"acme":{"api":"https://daytona.example/api","toolbox":"https://toolbox.example/toolbox","snapshot":"qualified-base","target":"us","token_env":"ACME_DAYTONA_TOKEN"}}
-```
-
-Provider effects require a fresh durable claim. Before allocation the worker records the generated tenant and execution name. Before command submission it records the verified sandbox ID and submit attempt. After a lost submission reply, the worker looks up the single command in the execution’s dedicated session. It saves a recovered command ID, checks any saved ID for agreement, and records bounded logs and the exit code via an audited resolution before deleting the sandbox. Resolution preserves run cancellation. When the run was cancelled and the sandbox still exists, cleanup skips the command lookup and deletes it immediately, then records cleanup once absence is confirmed. A running or inconclusive lookup leaves the call unknown and eligible for another lookup, with up to six minutes from the first such observation before explicit reclamation. Provider TTL may expire sooner. A lookup or ledger write failure leaves cleanup pending. An unknown command is never resubmitted. Cleanup of terminal calls uses the saved identity. Failed cleanup backs off for 30 seconds per worker. After an ambiguous allocation, the first terminal-call lookup returning HTTP 404 starts a monotonic six-minute observation window (five-minute deployment TTL plus one minute for allocation visibility). A restart repeats the window. Clearing the marker requires fresh absence checks after the window, or verified deletion of a discovered sandbox. Qualify the absolute TTL and allocation visibility bound for each deployment.
-
-Each exec captures the published agent inspection’s logical UTF-8 `files` map before allocation. The limit is 64 files and 1 MiB of total UTF-8 content. Relative paths are at most 240 bytes with components of at most 100 bytes. Components accept Unicode alphanumerics, underscores, hyphens and periods, and cannot be empty or start with a period. File/directory prefix collisions are rejected. The worker stages these values in a newly created private `/tmp/ro-<execution id>` on a trusted snapshot with an unmounted private /tmp and no background writer. The command starts in that directory. Host files, environment variables and credentials are excluded from workspace inputs. Remote filesystem edits are ephemeral. The only returned command data is up to 4096 UTF-8 bytes of logs and the exit code. Use logical file tools for durable edits.
-
 ## Abandoned calls
+
+Before upgrading from a worker that dispatched remote commands, drain outstanding commands and reconcile pending cleanup with the original deployment. The native worker preserves historical ledger evidence and executes commands exclusively in offline guests.
 
 For an offline call with an `offline` record, check alarm delivery and allow automatic recovery. For other calls, inspect the call ledger and establish that its dispatcher has stopped. Coordinate all workers before intervening. For a stranded started call, run the following command with the same runtime configuration as the worker. This example uses a local authority. The operator and reason are recorded on the call.
 
@@ -221,11 +223,11 @@ REGIONAL_DB=/absolute/path/regional.sqlite regional-worker mark-unknown agent/ac
 
 Inspect the saved provider identity, command handle and logs if available, then use the server’s authenticated operator resolution endpoint to record the verified outcome. A worker never converts another worker’s started call to unknown during discovery.
 
-Run the local integration suite with `cargo test --manifest-path crates/worker/Cargo.toml --all-features`. The sandbox test fixture supplies a deterministic result in process. Actual provider deployment and network isolation require separate qualification.
+Run the local integration suite with `cargo test --manifest-path crates/worker/Cargo.toml --all-features`.
 
 ## Native GitHub tools
 
-A worker can read a small UTF-8 file on the configured base branch, inspect checks for a commit SHA, create a run branch, commit one text file to that branch, and open a pull request. It calls GitHub's REST API directly. Both model-driven agents and external tool batches can use these operations with the sandbox disabled.
+Build the worker with `--features github` to enable this integration. A worker can read a small UTF-8 file on the configured base branch, inspect checks for a commit SHA, create a run branch, commit one text file to that branch, and open a pull request. It calls GitHub's REST API directly. Both model-driven agents and external tool batches can use these operations with the sandbox disabled.
 
 Set `REGIONAL_GITHUB_CONFIG` to the path of a worker-owned JSON file and supply the named token through the worker environment.
 
@@ -246,5 +248,5 @@ This looks up the run's branch against the configured head repository, base repo
 Run the worker workflow locally against a loopback GitHub fixture with Cargo. It exercises all five tools, loses the PR response, reopens the authority, and checks that recovery issues exactly one PR creation request across the entire run.
 
 ```sh
-cargo test --locked -p regional-worker model_workflow_recovers_existing_pr_after_reopen_without_a_sandbox
+cargo test --locked -p regional-worker --features github model_workflow_recovers_existing_pr_after_reopen_without_a_sandbox
 ```
