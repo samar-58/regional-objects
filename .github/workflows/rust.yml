@@ -40,6 +40,7 @@ jobs:
           python3 -B -m unittest discover -s ops/tenant-data
           python3 -B ops/test_workspace_snapshot.py
           python3 -B ops/test_prepare_bun_cache.py
+          python3 -B ops/test_prepare_chromium_profile.py
           python3 -B ops/railway/test_start.py
       - name: Verify the handler upgrade fixture
         run: python3 ops/upgrade/drill.py
@@ -50,5 +51,6 @@ jobs:
         run: |
           npm ci --ignore-scripts --prefix guest-shell
           npm ci --ignore-scripts --prefix integrations/mcp
+          node --check profiles/chromium/preview.mjs
           npm test --prefix guest-shell
           python3 -B ops/demo/external_agent.py

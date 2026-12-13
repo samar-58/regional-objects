@@ -9,6 +9,7 @@ WORKDIR /src
 ENV CARGO_BUILD_JOBS=3 CARGO_PROFILE_RELEASE_STRIP=debuginfo
 COPY qualification/unkernel/embedded/Cargo.* qualification/unkernel/embedded/
 COPY qualification/unkernel/embedded/src/ qualification/unkernel/embedded/src/
+COPY crates/profiles/ crates/profiles/
 COPY guest-shell/src/ guest-shell/src/
 COPY --from=sdk /sdk/node_modules/unkernel/dist/unkernel.wasm guest-shell/node_modules/unkernel/dist/
 COPY --from=sdk /sdk/node_modules/unkernel/dist/_chunks/core.mjs guest-shell/node_modules/unkernel/dist/_chunks/
