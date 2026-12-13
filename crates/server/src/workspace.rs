@@ -1,5 +1,6 @@
 //! Bulk workspace I/O stays outside the durable command ledger. Only a
 //! verified digest and its expected base cross the owner transaction boundary.
+mod verify;
 use super::*;
 use axum::{
     body::{to_bytes, Body, Bytes},
@@ -8,6 +9,7 @@ use axum::{
 use futures_util::StreamExt;
 use regional_workspace::{archive, Change, Tree, Upload, CHUNK, MAX_FILE};
 use std::collections::HashMap;
+pub(crate) use verify::Verifiers;
 
 // Avoid re-walking the same tree for every page. Entries carry no authority.
 // The caller must recheck both pins and the exact object grant on every read.
@@ -244,6 +246,7 @@ pub(super) async fn handle(
         (Bytes::new(), body)
     } else {
         let max = match (method.as_str(), op.as_str()) {
+            ("POST", "verify") => 8192,
             ("PUT", "files") => MAX_FILE,
             ("PATCH", "uploads") => CHUNK,
             _ => 0,
@@ -261,7 +264,7 @@ pub(super) async fn handle(
         )
     };
     let mut stream = body.into_data_stream();
-    let src = if op == "fork" {
+    let src = if op == "fork" || (op == "verify" && method == Method::POST) {
         Some(super::key(&app, &a, "agent", &q.source)?)
     } else {
         None
@@ -269,6 +272,9 @@ pub(super) async fn handle(
     let job = tokio::task::spawn_blocking(move || {
         let _leases = leases;
         let rt = &app.runtime;
+        if method == Method::GET && op == "verify" && valid(&q.id) {
+            return verify::report(&app, &a, &key, &q.id);
+        }
         let state = inspect(rt, &key)?;
         let store = || artifacts.open(&key).map_err(fs_err);
         let open = |id: &str| Tree::open(store()?, id).map_err(fs_err);
@@ -412,6 +418,15 @@ pub(super) async fn handle(
                 };
                 publish(base, json!({"kind":kind,"name":q.name})).map(result)
             }
+            ("POST", "verify") => verify::submit(
+                &app,
+                &artifacts,
+                &key,
+                &src.unwrap(),
+                &q,
+                expected(&state, &q)?,
+                &bytes,
+            ),
             ("POST", "fork") => {
                 let base = expected(&state, &q)?;
                 let source = src.unwrap();

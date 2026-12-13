@@ -9,7 +9,7 @@ pub struct Root {
     pub digest: String,
 }
 
-fn check_digest(digest: &str) -> Result<(), String> {
+pub(super) fn check_digest(digest: &str) -> Result<(), String> {
     if digest.len() != 64
         || !digest
             .bytes()

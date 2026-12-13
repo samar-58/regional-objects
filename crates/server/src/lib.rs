@@ -250,6 +250,7 @@ struct Credential {
 pub struct App {
     workspaces: Option<regional_workspace::ArtifactCache>,
     diffs: workspace::DiffCache,
+    verifiers: workspace::Verifiers,
     limits: Limits,
     runtime: Runtime,
     credentials: Vec<Credential>,
@@ -380,6 +381,7 @@ impl App {
         Ok(Arc::new(Self {
             workspaces: None,
             diffs: workspace::DiffCache::default(),
+            verifiers: workspace::Verifiers::default(),
             runtime,
             credentials,
             worker_digest,
@@ -1020,6 +1022,12 @@ async fn run_env(registry: Registry, limits: Limits) -> Result<(), Box<dyn std::
     let workspaces =
         tokio::task::spawn_blocking(move || regional_workspace::ArtifactCache::configured(path))
             .await??;
+    if let Some(json) = optional_setting("REGIONAL_VERIFIERS")? {
+        if workspaces.is_none() {
+            return Err("REGIONAL_VERIFIERS requires workspace storage".into());
+        }
+        Arc::get_mut(&mut app).unwrap().verifiers = workspace::Verifiers::parse(&json)?;
+    }
     Arc::get_mut(&mut app).unwrap().workspaces = workspaces;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     serve(listener, app).await

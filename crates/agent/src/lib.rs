@@ -38,6 +38,14 @@ pub enum Command {
     Claim {
         call_id: String,
     },
+    VerifyWorkspace {
+        base: Root,
+        source: String,
+        head: String,
+        digest: String,
+        run_id: String,
+        command: String,
+    },
     PublishWorkspace {
         base: Root,
         action: tree::Action,
@@ -952,6 +960,38 @@ impl State {
                 previous_attempt,
             } => self.cancel_pending(tx, &call_id, previous_attempt),
             Command::Claim { call_id } => self.claim(call_id),
+            Command::VerifyWorkspace {
+                base,
+                source,
+                head,
+                digest,
+                run_id,
+                command,
+            } => {
+                // Fork and enqueue in one owner turn. A prior run (even with the
+                // same command) can never certify another source revision.
+                if self.run(&run_id).is_ok() || self.archived_run(tx, &run_id)?.is_some() {
+                    return Ok(json!({"accepted":false}));
+                }
+                tree::check_digest(&head)?;
+                let mut reply = self.publish_workspace(
+                    base,
+                    tree::Action::Fork {
+                        source: source.clone(),
+                        digest,
+                    },
+                )?;
+                if reply["accepted"] == true {
+                    self.start(
+                        tx,
+                        run_id.clone(),
+                        String::new(),
+                        Some(vec![Tool::Exec { command }]),
+                    )?;
+                    reply["verification"] = json!({"run_id":run_id,"source":source,"head":head});
+                }
+                Ok(reply)
+            }
             Command::PublishWorkspace { base, action } => self.publish_workspace(base, action),
             Command::ImportTree {
                 inline_digest,

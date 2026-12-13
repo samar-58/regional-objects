@@ -2313,3 +2313,158 @@ async fn workspace_rejects_corrupt_uploads_busy_agents_and_legacy_bulk_commands(
         json!({"generation":0,"digest":base})
     );
 }
+
+#[test]
+fn bad_verification_config_fails_closed() {
+    for invalid in [
+        r#"[{"tenant":"a","agent":"one"},{"tenant":"a","agent":"one"}]"#,
+        r#"[{"tenant":"a","agent":"other/job"}]"#,
+        r#"[{"tenant":"a","agent":"one","fallback":true}]"#,
+        r#"[{"tenant":"a","agent":"one","bun_cache":{"layer":"x","lock_sha256":"y","package_sha256":"z"}}]"#,
+    ] {
+        assert!(workspace::Verifiers::parse(invalid).is_err());
+    }
+}
+
+const VERIFY: &str = "/v1/agent/fork/workspace/verify";
+const CHECK: &str = r#"{"install":"none","command":"test -f hello"}"#;
+
+fn verifier(dir: &FsPath) -> (Arc<App>, Router, String) {
+    let (mut app, api, base) = workspace_fixture(dir);
+    drop(api);
+    Arc::get_mut(&mut app).unwrap().verifiers =
+        workspace::Verifiers::parse(r#"[{"tenant":"a","agent":"fork"}]"#).unwrap();
+    (app.clone(), router(app), base)
+}
+
+#[tokio::test]
+async fn verification_requires_grants_a_separate_target_and_pinned_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, api, base) = verifier(dir.path());
+    let url = format!("{VERIFY}?id=test&source=job&head={base}&base={base}&generation=0");
+    for (uri, token, body, status) in [
+        (url.clone(), A, CHECK, 403),
+        (url.replace("source=job", "source=fork"), A2, CHECK, 400),
+        (
+            url.replace("source=job", "source=other%2Fjob"),
+            A2,
+            CHECK,
+            400,
+        ),
+        (
+            url.replace(&format!("head={base}"), "head="),
+            A2,
+            CHECK,
+            400,
+        ),
+        (url.replace("head=", "head=x"), A2, CHECK, 409),
+        (url.replace("generation=0", "generation=1"), A2, CHECK, 409),
+        (url.replace("/fork/", "/job/"), A2, CHECK, 422),
+        (
+            url.clone(),
+            A2,
+            r#"{"install":"bun-frozen","command":"true"}"#,
+            422,
+        ),
+        (
+            url.clone(),
+            A2,
+            r#"{"install":"npm","command":"true"}"#,
+            422,
+        ),
+        (url.clone(), A2, r#"{"install":"none","command":" "}"#, 400),
+        (
+            url,
+            A2,
+            r#"{"install":"none","command":"true","layer":"x"}"#,
+            400,
+        ),
+        (
+            "/v1/agent/fork/events".into(),
+            A2,
+            r#"{"event_id":"inject","command":{"op":"verify_workspace"}}"#,
+            403,
+        ),
+    ] {
+        assert_eq!(
+            call(&api, Method::POST, &uri, token, body).await.status(),
+            status,
+            "{uri}"
+        );
+    }
+    let rt = &app.runtime;
+    assert!(rt.ready_agents(0).unwrap().is_empty());
+    assert!(rt.receipt("agent/a/fork", "ws:test").unwrap().is_none());
+    assert_eq!(
+        rt.inspect("agent/a/fork").unwrap().unwrap()["workspace"]["generation"],
+        0
+    );
+}
+
+#[tokio::test]
+async fn verification_binds_one_run_to_the_fork_and_rechecks_source_when_reporting() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, api, base) = verifier(dir.path());
+    let source = wjson(
+        &api,
+        Method::PUT,
+        &format!("{WS}/files?id=edit&path=hello&base={base}&generation=0"),
+        "changed",
+    )
+    .await;
+    let head = source["workspace"]["digest"].as_str().unwrap();
+    let url = format!("{VERIFY}?id=test&source=job&head={head}&base={base}&generation=0");
+    let reply = wjson(&api, Method::POST, &url, CHECK).await;
+    let input = &reply["workspace"];
+    assert_eq!(*input, json!({"digest":head,"generation":1}));
+    let key = "agent/a/fork";
+    let rt = &app.runtime;
+    assert_eq!(rt.ready_agents(0).unwrap(), [key]);
+    assert_eq!(rt.receipt(key, "ws:test").unwrap().unwrap()["reply"], reply);
+    let report = format!("{VERIFY}?id=test");
+    let pending = wjson(&api, Method::GET, &report, "").await;
+    assert_eq!(pending["status"], "pending");
+    assert_eq!(pending["ok"], false);
+    assert!(pending["output"].is_null());
+    let again = format!("{VERIFY}?id=other&source=job&head={head}&base={head}&generation=1");
+    assert_eq!(
+        call(&api, Method::POST, &again, A2, CHECK).await.status(),
+        409
+    );
+    let claim = json!({"op":"offline_claim","call_id":"test:1","previous_attempt":0,"now":1,
+        "image_digest":"a".repeat(64),"base":input});
+    assert_eq!(
+        rt.send(key, "claim", claim).unwrap()["reply"]["claimed"],
+        true
+    );
+    let result = json!({"op":"tree_result","call_id":"test:1","attempt":1,"base":input,"digest":head,
+        "result":{"exit_code":0,"text":"ok"}});
+    rt.send(key, "done", result).unwrap();
+    let passed = wjson(&api, Method::GET, &report, "").await;
+    assert_eq!(passed["ok"], true);
+    assert_eq!(passed["output"], json!({"digest":head,"generation":2}));
+    assert_eq!(
+        rt.inspect("agent/a/job").unwrap().unwrap()["workspace"],
+        source["workspace"]
+    );
+    wjson(
+        &api,
+        Method::PUT,
+        &format!("{WS}/files?id=new&path=hello&base={head}&generation=1"),
+        "new",
+    )
+    .await;
+    let stale = wjson(&api, Method::GET, &report, "").await;
+    assert_eq!(stale["ok"], false);
+    assert_eq!(stale["source_current"], false);
+    assert_eq!(stale["result"]["exit_code"], 0);
+    let before = rt.inspect(key).unwrap().unwrap();
+    // A new event may not bind a previously used run to a different root.
+    let command = json!({"op":"verify_workspace","base":passed["output"],"source":"job",
+        "head":base,"digest":base,"run_id":"test","command":"test -f hello"});
+    assert_eq!(
+        rt.send(key, "collision", command).unwrap()["reply"]["accepted"],
+        false
+    );
+    assert_eq!(rt.inspect(key).unwrap().unwrap(), before);
+}

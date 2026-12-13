@@ -334,22 +334,40 @@ impl Store {
             if mounts.contains_key(name) || mounts.len() >= MAX_CHILDREN {
                 return Err("EINVAL");
             }
-            let scope = self.layers.as_deref().ok_or("EINVAL")?;
-            let bytes = self.fetch(scope, Kind::Dir, id)?.ok_or("EIO")?;
-            let entries = serde_json::from_slice(&bytes).map_err(io)?;
-            stats.manifests_read += 1;
-            mounts.insert(
-                name.to_owned(),
-                Entry {
-                    kind: Kind::Dir,
-                    id: id.to_owned(),
-                    mode: 0o755,
-                    size: span(&entries),
-                },
-            );
+            mounts.insert(name.to_owned(), self.layer_entry(id, &mut stats)?);
         }
         let root = self.stage(|| self.walk(dir, 0, &mut count, &mut stats, mounts))?;
         Ok((root.id, stats))
+    }
+
+    fn layer_entry(&self, id: &str, stats: &mut Stats) -> Result<Entry> {
+        let scope = self.layers.as_deref().ok_or("EINVAL")?;
+        let bytes = self.fetch(scope, Kind::Dir, id)?.ok_or("EIO")?;
+        let entries = serde_json::from_slice(&bytes).map_err(io)?;
+        stats.manifests_read += 1;
+        Ok(Entry {
+            kind: Kind::Dir,
+            id: id.to_owned(),
+            mode: 0o755,
+            size: span(&entries),
+        })
+    }
+
+    /// Stage a new root over a previously linked fork. Resolve the mount
+    /// strictly in the tenant layer namespace and never shadow a source path.
+    pub fn mount_layer(&self, root: &str, name: &str, layer: &str) -> Result<String> {
+        check_name(name)?;
+        let mut stats = Stats::default();
+        let bytes = self.get(Kind::Dir, root, &mut stats)?;
+        let mut entries: BTreeMap<String, Entry> = serde_json::from_slice(&bytes).map_err(io)?;
+        if entries.contains_key(name) {
+            return Err("EEXIST");
+        }
+        if entries.len() >= MAX_CHILDREN {
+            return Err("ENOSPC");
+        }
+        entries.insert(name.to_owned(), self.layer_entry(layer, &mut stats)?);
+        self.stage(|| self.manifest(entries, 0o755, &mut stats).map(|e| e.id))
     }
 
     fn walk(

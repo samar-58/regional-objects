@@ -236,3 +236,55 @@ fn ranges_verify_only_intersecting_chunks_and_reuse_unmodified_parts() {
     );
     assert_eq!(tree.read_file("large").unwrap_err(), "EIO");
 }
+
+#[test]
+fn fork_mount_keeps_source_clean_and_requires_the_tenants_layer() {
+    let temp = tempdir().unwrap();
+    let db = temp.path().join("artifacts");
+    let cache = regional_workspace::ArtifactCache::new(db.clone());
+    let project = cache.open("agent/acme/project").unwrap();
+    let dest = "agent/acme/check";
+    let check = cache.open(dest).unwrap();
+    let mut source = Tree::empty(cache.open("agent/acme/project").unwrap());
+    source.write_file("package.json", b"{}").unwrap();
+    let head = source.finish().unwrap().0;
+    project.fork_into(&head, dest).unwrap();
+    let folder = temp.path().join("cache");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("package"), b"pinned").unwrap();
+    let layer = Store::open_layers(&db, "other")
+        .unwrap()
+        .import(&folder)
+        .unwrap()
+        .0;
+    assert_eq!(
+        check.mount_layer(&head, "cache", &layer).unwrap_err(),
+        "EIO"
+    );
+    assert_eq!(check.mount_layer(&head, "cache", &head).unwrap_err(), "EIO");
+    assert_eq!(
+        Store::open_layers(&db, "acme")
+            .unwrap()
+            .import(&folder)
+            .unwrap()
+            .0,
+        layer
+    );
+    assert_eq!(
+        check
+            .mount_layer(&head, "package.json", &layer)
+            .unwrap_err(),
+        "EEXIST"
+    );
+    let root = check.mount_layer(&head, "cache", &layer).unwrap();
+    let mut fork = Tree::open(check, &root).unwrap();
+    assert_eq!(fork.read_file("cache/package").unwrap(), b"pinned");
+    assert_eq!(fork.read_file("package.json").unwrap(), b"{}");
+    assert_eq!(
+        Tree::open(project, &head)
+            .unwrap()
+            .read_file("cache/package")
+            .unwrap_err(),
+        "ENOENT"
+    );
+}
