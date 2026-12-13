@@ -63,6 +63,24 @@ The workspace drill imports the Rust workspace crate and 4,096 distinct fixture 
 
 The recovery drill supports the same four interruption cases in tree mode. It checks the exact root at restart, then verifies one committed append or model continuation after the alarm. All processes run on one machine.
 
+## Shared queue cancellation baseline
+
+Build the [embedded guest](../../qualification/unkernel/embedded/README.md#build-and-exercise) and run from the repository root.
+
+```sh
+cargo build --release --locked -p regional-server -p regional-worker -p regional-replica
+python3 -B ops/demo/worker_selection.py --backend sqlite
+python3 -B ops/demo/worker_selection.py --backend log
+```
+
+The [seven cases](worker_selection.py) characterize the behavior at `5bacdbd` on macOS arm64. A passing run means the baseline reproduced, including the cancellation hazard. Each case uses a fresh mounted workspace, temporary credentials and a loopback owner. A relay captures real worker requests and stops each sender before delivering the requests in a chosen order. The drill establishes which outcomes are possible. It does not measure their frequency.
+
+- The authorized controls published one and two writes respectively. A worker granted only a different tenant cancelled a pending run before claim.
+- A cancellation issued while the first call was pending still cancelled it after claim. Once a single-call run had completed, the same delayed request left it completed.
+- With two calls, the delayed request cancelled the second call both before and after its claim. The first write remained visible. The owner rejected late private results. The drill checks committed bytes, workspace generation, claims, the ready index and replay receipts.
+
+Keep grants and execution profiles consistent on each shared queue. The [worker](../../crates/worker/src/main.rs) currently responds to a blocked call by cancelling the entire run. Workers outside a future selected pool should leave the run untouched.
+
 ## Recover a shared workspace on another host
 
 The [two-phase drill](workspace_recovery.py) prepares a compacted SQLite backup and a trusted report on the source. A second installation restores a private copy, checks the edited project, peer, fork and checkpoint, resumes an upload and restarts the owner. Each shell command starts a fresh worker.
