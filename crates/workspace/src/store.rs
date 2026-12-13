@@ -84,6 +84,15 @@ impl ArtifactCache {
         }
     }
 
+    /// Copy one quiescent tenant's immutable data. The authority is unchanged.
+    #[cfg(feature = "s3")]
+    pub fn migrate_sqlite(&self, source: &Path, tenant: &str) -> Result<Stats> {
+        self.remote
+            .as_ref()
+            .ok_or("migration requires S3 workspace storage")?
+            .migrate(source, tenant)
+    }
+
     pub fn open(&self, scope: &str) -> Result<Store> {
         #[cfg(feature = "s3")]
         if let Some(remote) = &self.remote {
@@ -110,7 +119,7 @@ pub struct Store {
     cache: Option<Arc<Mutex<Entries>>>,
 }
 
-fn digest(kind: Kind, data: &[u8]) -> String {
+pub(super) fn digest(kind: Kind, data: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(match kind {
         Kind::Dir => b"regional-dir-v1\0".as_slice(),

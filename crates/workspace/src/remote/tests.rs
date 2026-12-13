@@ -152,3 +152,46 @@ fn failed_stage_never_installs_a_partial_index() {
     tree.finish().unwrap();
     assert_eq!(remote.catalog(A).unwrap().0.rows.len(), 2);
 }
+
+#[test]
+fn migration_preserves_exact_roots_fork_links_and_layers_and_can_resume() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("data");
+    let remote = backend();
+    let src = tmp.path().join("files");
+    let empty = tmp.path().join("empty");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::create_dir(&empty).unwrap();
+    std::fs::write(src.join("cold"), vec![9; CHUNK + 2]).unwrap();
+    let (layer, _) = Store::open_layers(&path, "demo")
+        .unwrap()
+        .import(&src)
+        .unwrap();
+    let store = Store::open(&path, A).unwrap();
+    let (root, _) = store
+        .import_with_layers(&empty, &[("deps", &layer)])
+        .unwrap();
+    store.fork_into(&root, B).unwrap();
+    let (other, _) = Store::open(&path, "agent/other/a")
+        .unwrap()
+        .import(&src)
+        .unwrap();
+    let stats = remote.migrate(&path, "demo").unwrap();
+    assert!(stats.new_objects > 0);
+    assert_eq!(remote.migrate(&path, "demo").unwrap().new_objects, 0);
+    for scope in [A, B] {
+        let mut tree = Tree::open(cold(&remote, scope), &root).unwrap();
+        assert_eq!(tree.read_file("deps/cold").unwrap(), vec![9; CHUNK + 2]);
+    }
+    assert!(Tree::open(cold(&remote, "agent/other/a"), &other).is_err());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute(
+        "UPDATE workspace_artifacts SET body=x'00' WHERE scope=?1",
+        [A],
+    )
+    .unwrap();
+    assert_eq!(
+        remote.migrate(&path, "demo").unwrap_err(),
+        "corrupt workspace artifact"
+    );
+}

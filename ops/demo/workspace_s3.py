@@ -83,6 +83,21 @@ def exercise(tmp, stack):
                 src = worker_dir / "src"
                 src.mkdir()
                 (src / "message").write_text("from-layer")
+                # A separate tree starts on the old local storage backend.
+                local_db = worker_dir / "legacy.sqlite"
+                local_cfg = worker_dir / "legacy.json"
+                local_cfg.write_text(json.dumps(dict(embedded_v8=str(GUEST), tenants=["fixture"],
+                                                     workspace_db=str(local_db))))
+                local_env = {k: v for k, v in env.items() if k not in settings}
+                local_env["REGIONAL_GUEST_CONFIG"] = str(local_cfg)
+                legacy = json.loads(subprocess.check_output(
+                    [BIN / "regional-worker", "import-workspace", "agent/fixture/legacy", src],
+                    cwd=worker_dir, env=local_env, timeout=45))["workspace"]
+                migration = cli("migrate-workspace-artifacts", "fixture", local_db)
+                require(migration["artifacts"]["new_objects"] == 2, "missing migrated data")
+                require(cli("migrate-workspace-artifacts", "fixture", local_db)["artifacts"]["new_objects"] == 0,
+                        "migration replay rewrote data")
+                local_db.unlink()
                 layer = cli("import-layer", "fixture", src)
                 (src / "message").write_text("from-tree")
                 first = cli("import-workspace", "agent/fixture/demo", src, "--layer", "vendor",
@@ -94,6 +109,17 @@ def exercise(tmp, stack):
                 require(api("GET")["workspace"] == first, "uncommitted data visible")
                 continue
             if phase == "second":
+                migrated = "/v1/agent/legacy/workspace"
+                require(api("GET", agent=migrated)["workspace"] == legacy, "migration changed root")
+                require(api("GET", "/files", agent=migrated, path="message") == b"from-layer",
+                        "cold migration lost contents")
+                # Real commit-pinned source archive replaces only the migrated tree.
+                sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+                body = subprocess.check_output(["git", "archive", "--prefix=src/", "--format=tar.gz", sha],
+                                               cwd=ROOT)
+                imported = api("POST", "/imports", body, agent=migrated, repository="fixture/source",
+                               branch="main", commit=sha, id="import", **at(legacy))
+                report["archiveFiles"] = imported["import"]["files"]
                 require(api("GET", "/uploads", id="u")["offsets"] == [0], "upload not recovered")
                 api("PATCH", "/uploads", payload[262144:], id="u", offset=262144)
                 uploaded = api("POST", "/uploads/commit", id="u")["workspace"]
@@ -101,6 +127,9 @@ def exercise(tmp, stack):
                             headers={"Range": "bytes=262143-"}) == payload[262143:], "bad range")
                 command = "cat message vendor/message > combined && wc -c < big"
             elif phase == "third":
+                cargo = subprocess.check_output(["git", "show", sha+":Cargo.toml"], cwd=ROOT)
+                require(api("GET", "/files", agent=migrated, path="Cargo.toml",
+                            head=imported["workspace"]["digest"]) == cargo, "cold archive mismatch")
                 require(api("GET")["workspace"] == previous, "lost committed tree")
                 api("POST", "/fork", id="fork", source="demo", head=previous["digest"],
                     agent="/v1/agent/peer/workspace", **at(peer))

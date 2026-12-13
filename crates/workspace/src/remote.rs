@@ -1,6 +1,7 @@
 //! S3 holds immutable packs and a monotonically growing, conditional index per
 //! agent or layer. A digest is readable only through the selected scope's index.
 //! The owner still controls visibility of roots. Index writes precede publication.
+mod migration;
 #[cfg(test)]
 mod tests;
 mod transport;
