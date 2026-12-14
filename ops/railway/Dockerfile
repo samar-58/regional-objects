@@ -35,5 +35,6 @@ COPY --from=build /extensions/ /
 COPY --from=build /out/ /usr/local/bin/
 # Exercise the final filesystem without relying on a builder's Cargo cache.
 RUN echo '{"command":"echo ready","files":{}}' | regional-embedded-guest --wasm-baseline-only
-COPY ops/railway/start.py /app/start.py
+COPY ops/railway/ /app/
+RUN chmod 755 /app && chmod 444 /app/start.py
 ENTRYPOINT ["python3", "-I", "-u", "/app/start.py"]

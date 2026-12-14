@@ -24,7 +24,20 @@ Create or link a Railway project with an empty service named `runtime` in the `p
 
 Run `ops/railway/deploy.sh` from the repository to upload only the committed source and lockfiles used in the Docker build. This does not push a branch to GitHub. The container listens on Railway's assigned port, checks the embedded guest before opening the listener, and stops if the API or worker exits. A deployment or restart interrupts service while the volume moves.
 
-The startup process prepares a private directory on the volume, drops root privileges, and runs one worker. The Docker build forces the Linux seccomp filter before the guest reads any command. It does not require writable cgroups. Memory and CPU are shared at service level. There is no independent kernel memory budget per guest. Limit this setup to trusted personal testing.
+The startup process prepares a private directory on the volume, drops root privileges, and runs one worker per enabled pool. The Docker build forces the Linux seccomp filter before the guest reads any command. It does not require writable cgroups. Memory and CPU are shared at service level. There is no independent kernel memory budget per guest. Limit this setup to trusted personal testing.
+
+## Native verification for Ferry
+
+Leave `REGIONAL_VERIFIERS` unset for a shell-only deployment. To enable checks, set this variable on the runtime to a JSON array of [verification targets](../../docs/project-verification.md). Each target must belong to `owner` and have a unique, dedicated name. Never reuse a source or a previous project's scratch agent. The launcher provisions each tree once, grants the service token access, and starts the corresponding workers with one shared route file. Only the original workspace slots go to the shell pool. Each accepted check replaces its scratch tree.
+
+For example, set `REGIONAL_VERIFIERS='[{"tenant":"owner","agent":"checks","profile":"bun"}]'` on the runtime and `REGIONAL_CHECK_AGENTS='{"personal":"checks"}'` on Ferry. Add a separate target for each additional project. Without a profile or cache the build runs in a separate BusyBox pool. A Bun profile supports commands such as `bun test`. Frozen installation also requires a matching `bun_cache` layer in this tenant's artifact database. Provision it with the [cache preparation tool](../prepare_bun_cache.py) before adding the binding.
+
+The following are **local inputs to the deployment script**. Supply them on every image rebuild that needs those profiles, including when only the server changed. The script copies the named, checksum-verified images to the temporary Docker context. It excludes unrelated files, archives and host paths. Images live in the container image, outside the persistent workspace volume.
+
+- Set `REGIONAL_BUN_TOOLS` to a [prepared Bun directory](../../qualification/unkernel/durable-bun.md#reproduce) containing `bun` and `debian.erofs`.
+- Set `REGIONAL_CHROMIUM_CONFIG` to the [reviewed browser configuration](../../guests/embedded/README.md#chromium-profile) for a Chromium deployment. Add a target such as `{"tenant":"owner","agent":"screens","profile":"chromium"}` on the runtime. Run the [capture drill](../../docs/project-verification.md#experimental-static-previews) within the target resource limits before setting `REGIONAL_PREVIEW_AGENTS='{"personal":"screens"}'` on Ferry. The browser guest alone is configured for 512 MiB. Leave previews off on a 512 MB service.
+
+For an upgrade, drain pending checks, stage the runtime variable without restarting the old image, then deploy the runtime with its required images. Confirm `/ready`, the reported capabilities, and a check against a known source digest before enabling the matching Ferry mappings. Monitor both memory and volume usage. To disable verification, drain it and remove Ferry's mappings before removing the runtime targets. Existing trees remain on the volume.
 
 Back up the entire volume, including both SQLite databases and any WAL files. Restore them together. Monitor volume usage because unpublished artifacts also occupy space. Never attach the same workspace to two independent owners.
 

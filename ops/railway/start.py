@@ -20,6 +20,55 @@ AUTHORITY = DATA / "authority.sqlite"
 ARTIFACTS = DATA / "artifacts.sqlite"
 AGENT = "personal"
 TENANT = "owner"
+IMAGES = Path(__file__).resolve().parent / "images"
+
+
+def worker_plan(count, targets, directory, images):
+    """Give each scratch agent exactly one route, never the project shell route."""
+    if not 0 <= count <= 32:
+        raise SystemExit("REGIONAL_WORKSPACE_COUNT must be between 0 and 32")
+    if not isinstance(targets, list):
+        raise SystemExit("REGIONAL_VERIFIERS must be a JSON array")
+    pools = {AGENT: "shell", **{f"workspace_{i}": "shell" for i in range(1, count + 1)}}
+    for target in targets:
+        if (not isinstance(target, dict) or target.get("tenant") != TENANT
+                or set(target) - {"tenant", "agent", "profile", "bun_cache"}):
+            raise SystemExit("Invalid personal verifier target")
+        name = target.get("agent")
+        if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name)
+                or name.startswith("workspace_") or name in pools):
+            raise SystemExit("Verifiers require unique non-project agent names")
+        profile = target.get("profile", "bun" if "bun_cache" in target else None)
+        if profile not in (None, "bun", "chromium") or ("bun_cache" in target and profile != "bun"):
+            raise SystemExit("Unsupported verifier profile or cache binding")
+        pools[name] = profile or "build"
+
+    profiles = {"shell": "busybox", "build": "busybox", "bun": "bun", "chromium": "chromium"}
+    routes = directory / "routes.json"
+    routes.write_text(json.dumps([
+        dict(tenant=TENANT, agent=name, pool=pool, profile=profiles[pool])
+        for name, pool in pools.items()
+    ]))
+    workers = {}
+    for pool in dict.fromkeys(pools.values()):
+        guest = dict(embedded_v8=str(GUEST), workspace_db=str(ARTIFACTS), tenants=[TENANT])
+        if profiles[pool] == "busybox":
+            guest["wasm_baseline_only"] = True
+        else:
+            tools = images / pool
+            binary = "chromium.img" if pool == "chromium" else "bun"
+            if not (tools / binary).is_file() or not (tools / "debian.erofs").is_file():
+                raise SystemExit(f"Missing packaged {pool} images")
+            profile = dict(name=pool, directory=str(tools))
+            if pool == "chromium":
+                profile["runtime"] = json.loads((tools / "pin.json").read_bytes())
+            guest["execution_profile"] = profile
+        config = directory / f"guest-{pool}.json"
+        config.write_text(json.dumps(guest))
+        workers[pool] = dict(REGIONAL_DB=str(AUTHORITY), REGIONAL_MODEL="external",
+                             REGIONAL_WORKERS="1", REGIONAL_GUEST_CONFIG=str(config),
+                             REGIONAL_WORKER_ROUTES=str(routes), REGIONAL_WORKER_POOL=pool)
+    return pools, workers
 
 
 def backup_legacy_pair(authority, artifacts):
@@ -75,29 +124,24 @@ def prepare():
     if result["exit_code"] or result["text"] != "ready\n":
         raise SystemExit("Embedded guest failed its startup test")
     backup_legacy_pair(AUTHORITY, ARTIFACTS)
-    config = DATA / "guest.json"
-    config.write_text(json.dumps(dict(embedded_v8=str(GUEST), workspace_db=str(ARTIFACTS),
-                                      tenants=[TENANT], wasm_baseline_only=True)))
-    worker = dict(REGIONAL_DB=str(AUTHORITY), REGIONAL_MODEL="external",
-                  REGIONAL_WORKERS="1", REGIONAL_GUEST_CONFIG=str(config))
     count = int(os.environ.get("REGIONAL_WORKSPACE_COUNT", "0"))
-    if not 0 <= count <= 32:
-        raise SystemExit("REGIONAL_WORKSPACE_COUNT must be between 0 and 32")
-    names = [AGENT] + [f"workspace_{i}" for i in range(1, count + 1)]
-    for name in names:
+    targets = json.loads(os.environ.get("REGIONAL_VERIFIERS", "[]"))
+    pools, workers = worker_plan(count, targets, DATA, IMAGES)
+    for name in pools:
         setup = subprocess.run([WORKER, "import-workspace", f"agent/{TENANT}/{name}"],
-                               env=worker, capture_output=True, text=True, timeout=30)
+                               env=workers["shell"], capture_output=True, text=True, timeout=30)
         if setup.returncode and setup.stderr.strip() != "agent already has a tree":
             raise SystemExit(f"Workspace setup failed for {name}: {setup.stderr.strip()}")
-    grants = [dict(kind="agent", name=name) for name in names]
+    grants = [dict(kind="agent", name=name) for name in pools]
     server = dict(REGIONAL_DB=str(AUTHORITY), REGIONAL_WORKSPACE_DB=str(ARTIFACTS), REGIONAL_BIND=f"0.0.0.0:{port}",
+                  REGIONAL_VERIFIERS=json.dumps(targets),
                   REGIONAL_CREDENTIALS=json.dumps([dict(tenant=TENANT, token=token, external_tools=True)]),
                   REGIONAL_OBJECT_GRANTS=json.dumps([dict(tenant=TENANT, objects=grants)]))
-    return worker, server
+    return workers, server
 
 
 def main():
-    worker, server = prepare()
+    workers, server = prepare()
     stopping = False
 
     def stop(*_):
@@ -108,9 +152,10 @@ def main():
     signal.signal(signal.SIGINT, stop)
     children = []
     try:
-        children.append(subprocess.Popen([WORKER], env=worker))
+        for worker in workers.values():
+            children.append(subprocess.Popen([WORKER], env=worker))
         children.append(subprocess.Popen([SERVER], env=server))
-        print("Guest startup test passed. Serving personal workspace.")
+        print("Guest startup test passed. Worker pools:", ", ".join(workers))
         while not stopping:
             for child in children:
                 if child.poll() is not None:

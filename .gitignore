@@ -1,4 +1,5 @@
 target/
+/ops/railway/images/
 __pycache__/
 /crates/*/Cargo.lock
 
