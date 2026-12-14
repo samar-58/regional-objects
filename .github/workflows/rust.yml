@@ -7,6 +7,32 @@ permissions:
   contents: read
 
 jobs:
+  embedded-guest:
+    # The V8 binary is a separate Cargo workspace. Match the Linux deployment.
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      CARGO_BUILD_JOBS: 3
+      CARGO_PROFILE_RELEASE_STRIP: debuginfo
+      RUSTUP_TOOLCHAIN: 1.100.0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt
+      - run: npm ci --ignore-scripts --prefix guest-shell
+      - name: Build and test the isolated Linux guest
+        working-directory: guests/embedded
+        run: |
+          cargo fmt --check
+          cargo build --locked --release --features require-linux-sandbox
+          cargo test --locked --release --features require-linux-sandbox
+      - name: Exercise the shared shell contract through the release binary
+        run: |
+          export REGIONAL_TEST_GUEST_BIN="$PWD/guests/embedded/target/release/regional-embedded-guest"
+          npm test --prefix guest-shell
+
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 30
