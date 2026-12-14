@@ -63,6 +63,117 @@ fn disabled_github_integration_rejects_grants_at_startup() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("requires the github feature"));
 }
 
+#[cfg(unix)]
+#[test]
+fn shared_worker_waits_before_claiming_and_restores_queued_work_after_restart() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("regional.sqlite");
+    let pause = dir.path().join("pause");
+    let routes = dir.path().join("routes");
+    let pools = dir.path().join("pools");
+    let runner = |name: &str, wait: &str| {
+        let executable = dir.path().join(name);
+        let result = json!({"text":name,"files":{},"exit_code":0});
+        fs::write(
+            &executable,
+            format!("#!/bin/sh\ncat >/dev/null\n{wait}\necho '{result}'\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let file = executable.with_extension("json");
+        fs::write(
+            &file,
+            json!({"embedded_v8":executable,"tenants":["a","b"]}).to_string(),
+        )
+        .unwrap();
+        json!({"pool":name,"guest_config":file})
+    };
+    fs::write(
+        &pools,
+        json!([
+            runner(
+                "shell",
+                r#"while test -f "$0" && ! test -f "$0.release"; do sleep 0.05; done"#
+            ),
+            runner("build", "")
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        &routes,
+        json!([
+            {"tenant":"a","agent":"source","pool":"shell","profile":"busybox"},
+            {"tenant":"b","agent":"cancel","pool":"build","profile":"busybox"},
+            {"tenant":"b","agent":"checks","pool":"build","profile":"busybox"}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let rt = Runtime::open(&db).unwrap();
+    let source = "agent/a/source";
+    let checks = "agent/b/checks";
+    let cancel = "agent/b/cancel";
+    let unknown = "agent/b/unassigned";
+    for key in [source, checks, cancel, unknown] {
+        rt.send(
+            key,
+            "start",
+            json!({"op":"run_tools","run_id":"r","tools":[{"op":"exec","command":"echo test"}]}),
+        )
+        .unwrap();
+    }
+    let launch = || {
+        Worker(
+            Command::new(env!("CARGO_BIN_EXE_regional-worker"))
+                .env_clear()
+                .env("REGIONAL_DB", &db)
+                .env("REGIONAL_MODEL", "external")
+                .env("REGIONAL_WORKERS", "1")
+                .env("REGIONAL_PAUSE_FILE", &pause)
+                .env("REGIONAL_WORKER_ROUTES", &routes)
+                .env("REGIONAL_WORKER_POOLS", &pools)
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let call = |key| rt.inspect(key).unwrap().unwrap()["calls"][0].clone();
+    let wait = |key, state: &str| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while call(key)["status"] != state {
+            assert!(Instant::now() < deadline, "{key} did not reach {state}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let first = launch();
+    wait(source, "started");
+    thread::sleep(Duration::from_millis(750)); // allow another discovery tick
+    for key in [checks, cancel, unknown] {
+        let waiting = call(key);
+        assert_eq!(waiting["status"], "pending");
+        assert!(waiting["offline"].is_null());
+    }
+    rt.send(cancel, "stop", json!({"op":"cancel","run_id":"r"}))
+        .unwrap();
+    fs::write(&pause, []).unwrap();
+    fs::write(dir.path().join("shell.release"), []).unwrap();
+    wait(source, "completed");
+    assert_eq!(call(source)["result"]["text"], "shell");
+    drop(first);
+    assert_eq!(call(checks)["status"], "pending");
+    fs::remove_file(&pause).unwrap();
+    let _replacement = launch();
+    wait(checks, "completed");
+    assert_eq!(call(checks)["result"]["text"], "build");
+    assert_eq!(call(checks)["offline"]["attempt"], 1);
+    assert_eq!(
+        rt.inspect(cancel).unwrap().unwrap()["runs"][0]["status"],
+        "cancelled"
+    );
+    assert_eq!(call(unknown)["status"], "pending");
+}
+
 #[test]
 fn paused_worker_resumes_and_drains() {
     let dir = tempfile::tempdir().unwrap();

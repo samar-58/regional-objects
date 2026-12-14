@@ -49,7 +49,7 @@ def worker_plan(count, targets, directory, images):
         dict(tenant=TENANT, agent=name, pool=pool, profile=profiles[pool])
         for name, pool in pools.items()
     ]))
-    workers = {}
+    bindings = []
     for pool in dict.fromkeys(pools.values()):
         guest = dict(embedded_v8=str(GUEST), workspace_db=str(ARTIFACTS), tenants=[TENANT])
         if profiles[pool] == "busybox":
@@ -65,10 +65,47 @@ def worker_plan(count, targets, directory, images):
             guest["execution_profile"] = profile
         config = directory / f"guest-{pool}.json"
         config.write_text(json.dumps(guest))
-        workers[pool] = dict(REGIONAL_DB=str(AUTHORITY), REGIONAL_MODEL="external",
-                             REGIONAL_WORKERS="1", REGIONAL_GUEST_CONFIG=str(config),
-                             REGIONAL_WORKER_ROUTES=str(routes), REGIONAL_WORKER_POOL=pool)
-    return pools, workers
+        bindings.append(dict(pool=pool, guest_config=str(config)))
+    # Reserve one slot across the whole service. Distinct pool processes with
+    # one slot each could launch a Bun guest and a shell at the same time.
+    configs = directory / "pools.json"
+    configs.write_text(json.dumps(bindings))
+    worker = dict(REGIONAL_DB=str(AUTHORITY), REGIONAL_MODEL="external",
+                  REGIONAL_WORKERS="1", REGIONAL_WORKER_POOLS=str(configs),
+                  REGIONAL_WORKER_ROUTES=str(routes))
+    return pools, worker
+
+
+class VolumeMonitor:
+    """Observe the mount without opening the databases or walking project files."""
+
+    def __init__(self):
+        self.next_sample = self.next_log = 0
+        self.previous = None
+
+    def poll(self, now):
+        if now < self.next_sample:
+            return
+        self.next_sample = now + 30
+        status, metrics = "unknown", {}
+        try:
+            fs = os.statvfs(DATA)
+            # Exclude blocks reserved for root. The runtime writes as uid 10001.
+            used = (fs.f_blocks - fs.f_bfree) * fs.f_frsize
+            available = max(0, fs.f_bavail) * fs.f_frsize
+            if used >= 0 and used + available > 0:
+                percent = 100 * used // (used + available)
+                status = "critical" if percent >= 90 else "warning" if percent >= 75 else "ok"
+                metrics = dict(used_bytes=used, available_bytes=available, used_percent=percent)
+        except OSError:
+            # Keep the supervisor alive and omit details about the filesystem.
+            pass
+        if status != self.previous or now >= self.next_log:
+            level = {"ok": "info", "critical": "error"}.get(status, "warn")
+            print(json.dumps(dict(event="runtime_volume", level=level, status=status, **metrics)),
+                  flush=True)
+            self.previous = status
+            self.next_log = now + (3600 if status == "ok" else 300)
 
 
 def backup_legacy_pair(authority, artifacts):
@@ -95,7 +132,7 @@ def backup_legacy_pair(authority, artifacts):
     print("Verified pre-upgrade authority and artifact backups", flush=True)
 
 
-def prepare():
+def prepare(monitor):
     os.umask(0o077)
     port = int(os.environ.get("PORT", "8080"))
     if not 1 <= port <= 65535:
@@ -114,6 +151,7 @@ def prepare():
         os.setgid(10001)
         os.setuid(10001)
     os.chdir(DATA)
+    monitor.poll(time.monotonic())
     if AUTHORITY.exists() != ARTIFACTS.exists():
         raise SystemExit("Database pair incomplete. Restore both files from the same backup.")
     # Fail before serving if the host cannot run our mandatory seccomp build.
@@ -126,10 +164,11 @@ def prepare():
     backup_legacy_pair(AUTHORITY, ARTIFACTS)
     count = int(os.environ.get("REGIONAL_WORKSPACE_COUNT", "0"))
     targets = json.loads(os.environ.get("REGIONAL_VERIFIERS", "[]"))
-    pools, workers = worker_plan(count, targets, DATA, IMAGES)
+    pools, worker = worker_plan(count, targets, DATA, IMAGES)
+    setup_env = dict(REGIONAL_DB=str(AUTHORITY), REGIONAL_GUEST_CONFIG=str(DATA / "guest-shell.json"))
     for name in pools:
         setup = subprocess.run([WORKER, "import-workspace", f"agent/{TENANT}/{name}"],
-                               env=workers["shell"], capture_output=True, text=True, timeout=30)
+                               env=setup_env, capture_output=True, text=True, timeout=30)
         if setup.returncode and setup.stderr.strip() != "agent already has a tree":
             raise SystemExit(f"Workspace setup failed for {name}: {setup.stderr.strip()}")
     grants = [dict(kind="agent", name=name) for name in pools]
@@ -137,11 +176,12 @@ def prepare():
                   REGIONAL_VERIFIERS=json.dumps(targets),
                   REGIONAL_CREDENTIALS=json.dumps([dict(tenant=TENANT, token=token, external_tools=True)]),
                   REGIONAL_OBJECT_GRANTS=json.dumps([dict(tenant=TENANT, objects=grants)]))
-    return workers, server
+    return worker, server
 
 
 def main():
-    workers, server = prepare()
+    monitor = VolumeMonitor()
+    worker, server = prepare(monitor)
     stopping = False
 
     def stop(*_):
@@ -152,14 +192,14 @@ def main():
     signal.signal(signal.SIGINT, stop)
     children = []
     try:
-        for worker in workers.values():
-            children.append(subprocess.Popen([WORKER], env=worker))
+        children.append(subprocess.Popen([WORKER], env=worker))
         children.append(subprocess.Popen([SERVER], env=server))
-        print("Guest startup test passed. Worker pools:", ", ".join(workers))
+        print("Guest startup test passed. One shared worker slot across all pools.")
         while not stopping:
             for child in children:
                 if child.poll() is not None:
                     raise SystemExit(f"{child.args[0].name} exited unexpectedly ({child.returncode})")
+            monitor.poll(time.monotonic())
             time.sleep(0.25)
     finally:
         for child in reversed(children):

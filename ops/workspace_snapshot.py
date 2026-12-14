@@ -165,10 +165,15 @@ def export_pair(authority, artifacts, destination):
                 src.backup(dst)
         with closing(sqlite3.connect(head)) as db:
             agents = roots(db)
+        # Measure closed copies so committed WAL pages count and live writes
+        # cannot distort the before/after comparison.
+        captured = data.stat().st_size
         with closing(sqlite3.connect(data)) as db:
             removed = compact(db, agents)
         data.chmod(0o600)
-        manifest = {"agents": len(agents), "removedArtifacts": removed, "sha256": {}}
+        manifest = {"agents": len(agents), "removedArtifacts": removed, "sha256": {},
+                    "authorityBytes": head.stat().st_size, "capturedArtifactBytes": captured,
+                    "compactedArtifactBytes": data.stat().st_size}
         for path in [head, data]:
             with path.open("rb") as file:
                 os.fsync(file.fileno())

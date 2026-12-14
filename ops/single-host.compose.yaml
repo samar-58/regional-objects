@@ -1,0 +1,23 @@
+name: regional-objects
+services:
+  runtime:
+    image: ${REGIONAL_IMAGE:?Set REGIONAL_IMAGE to the locally built image tag}
+    pull_policy: never
+    restart: unless-stopped
+    stop_grace_period: 20s
+    environment:
+      REGIONAL_TOKEN: ${REGIONAL_TOKEN:?Load the private runtime token}
+      REGIONAL_WORKSPACE_COUNT: ${REGIONAL_WORKSPACE_COUNT:-0}
+      REGIONAL_VERIFIERS: ${REGIONAL_VERIFIERS:-[]}
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - data:/data
+    healthcheck:
+      test: ["CMD", "python3", "-I", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/ready', timeout=3).close()"]
+      interval: 30s
+      timeout: 5s
+      start_period: 90s
+      retries: 3
+volumes:
+  data:

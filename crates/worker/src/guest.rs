@@ -141,6 +141,10 @@ impl Config {
         let Some(path) = env::var_os("REGIONAL_GUEST_CONFIG") else {
             return Ok(None);
         };
+        Self::from_file(std::path::Path::new(&path), None).map(Some)
+    }
+
+    pub fn from_file(path: &std::path::Path, shared: Option<&Self>) -> Result<Self> {
         let mut config: Self =
             serde_json::from_reader(fs::File::open(path).map_err(|e| e.to_string())?)
                 .map_err(|_| "invalid REGIONAL_GUEST_CONFIG")?;
@@ -194,7 +198,15 @@ impl Config {
                 return Err("invalid guest tenant".into());
             }
         }
-        config.cache = ArtifactCache::configured(config.database().map(ToOwned::to_owned))?;
+        // The cache keys include the workspace scope. Bound retained artifact
+        // bytes once per process even when several execution profiles are warm.
+        config.cache = match shared {
+            Some(other) if other.database() != config.database() => {
+                return Err("shared worker pools require the same workspace database".into());
+            }
+            Some(other) => other.cache.clone(),
+            None => ArtifactCache::configured(config.database().map(ToOwned::to_owned))?,
+        };
         if config.cache.is_some() && !matches!(config.engine, Engine::Embedded { .. }) {
             return Err("tree workspaces require embedded_v8".into());
         }
@@ -214,7 +226,7 @@ impl Config {
         config.image_digest = config
             .fingerprint()
             .map_err(|e| format!("offline guest deployment: {e}"))?;
-        Ok(Some(config))
+        Ok(config)
     }
 
     // Hash the installed bytes once per immutable deployment. Exclude absolute

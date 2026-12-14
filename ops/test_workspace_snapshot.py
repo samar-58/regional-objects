@@ -104,6 +104,27 @@ class SnapshotTest(unittest.TestCase):
         export_pair(owner, artifacts, backup)
         return backup, work / "restored"
 
+    def test_compaction_reports_file_sizes_and_only_reclaims_space_in_copy(self):
+        root = self.put(A, "dir", b"{}")
+        self.put(A, "file", b"x" * (256 << 10))
+        state = {"runs": [], "workspace": {"digest": root}, "versions": {"recent": [], "checkpoints": {}}}
+        authority, artifacts = self.pair([(A, 10, state)])
+        original = artifacts.read_bytes()
+        backup = authority.parent / "backup"
+        report = export_pair(authority, artifacts, backup)
+        self.assertEqual(report["removedArtifacts"], 1)
+        self.assertEqual(report["capturedArtifactBytes"], len(original))
+        self.assertLess(report["compactedArtifactBytes"], report["capturedArtifactBytes"])
+        self.assertEqual(report["compactedArtifactBytes"], (backup / "artifacts.sqlite").stat().st_size)
+        self.assertEqual(report["authorityBytes"], (backup / "authority.sqlite").stat().st_size)
+        self.assertEqual(report, json.loads((backup / "manifest.json").read_bytes()))
+        self.assertEqual(artifacts.read_bytes(), original)
+        pin = hashlib.sha256((backup / "manifest.json").read_bytes()).hexdigest()
+        destination = authority.parent / "new"
+        restore_pair(backup, destination, pin)
+        self.assertEqual(inventory(destination / "authority.sqlite", destination / "artifacts.sqlite")
+                         ["unreferenced"]["artifacts"], 0)
+
     def test_inventory_matches_compaction_without_changing_sources(self):
         # Five distinct roots. The same physical blob is reached from every pin.
         blob = self.put(A, "file", b"shared")

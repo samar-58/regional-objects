@@ -1,0 +1,10 @@
+{
+  "name": "offline-react",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@jridgewell/resolve-uri": "3.0.0",
+    "@jridgewell/trace-mapping": "0.3.31",
+    "react": "19.1.1"
+  }
+}

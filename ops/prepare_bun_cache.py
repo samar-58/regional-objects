@@ -16,7 +16,9 @@ import tempfile
 from pathlib import Path
 
 # Only ordinary npm resolutions. No aliases, git, links or platform packages.
-SPEC = re.compile(r"([a-z0-9][a-z0-9_.-]*)@(\d+\.\d+\.\d+)")
+PART = r"[a-z0-9][a-z0-9_.-]*"
+NAME = re.compile(rf"(?:@{PART}/)?{PART}")
+SPEC = re.compile(rf"({NAME.pattern})@([0-9]+\.[0-9]+\.[0-9]+)")
 MAX_FILE = 8 << 20
 MAX_TOTAL = 64 << 20
 
@@ -39,20 +41,46 @@ def records(raw):
     text = re.sub(r'"(?:[^"\\]|\\.)*"|,(?=\s*[}\]])', lambda m: "" if m[0] == "," else m[0],
                   raw.decode("utf-8"))
     lock = json.loads(text, object_pairs_hook=unique)
-    if lock.get("lockfileVersion") != 1 or list(lock.get("workspaces", {})) != [""]:
+    if (not isinstance(lock, dict) or lock.get("lockfileVersion") != 1
+            or not isinstance(lock.get("workspaces"), dict) or list(lock["workspaces"]) != [""]):
         raise ValueError("expected a single-project Bun v1 text lockfile")
     packages = lock.get("packages")
     if not isinstance(packages, dict) or not 1 <= len(packages) <= 256:
         raise ValueError("expected 1 to 256 locked npm packages")
+    # Bun's keys are installation locations. A nested package can have several
+    # locations but only one cache directory per exact package and version.
+    versions = {}
+    nested = []
     for key, entry in packages.items():
         if not isinstance(entry, list) or len(entry) != 4 or not isinstance(entry[0], str):
             raise ValueError("unsupported lock entry")
         spec, registry, meta, integrity = entry
         matched = SPEC.fullmatch(spec)
-        if (not matched or key != matched[1] or registry != "" or not isinstance(meta, dict)
+        # npm names have a 214-byte limit. A cache entry must also fit in
+        # the workspace's 255-byte component budget after Bun's suffix.
+        if (not matched or len(matched[1]) > 214 or len(spec + "@@@1") > 255
+                or registry != "" or not isinstance(meta, dict)
                 or set(meta) - {"dependencies"} or not isinstance(integrity, str)):
             raise ValueError(f"unsupported npm dependency: {key}")
-        yield matched[1], matched[2], integrity
+        name, version = matched.groups()
+        deps = meta.get("dependencies", {})
+        if not isinstance(deps, dict) or any(not NAME.fullmatch(k) or not isinstance(v, str)
+                                             for k, v in deps.items()):
+            raise ValueError(f"invalid npm dependencies for {key}")
+        if key != name:
+            # Strip one whole name, including its scope. Never use a lock
+            # location as a path on the preparation host.
+            parent, slash, tail = key.rpartition("/" + name)
+            if not slash or tail or parent not in packages:
+                raise ValueError(f"unsupported npm dependency: {key}")
+            nested.append((parent, name))
+        if versions.setdefault((name, version), (deps, integrity)) != (deps, integrity):
+            raise ValueError(f"conflicting npm resolutions for {spec}")
+    for parent, name in nested:
+        if name not in packages[parent][2].get("dependencies", {}):
+            raise ValueError(f"undeclared nested dependency: {parent}/{name}")
+    for (name, version), (_, integrity) in versions.items():
+        yield name, version, integrity
 
 
 def unpack(raw, destination, budget):
@@ -62,7 +90,7 @@ def unpack(raw, destination, budget):
         data = compressed.read(budget + 1)
     if len(data) > budget:
         raise ValueError("cache exceeds 64 MiB expanded archive budget")
-    destination.mkdir()
+    destination.mkdir(parents=True)
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
         for item in archive:
             parts = item.name.split("/")
@@ -81,11 +109,17 @@ def unpack(raw, destination, budget):
 
 
 def prepare(project, archives, directory):
+    if directory.is_symlink() or any(directory.iterdir()):
+        raise ValueError("expected an empty cache directory")
     manifest = read(project / "package.json")
     lock = read(project / "bun.lock")
     budget = MAX_TOTAL
     for name, version, integrity in records(lock):
-        raw = read(archives / f"{name}-{version}.tgz")
+        # @scope/pkg uses @scope/pkg-version.tgz, distinct from scope-pkg.
+        archive = archives / f"{name}-{version}.tgz"
+        if archive.parent.is_symlink():
+            raise ValueError("expected a regular archive directory")
+        raw = read(archive)
         actual = "sha512-" + base64.b64encode(hashlib.sha512(raw).digest()).decode()
         if actual != integrity:
             raise ValueError(f"integrity mismatch for {name}@{version}")

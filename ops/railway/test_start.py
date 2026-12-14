@@ -1,14 +1,18 @@
-"""Exercise upgrade backups with committed WAL data and an interrupted restart."""
+"""Exercise Railway routing, volume pressure reporting and upgrade backups."""
 from contextlib import closing
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from stage import stage
-from start import backup_legacy_pair, worker_plan
+from start import VolumeMonitor, backup_legacy_pair, worker_plan
 
 
 class RoutingTest(unittest.TestCase):
@@ -19,21 +23,30 @@ class RoutingTest(unittest.TestCase):
         self.images = self.root / "ops/railway/images"
         self.owner = dict(tenant="owner", agent="checks")
 
-    def test_only_explicit_targets_get_distinct_workers(self):
-        pools, workers = worker_plan(1, [], self.root, self.images)
+    def bindings(self, worker):
+        self.assertEqual(worker["REGIONAL_WORKERS"], "1")
+        self.assertEqual(worker["REGIONAL_WORKER_ROUTES"], str(self.root / "routes.json"))
+        self.assertNotIn("REGIONAL_GUEST_CONFIG", worker)
+        self.assertNotIn("REGIONAL_WORKER_POOL", worker)
+        self.assertNotIn("REGIONAL_TOKEN", worker)
+        self.assertNotIn("REGIONAL_CREDENTIALS", worker)
+        self.assertNotIn("REGIONAL_VERIFIERS", worker)
+        labels = json.loads(Path(worker["REGIONAL_WORKER_POOLS"]).read_bytes())
+        bindings = {item["pool"]: Path(item["guest_config"]) for item in labels}
+        self.assertEqual(len(bindings), len(labels))
+        return bindings
+
+    def test_all_routed_profiles_share_one_worker_slot(self):
+        pools, worker = worker_plan(1, [], self.root, self.images)
         self.assertEqual(pools, {"personal": "shell", "workspace_1": "shell"})
-        self.assertEqual(list(workers), ["shell"])
-        pools, workers = worker_plan(1, [self.owner], self.root, self.images)
+        self.assertEqual(list(self.bindings(worker)), ["shell"])
+        pools, worker = worker_plan(1, [self.owner], self.root, self.images)
         self.assertEqual(pools["checks"], "build")
-        self.assertEqual(set(workers), {"shell", "build"})
+        bindings = self.bindings(worker)
+        self.assertEqual(set(bindings), {"shell", "build"})
+        self.assertEqual(bindings["shell"], self.root / "guest-shell.json")
         routes = json.loads((self.root / "routes.json").read_bytes())
         self.assertEqual({r["agent"]: r["pool"] for r in routes}, pools)
-        for pool, worker in workers.items():
-            self.assertEqual(worker["REGIONAL_WORKER_POOL"], pool)
-            self.assertEqual(worker["REGIONAL_WORKER_ROUTES"], str(self.root / "routes.json"))
-            self.assertNotIn("REGIONAL_TOKEN", worker)
-            self.assertNotIn("REGIONAL_CREDENTIALS", worker)
-            self.assertNotIn("REGIONAL_VERIFIERS", worker)
 
     def test_reject_overlaps_missing_images_and_unsupported_targets(self):
         for targets in [self.owner, [self.owner, self.owner], [None],
@@ -63,10 +76,12 @@ class RoutingTest(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.images.rglob("*") if p.is_file()),
                          ["bun", "chromium.img", "debian.erofs", "debian.erofs", "pin.json"])
         targets = [dict(self.owner, profile="bun"), dict(self.owner, agent="screens", profile="chromium")]
-        pools, workers = worker_plan(0, targets, self.root, self.images)
+        pools, worker = worker_plan(0, targets, self.root, self.images)
+        bindings = self.bindings(worker)
+        self.assertEqual(set(bindings), {"shell", "bun", "chromium"})
         self.assertEqual(pools, {"personal": "shell", "checks": "bun", "screens": "chromium"})
         for name in ("chromium", "bun"):
-            guest = json.loads(Path(workers[name]["REGIONAL_GUEST_CONFIG"]).read_bytes())
+            guest = json.loads(bindings[name].read_bytes())
             profile = guest["execution_profile"]
             self.assertEqual(profile["name"], name)
             self.assertEqual(profile["directory"], str(self.images / name))
@@ -87,6 +102,88 @@ class RoutingTest(unittest.TestCase):
                     (path / "bun").write_bytes(b"bad")
                 with self.assertRaises(ValueError):
                     stage(path, {"REGIONAL_BUN_TOOLS": tmp})
+
+
+class ContextTest(unittest.TestCase):
+    def test_private_portable_context_uses_no_uploader_and_refuses_overwrites(self):
+        repo = Path(__file__).resolve().parents[2]
+        if not (repo / ".git").exists():
+            self.skipTest("Packaging requires a Git checkout")
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            context = directory / "offline build"
+            # Even a regression into the upload branch must stay offline.
+            cli = directory / "bunx"
+            cli.write_text('#!/bin/sh\ntouch "$MARKER"\nexit 1\n')
+            cli.chmod(0o700)
+            marker = directory / "attempted"
+            env = dict(PATH=f"{tmp}:{os.environ['PATH']}", MARKER=str(marker))
+
+            def prepare(*args, **extra):
+                return subprocess.run(["bash", "ops/railway/deploy.sh", *args], env={**env, **extra},
+                                      cwd=repo, capture_output=True, text=True)
+
+            result = prepare("--prepare", context)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(context.stat().st_mode & 0o077, 0)
+            self.assertEqual((context / "Dockerfile").read_bytes(),
+                             (context / "ops/railway/Dockerfile").read_bytes())
+            for script in ["workspace_snapshot", "workspace_inventory", "workspace_restore", "local_snapshot"]:
+                self.assertTrue((context / f"ops/{script}.py").is_file())
+            self.assertFalse((context / ".git").exists())
+            self.assertFalse((context / "ops/railway/images").exists())
+            (context / "private").touch()
+            self.assertNotEqual(prepare("--prepare", context).returncode, 0)
+            self.assertTrue((context / "private").is_file())
+            self.assertEqual(prepare("--prepare").returncode, 2)
+            self.assertEqual(prepare("--unknown", context).returncode, 2)
+            missing = directory / "failed"
+            self.assertNotEqual(prepare("--prepare", missing, REGIONAL_BUN_TOOLS=tmp).returncode, 0)
+            self.assertFalse(missing.exists())
+            self.assertFalse(marker.exists())
+
+
+class VolumeTest(unittest.TestCase):
+    @staticmethod
+    def blocks(used):
+        # Ten of 110 blocks are reserved for root.
+        return SimpleNamespace(f_blocks=110, f_bfree=110-used, f_bavail=100-used, f_frsize=4096)
+
+    def test_pressure_and_recovery_account_for_reserved_space(self):
+        monitor = VolumeMonitor()
+        with patch("start.os.statvfs") as sample, patch("builtins.print") as log:
+            for i, used in enumerate([74, 75, 89, 90, 101, 85, 32]):
+                sample.return_value = self.blocks(used)
+                monitor.poll(i*30)
+            messages = [json.loads(c.args[0]) for c in log.call_args_list]
+        self.assertEqual([item["status"] for item in messages],
+                         ["ok", "warning", "critical", "warning", "ok"])
+        self.assertEqual(messages[2], dict(event="runtime_volume", level="error", status="critical",
+                                           used_bytes=90*4096, available_bytes=10*4096, used_percent=90))
+
+    def test_cheap_sampling_and_rate_limited_reminders(self):
+        monitor = VolumeMonitor()
+        with patch("start.os.statvfs", return_value=self.blocks(30)) as sample, \
+                patch("builtins.print") as log:
+            for tick in range(3600*4+1):
+                monitor.poll(tick/4)
+            self.assertEqual(sample.call_count, 121)
+            self.assertEqual(log.call_count, 2)
+            sample.return_value = self.blocks(85)
+            for t in [3630, 3900, 3930]:
+                monitor.poll(t)
+            self.assertEqual(log.call_count, 4)
+
+    def test_unavailable_metrics_do_not_leak_details_or_stop_supervision(self):
+        zero = SimpleNamespace(f_blocks=0, f_bfree=0, f_bavail=0, f_frsize=4096)
+        samples = [OSError("/sensitive/path"), zero, self.blocks(101)]
+        with patch("start.os.statvfs", side_effect=samples), patch("builtins.print") as log:
+            monitor = VolumeMonitor()
+            for t in [0, 30, 60]:
+                monitor.poll(t)
+            unknown, full = [json.loads(c.args[0]) for c in log.call_args_list]
+        self.assertEqual(unknown, dict(event="runtime_volume", level="warn", status="unknown"))
+        self.assertEqual((full["status"], full["available_bytes"]), ("critical", 0))
 
 
 class BackupTest(unittest.TestCase):

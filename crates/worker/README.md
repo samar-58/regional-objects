@@ -41,13 +41,29 @@ REGIONAL_WORKER_ROUTES=/etc/regional/routes.json REGIONAL_WORKER_POOL=data \
 - `host` means no guest configuration. `inline` means the Node SDK host. `busybox` selects embedded V8 without a toolchain. `node`, `python`, `bun` and `chromium` select a pinned embedded toolchain. The worker checks its configured profile. A retry also needs the exact original fingerprint and access to the workspace.
 - Routing controls placement only. It grants no provider or guest access. The worker credential remains trusted across tenants, and the owner does not enforce the worker's route file. Keep execution settings, model and tool grants, and budgets consistent within a pool.
 
-With **both variables unset**, a worker still considers the full queue. A missing local grant leaves a queued call pending for another worker. This can keep a key visible on every discovery pass. A worker with the relevant grant still enforces its run budget. Use identical configurations for workers sharing an unrouted queue. An unrouted worker can claim fresh work intended for another profile.
+With **all routing variables unset**, a worker still considers the full queue. A missing local grant leaves a queued call pending for another worker. This can keep a key visible on every discovery pass. A worker with the relevant grant still enforces its run budget. Use identical configurations for workers sharing an unrouted queue. An unrouted worker can claim fresh work intended for another profile.
 
 An explicitly assigned worker can enforce a revoked grant before dispatch. It sends `cancel_pending` for the exact pending call and previous attempt. The owner cancels the run only if that call is still next and unclaimed at the observed attempt. A delayed denial cannot cancel a later call or a replacement attempt. A client can still cancel the whole run.
 
 The [scheduler](src/schedule.rs) keeps separate queues for tenants and for objects within a tenant. Names first seen together enter in lexical order. Later arrivals join behind waiting names. Each admitted tenant and object rotates to the back. Busy tenants keep their position. This protects continuously visible work within one live worker. Discovery gaps, restarts and other workers have independent scheduling state.
 
 **Rollout.** Drain old workers, upgrade owners, then start the new workers with a consistent policy. Restart to change routes. Old workers can still claim the wrong profile and older local workers can cancel runs unconditionally. To remove routing, first drain the mixed pools and restore a single compatible configuration. See the [qualification results](../../qualification/unkernel/worker-selection.md).
+
+### Sharing a worker across guest pools
+
+To bound concurrent work on a small machine, run one process with `REGIONAL_WORKERS=1`, `REGIONAL_WORKER_ROUTES` as above and `REGIONAL_WORKER_POOLS` set to the path of a JSON file. Omit `REGIONAL_WORKER_POOL` and `REGIONAL_GUEST_CONFIG` for this process. The following bindings match the example routes.
+
+```json
+[
+  {"pool":"data","guest_config":"/etc/regional/python.json"},
+  {"pool":"frontend","guest_config":"/etc/regional/bun.json"},
+  {"pool":"shell","guest_config":"/etc/regional/busybox.json"}
+]
+```
+
+Provide one absolute guest configuration path per named pool. Each profile and tenant grant stays separate. All pools in this process must use the same workspace database or the same process-wide storage backend. They share a single scope-keyed artifact cache. Host-only pools still need a separate deployment. Administrative subcommands such as `import-workspace` continue to use a single `REGIONAL_GUEST_CONFIG`.
+
+The shared scheduler selects an eligible object in the usual rotation before claiming its call. A queued call stays pending and cancellable without starting its attempt or alarm. The client’s deadline can still expire while queued. A slot also covers host tools and model calls. This limit applies to one process, so stop old pool workers first. Increasing `REGIONAL_WORKERS` allows multiple tenants to run in parallel. A single guest can still exceed the service memory limit.
 
 ## Model configuration
 
@@ -114,7 +130,7 @@ For the [experimental offline Python project](../../qualification/unkernel/durab
 
 For the [experimental offline Bun project](../../qualification/unkernel/durable-bun.md), use `"bun_toolchain": "/opt/regional/bun"` with embedded V8 and workspace storage. Supply the verified Linux arm64 `bun` and `debian.erofs` in that immutable directory. Bun runs inside a 192 MiB guest. Prepare locked dependencies as a separate project layer.
 
-Choose one profile per worker. Omit all toolchain options for BusyBox. The small BusyBox host memory budgets below are insufficient for these developer profiles.
+Choose one profile per guest configuration. Omit all toolchain options for BusyBox. The small BusyBox host memory budgets below are insufficient for these developer profiles.
 
 Deploy a matching worker and guest together. The worker verifies both images before the first launch and retains their block digests. Each attempt opens its own files. The worker verifies each requested 128 KiB block before sending it over the private pipe. The guest keeps up to 2 MiB per image and exits after one command. A failed image read discards the private workspace changes. See the [measurements and limits](../../qualification/unkernel/node-startup.md). For the eager control or rollback, set `"eager_node_images": true` alongside `node_toolchain` to load and verify both full buffers in every child. Drain active attempts before changing mode or binary. Both affect retry identity.
 

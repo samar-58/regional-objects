@@ -21,6 +21,8 @@ shasum -a 256 /backups/pair-001/manifest.json
 
 The tool captures both databases under writer locks and compacts only the copy. It checks published snapshot identities and walks current roots, prior roots, imported baselines, named checkpoints, their original baselines and physical fork links. It verifies reachable hashes, preserves tenant layers and version 9 history, drops expired uploads, recalculates quota usage and checks the copied graph again. Active runs, unsupported versions and missing or damaged reachable artifacts stop publication. Only retained roots are covered. Historical receipts and externally saved digests do not pin files.
 
+The manifest reports `authorityBytes` plus artifact database file sizes before and after compaction in `capturedArtifactBytes` and `compactedArtifactBytes`. Both measurements use closed copies including committed WAL pages. Reserve additional space for journals and future writes. The original volume's usage falls only after switching to the compacted pair and retiring the old copy. See [Railway volume pressure](railway/README.md#volume-pressure-and-offline-recovery) for the single-volume procedure.
+
 Keep the whole directory on separate private storage. Record the 64-character manifest digest **before transfer** in a trusted location separate from the backup. On the recovery host, set `MANIFEST_SHA256` from that record. Computing it from the received copy would allow a replaced manifest and databases to pass together.
 
 ### Restore a workspace pair

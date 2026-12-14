@@ -1,9 +1,9 @@
 //! Deployment-owned placement. A route never grants a capability.
-use crate::{effects::valid_tenant, guest};
+use crate::{effects::valid_tenant, guest, NativeTools};
 use agent_driver::Result;
 use regional_profiles::Profile;
 use serde::Deserialize;
-use std::{collections::HashMap, env, fs::File};
+use std::{collections::HashMap, env, fs::File, path::PathBuf};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -22,33 +22,96 @@ fn agent_name<'de, D: serde::Deserializer<'de>>(
     String::deserialize(input).map(Some)
 }
 
-pub struct Routes {
-    // Keep negative entries as well: an exact route to a different pool
-    // overrides the tenant default.
-    selected: HashMap<String, bool>,
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    pool: String,
+    guest_config: PathBuf,
 }
 
-impl Routes {
-    pub fn load(guest: Option<&guest::Config>) -> Result<Option<Self>> {
+// The scheduler admits across all local pools, before taking an offline lease.
+// Keep one immutable routing table so a retry cannot fall through to a different pool.
+pub(super) enum Dispatch {
+    Unrouted(Option<Box<guest::Config>>),
+    Routed {
+        routes: Routes,
+        pools: HashMap<String, Option<guest::Config>>,
+    },
+}
+
+impl Dispatch {
+    pub fn load() -> Result<Self> {
         let path = env::var_os("REGIONAL_WORKER_ROUTES");
         let pool = env::var_os("REGIONAL_WORKER_POOL");
-        match (path, pool) {
-            (None, None) => Ok(None),
-            (Some(path), Some(pool)) => {
-                let file = File::open(path).map_err(|_| "cannot open REGIONAL_WORKER_ROUTES")?;
-                let pool = pool.to_str().ok_or("invalid REGIONAL_WORKER_POOL")?;
-                Self::parse(file, pool, guest.map_or("host", guest::Config::profile)).map(Some)
+        let bindings = env::var_os("REGIONAL_WORKER_POOLS");
+        let Some(path) = path else {
+            if pool.is_some() || bindings.is_some() {
+                return Err("worker pools require REGIONAL_WORKER_ROUTES".into());
             }
-            _ => Err("set REGIONAL_WORKER_ROUTES and REGIONAL_WORKER_POOL together".into()),
+            return Ok(Self::Unrouted(guest::Config::load()?.map(Box::new)));
+        };
+        let routes =
+            Routes::parse(File::open(path).map_err(|_| "cannot open REGIONAL_WORKER_ROUTES")?)?;
+        match (pool, bindings) {
+            (Some(pool), None) => {
+                let pool = pool.into_string().map_err(|_| "invalid REGIONAL_WORKER_POOL")?;
+                let guest = guest::Config::load()?;
+                routes.check(&pool, guest.as_ref().map_or("host", guest::Config::profile))?;
+                Ok(Self::Routed { routes, pools: HashMap::from([(pool, guest)]) })
+            }
+            (None, Some(path)) if env::var_os("REGIONAL_GUEST_CONFIG").is_none() => {
+                let file = File::open(path).map_err(|_| "cannot open REGIONAL_WORKER_POOLS")?;
+                Self::shared(routes, file)
+            }
+            _ => Err("use either REGIONAL_WORKER_POOL or REGIONAL_WORKER_POOLS and omit REGIONAL_GUEST_CONFIG for shared pools".into()),
         }
     }
 
-    fn parse(file: impl std::io::Read, pool: &str, profile: &str) -> Result<Self> {
+    fn shared(routes: Routes, file: impl std::io::Read) -> Result<Self> {
+        let bindings: Vec<Binding> = serde_json::from_reader(file)
+            .map_err(|e| format!("invalid REGIONAL_WORKER_POOLS at line {}", e.line()))?;
+        if bindings.is_empty() || bindings.len() != routes.profiles.len() {
+            return Err("configure exactly one guest per routed pool".into());
+        }
+        let mut pools = HashMap::new();
+        for binding in bindings {
+            if !binding.guest_config.is_absolute() || pools.contains_key(&binding.pool) {
+                return Err("expected a unique pool and an absolute guest config path".into());
+            }
+            let config =
+                guest::Config::from_file(&binding.guest_config, pools.values().flatten().next())?;
+            routes.check(&binding.pool, config.profile())?;
+            pools.insert(binding.pool, Some(config));
+        }
+        Ok(Self::Routed { routes, pools })
+    }
+
+    pub fn select(&self, key: &str) -> Option<NativeTools<'_>> {
+        let guest = match self {
+            Self::Unrouted(config) => config.as_deref(),
+            Self::Routed { routes, pools } => pools.get(routes.pool(key)?)?.as_ref(),
+        };
+        Some(NativeTools {
+            guest,
+            assigned: matches!(self, Self::Routed { .. }),
+            #[cfg(feature = "github")]
+            github: None,
+        })
+    }
+}
+
+pub(super) struct Routes {
+    selected: HashMap<String, String>,
+    profiles: HashMap<String, String>,
+}
+
+impl Routes {
+    fn parse(file: impl std::io::Read) -> Result<Self> {
         let routes: Vec<Route> = serde_json::from_reader(file)
             .map_err(|e| format!("invalid REGIONAL_WORKER_ROUTES at line {}", e.line()))?;
         let mut selected = HashMap::new();
         let mut profiles = HashMap::new();
-        for route in &routes {
+        for route in routes {
             if !valid_tenant(&route.tenant) || !valid_tenant(&route.pool) {
                 return Err("invalid route tenant or pool".into());
             }
@@ -58,8 +121,8 @@ impl Routes {
                     .any(|profile| profile.name() == route.profile);
             if !known
                 || profiles
-                    .insert(&route.pool, &route.profile)
-                    .is_some_and(|old| old != &route.profile)
+                    .insert(route.pool.clone(), route.profile.clone())
+                    .is_some_and(|old| old != route.profile)
             {
                 return Err("invalid or conflicting worker pool profile".into());
             }
@@ -71,28 +134,29 @@ impl Routes {
             } else {
                 route.tenant.clone()
             };
-            if selected.insert(key, route.pool == pool).is_some() {
+            if selected.insert(key, route.pool).is_some() {
                 return Err("duplicate worker route".into());
             }
         }
-        if !routes
-            .iter()
-            .any(|r| r.pool == pool && r.profile == profile)
-        {
-            return Err("worker pool is absent or incompatible with its configured profile".into());
-        }
-        Ok(Self { selected })
+        Ok(Self { selected, profiles })
     }
 
-    pub fn selects(&self, key: &str) -> bool {
-        let Some((tenant, _)) = key.strip_prefix("agent/").and_then(|s| s.split_once('/')) else {
-            return false;
-        };
+    fn check(&self, pool: &str, profile: &str) -> Result<()> {
+        if self.profiles.get(pool).map(String::as_str) != Some(profile) {
+            return Err("worker pool is absent or incompatible with its configured profile".into());
+        }
+        Ok(())
+    }
+
+    fn pool(&self, key: &str) -> Option<&str> {
+        let (tenant, name) = key.strip_prefix("agent/")?.split_once('/')?;
+        if name.is_empty() || name.contains('/') {
+            return None;
+        }
         self.selected
             .get(key)
             .or_else(|| self.selected.get(tenant))
-            .copied()
-            .unwrap_or(false)
+            .map(String::as_str)
     }
 }
 
@@ -108,31 +172,79 @@ mod tests {
 
     #[test]
     fn exact_agent_routes_override_tenant_and_unknown_tenants_wait() {
-        let west = Routes::parse(RULES.as_bytes(), "west", "python").unwrap();
-        let east = Routes::parse(RULES.as_bytes(), "east", "bun").unwrap();
-        assert!(west.selects("agent/a/demo"));
-        assert!(!west.selects("agent/a/web"));
-        assert!(!west.selects("agent/b/demo"));
-        assert!(east.selects("agent/a/web"));
-        assert!(!east.selects("agent/a/demo"));
-        assert!(east.selects("agent/b/demo"));
-        assert!(!east.selects("agent/missing/demo"));
-        assert!(!east.selects("approval/b/demo"));
+        let routes = Routes::parse(RULES.as_bytes()).unwrap();
+        assert_eq!(routes.pool("agent/a/demo"), Some("west"));
+        assert_eq!(routes.pool("agent/a/web"), Some("east"));
+        assert_eq!(routes.pool("agent/b/demo"), Some("east"));
+        assert_eq!(routes.pool("agent/missing/demo"), None);
+        assert_eq!(routes.pool("approval/b/demo"), None);
+        assert_eq!(routes.pool("agent/b/"), None);
+        assert_eq!(routes.pool("agent/b/demo/other"), None);
+        let local = Dispatch::Routed {
+            routes,
+            pools: HashMap::from([("west".to_string(), None)]),
+        };
+        assert!(local.select("agent/a/demo").unwrap().assigned);
+        assert!(local.select("agent/a/web").is_none());
+        assert!(local.select("agent/b/demo").is_none());
     }
 
     #[test]
     fn browser_work_requires_a_matching_profile() {
         let routes = br#"[{"tenant":"a","pool":"browser","profile":"chromium"}]"#;
-        assert!(Routes::parse(&routes[..], "browser", "bun").is_err());
-        assert!(Routes::parse(&routes[..], "browser", "chromium")
-            .unwrap()
-            .selects("agent/a/preview"));
+        let rules = Routes::parse(&routes[..]).unwrap();
+        assert!(rules.check("browser", "bun").is_err());
+        assert!(rules.check("browser", "chromium").is_ok());
+        assert_eq!(rules.pool("agent/a/preview"), Some("browser"));
+    }
+
+    #[test]
+    fn shared_pools_require_complete_unique_compatible_bindings_and_one_store() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("runner");
+        std::fs::write(&binary, "guest").unwrap();
+        let guest = |name: &str| {
+            let path = dir.path().join(name);
+            let config = json!({"embedded_v8":binary,"tenants":["a"],"workspace_db":path.with_extension("sqlite")});
+            std::fs::write(&path, config.to_string()).unwrap();
+            path
+        };
+        let shell = guest("shell");
+        let other = guest("other");
+        let bind = |pool: &str, file: &std::path::Path| json!({"pool":pool,"guest_config":file});
+        let check = |bindings: serde_json::Value| {
+            let rules = RULES.replace("python", "busybox").replace("bun", "busybox");
+            Dispatch::shared(
+                Routes::parse(rules.as_bytes()).unwrap(),
+                bindings.to_string().as_bytes(),
+            )
+        };
+        let a = bind("west", &shell);
+        let b = bind("east", &shell);
+        assert!(check(json!([a, b])).is_ok());
+        for bad in [
+            json!([]),
+            json!([a]),
+            json!([a, a]),
+            json!([a, bind("unknown", &shell)]),
+            json!([a, bind("east", &other)]),
+            json!([a, bind("east", std::path::Path::new("relative"))]),
+        ] {
+            assert!(check(bad).is_err());
+        }
+        assert!(Dispatch::shared(
+            Routes::parse(RULES.as_bytes()).unwrap(),
+            json!([a, b]).to_string().as_bytes()
+        )
+        .is_err());
     }
 
     #[test]
     fn bad_routes_and_wrong_profiles_fail_startup() {
-        assert!(Routes::parse(RULES.as_bytes(), "west", "bun").is_err());
-        assert!(Routes::parse(RULES.as_bytes(), "unknown", "python").is_err());
+        let routes = Routes::parse(RULES.as_bytes()).unwrap();
+        assert!(routes.check("west", "bun").is_err());
+        assert!(routes.check("unknown", "python").is_err());
         for bad in [
             RULES.replace("east", "west"),
             RULES.replace("web", "bad/path"),
@@ -143,7 +255,7 @@ mod tests {
             RULES.replace("\"agent\"", "\"project\""),
             RULES.replace("\"b\"", "\"bad/tenant\""),
         ] {
-            assert!(Routes::parse(bad.as_bytes(), "west", "python").is_err());
+            assert!(Routes::parse(bad.as_bytes()).is_err());
         }
     }
 }

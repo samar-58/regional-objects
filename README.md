@@ -26,6 +26,8 @@ Use the [external agent guide](integrations/mcp/README.md) to connect an MCP or 
 
 ## Run a service
 
+For a trusted personal installation, use the [Railway launcher](ops/railway/README.md) or [run the same image on one Linux host](ops/single-host.md).
+
 - **Ingress.** The [HTTP server](crates/server/README.md) authenticates each caller, routes commands to tenant-scoped objects, and exposes inspection, cursor-based history and receipt lookup. A separate operator credential can reconcile uncertain work.
 - **Execution.** The [companion worker](crates/worker/README.md) discovers pending agents from published wake hints. The [agent contract](crates/agent/README.md) describes cancellation, host file tools and the durable tool-call ledger. To add an object type, implement the Rust handler trait and register it with the runtime. The [embedding guide](crates/runtime/README.md) includes the transaction contract, limits, and alarm example.
 - **Storage.** Use the local SQLite authority for a single-machine deployment. The [regional backend](crates/regional-store/README.md) publishes checksummed object snapshots through conditional writes in S3-compatible storage. A client receives success only after publication. [Local backup and restore](ops/README.md) · [Regional backup and restore](ops/regional-backup/README.md)

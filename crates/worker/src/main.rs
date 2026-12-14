@@ -283,8 +283,7 @@ fn run() -> Result<()> {
     }
     let pause = env::var_os("REGIONAL_PAUSE_FILE").map(PathBuf::from);
     let mode = Mode::load()?;
-    let guest = guest::Config::load()?;
-    let routes = routing::Routes::load(guest.as_ref())?;
+    let dispatch = routing::Dispatch::load()?;
     #[cfg(feature = "github")]
     let github = github::load()?;
     #[cfg(not(feature = "github"))]
@@ -308,9 +307,7 @@ fn run() -> Result<()> {
                     .as_secs() as i64;
                 match runtime.ready_agents(now) {
                     Ok(mut keys) => {
-                        if let Some(routes) = &routes {
-                            keys.retain(|key| routes.selects(key));
-                        }
+                        keys.retain(|key| dispatch.select(key).is_some());
                         for key in scheduler
                             .batch(keys, parallel - active.len(), |t| active.contains_key(t))
                         {
@@ -319,11 +316,14 @@ fn run() -> Result<()> {
                             }
                             let tenant = key.split('/').nth(1).unwrap().to_owned();
                             let (runtime, mode) = (&runtime, &mode);
+                            // Placement is immutable. Unmatched objects never enter this batch.
+                            let Some(tools) = dispatch.select(&key) else {
+                                continue;
+                            };
+                            #[cfg(feature = "github")]
                             let tools = NativeTools {
-                                guest: guest.as_ref(),
-                                #[cfg(feature = "github")]
                                 github: github.get(&key),
-                                assigned: routes.is_some(),
+                                ..tools
                             };
                             let shutdown = stop.clone();
                             active.insert(
