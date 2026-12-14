@@ -11,7 +11,8 @@ import subprocess
 import time
 
 HERE = Path(__file__).resolve().parent
-SHELL = HERE.parents[1] / "guest-shell"
+ROOT = HERE.parents[1]
+SHELL = ROOT / "guest-shell"
 WORKLOADS = {
     "edit": ("sort input > output && cat output", "a\nb\n"),
     "loop": ("i=0; while [ $i -lt 12000 ]; do i=$((i+1)); done; echo $i", "12000\n"),
@@ -68,7 +69,7 @@ def run(binary, count):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, default=HERE / "embedded/target/release/regional-embedded-guest")
+    parser.add_argument("--binary", type=Path, default=ROOT / "guests/embedded/target/release/regional-embedded-guest")
     parser.add_argument("--count", type=int, default=5)
     args = parser.parse_args()
     if args.count < 1:

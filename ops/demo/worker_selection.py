@@ -280,7 +280,7 @@ def drill(work, backend, binaries, guest, toolchains=None):
             require(call["status"] == "completed" and call["result"]["exit_code"] == 0
                     and call["offline"]["attempt"] == 1 and state["workspace"]["generation"] == 1,
                     f"incorrect {profile} execution: {call}")
-            manifest = ROOT / "qualification/unkernel/embedded/src" / f"{profile}-toolchain.json"
+            manifest = ROOT / "profiles" / profile / "toolchain.json"
             version = json.loads(manifest.read_bytes())["runtime"]["version"]
             marker = ("Python " if profile == "python" else "") + version
             check_marker(api, state["workspace"], (marker + "\n").encode())
@@ -362,7 +362,7 @@ if __name__ == "__main__":
     parser.add_argument("--backend", choices=["sqlite", "log"], default="sqlite")
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/release")
     parser.add_argument("--guest", type=Path,
-                        default=ROOT / "qualification/unkernel/embedded/target/release/regional-embedded-guest")
+                        default=ROOT / "guests/embedded/target/release/regional-embedded-guest")
     parser.add_argument("--toolchains", type=Path, help="also exercise prepared python/ and bun/ profiles")
     args = parser.parse_args()
     os.umask(0o077)

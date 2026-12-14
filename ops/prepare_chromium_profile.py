@@ -9,7 +9,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 HARNESS = ROOT / "profiles/chromium"
-PROFILE = json.loads((ROOT / "qualification/unkernel/embedded/src/chromium-toolchain.json").read_bytes())
+PROFILE = json.loads((ROOT / "profiles/chromium/toolchain.json").read_bytes())
 
 
 def pin(path):

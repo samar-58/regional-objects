@@ -165,15 +165,15 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         (main.join("core.mjs")?, toolchain::CORE),
         (
             main.join("protocol.mjs")?,
-            include_str!("../../../../guest-shell/src/protocol.mjs"),
+            include_str!("../../../guest-shell/src/protocol.mjs"),
         ),
         (
             main.join("limited-fs.mjs")?,
-            include_str!("../../../../guest-shell/src/limited-fs.mjs"),
+            include_str!("../../../guest-shell/src/limited-fs.mjs"),
         ),
         (
             main.join("runner.mjs")?,
-            include_str!("../../../../guest-shell/src/runner.mjs"),
+            include_str!("../../../guest-shell/src/runner.mjs"),
         ),
     ]);
     let mut js = JsRuntime::new(RuntimeOptions {

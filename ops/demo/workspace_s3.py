@@ -17,7 +17,7 @@ from moto.server import ThreadedMotoServer
 from smoke import AGENT, ROOT, child, loopback_port, request, require, send, wait_for
 
 BIN = ROOT / "target/release"
-GUEST = ROOT / "qualification/unkernel/embedded/target/release/regional-embedded-guest"
+GUEST = ROOT / "guests/embedded/target/release/regional-embedded-guest"
 BUCKET = "workspace-fixture"
 PREFIX = "artifacts/workspace-v1/"
 WS = AGENT + "/workspace"

@@ -153,7 +153,7 @@ if __name__ == "__main__":
     parser.add_argument("--count", type=int, default=3)
     parser.add_argument("--memory-mib", type=int, default=256)
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/release")
-    parser.add_argument("--guest", type=Path, default=node.HERE / "embedded/target/release/regional-embedded-guest")
+    parser.add_argument("--guest", type=Path, default=ROOT / "guests/embedded/target/release/regional-embedded-guest")
     args = parser.parse_args()
     if sys.platform != "linux" or os.geteuid() == 0:
         parser.error("run as an unprivileged user under systemd-run --user --scope -p Delegate=yes")

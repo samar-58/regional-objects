@@ -19,7 +19,7 @@ from durable_git import (
     object_path,
 )
 from durable_node import ROOT, Drill, replicas, require, sample
-from python_toolchain import HERE, MANIFEST, RUNTIME, digest, verify
+from python_toolchain import MANIFEST, RUNTIME, digest, verify
 
 FILE_LIMIT = 8 << 20
 TARGET = "src/0999.txt"
@@ -164,7 +164,7 @@ if __name__ == "__main__":
     parser.add_argument("--offline", action="store_true", help="require the cached Git package")
     parser.add_argument("--backend", choices=["sqlite", "log"], default="sqlite")
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/release")
-    parser.add_argument("--guest", type=Path, default=HERE / "embedded/target/release/regional-embedded-guest")
+    parser.add_argument("--guest", type=Path, default=ROOT / "guests/embedded/target/release/regional-embedded-guest")
     args = parser.parse_args()
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="ro-git-packs-") as tmp:

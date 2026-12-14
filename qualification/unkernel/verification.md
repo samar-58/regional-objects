@@ -30,7 +30,7 @@ The drill uses temporary databases, random credentials, loopback and an offline 
 
 ## Browser qualification · 14 December 2026
 
-The [browser drill](browser_verification.py) ran on both the SQLite owner and three-replica log with local SQLite artifacts, release binaries, the [reviewed arm64 Chromium image](embedded/README.md#local-browser-image) and a 1,100 MiB macOS RSS guard. The verification worker used a 25-second Chromium command budget, a 30-second supervisor deadline and a 35-second claim lease. Build commands used the offline BusyBox guest.
+The [browser drill](browser_verification.py) ran on both the SQLite owner and three-replica log with local SQLite artifacts, release binaries, the [reviewed arm64 Chromium image](../../guests/embedded/README.md#local-browser-image) and a 1,100 MiB macOS RSS guard. The verification worker used a 25-second Chromium command budget, a 30-second supervisor deadline and a 35-second claim lease. Build commands used the offline BusyBox guest.
 
 The build copied one HTML file into `dist`. The browser ran against a separate fork rooted at that directory. The first check returned exit 1 with 33 CSS pixels of overflow, the clipped sample and the expected console error at 375 px. The other two widths were clean. The second build repaired the layout on its fork and passed at all widths. The client compared the original project state after each check, retrieved the first report after scratch reuse and verified all six PNG checksums on each backend. Corresponding images matched across backends. All three changed after repair.
 

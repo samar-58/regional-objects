@@ -169,7 +169,7 @@ if __name__ == "__main__":
     parser.add_argument("toolchain", type=Path, help="prepared Bun toolchain")
     parser.add_argument("--backend", choices=["sqlite", "log"], default="sqlite")
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/release")
-    parser.add_argument("--guest", type=Path, default=bun.HERE / "embedded/target/release/regional-embedded-guest")
+    parser.add_argument("--guest", type=Path, default=ROOT / "guests/embedded/target/release/regional-embedded-guest")
     args = parser.parse_args()
     if sys.platform != "linux" or os.geteuid() == 0:
         parser.error("run in a dedicated, delegated systemd user scope on Linux")

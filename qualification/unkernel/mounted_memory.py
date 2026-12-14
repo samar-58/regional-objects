@@ -100,7 +100,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--count", type=int, default=5)
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/debug")
-    parser.add_argument("--guest", type=Path, default=HERE / "embedded/target/release/regional-embedded-guest")
+    parser.add_argument("--guest", type=Path, default=ROOT / "guests/embedded/target/release/regional-embedded-guest")
     args = parser.parse_args()
     if sys.platform != "darwin" or not 1 <= args.count <= 8:
         parser.error("requires macOS and 1 to 8 samples per workload")

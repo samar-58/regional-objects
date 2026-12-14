@@ -4,7 +4,7 @@
 
 ## Inputs
 
-The [manifest](embedded/src/bun-toolchain.json) binds the SDK, kernel, Debian disk, Bun archive and executable, guest RAM, [Bun lockfile](fixtures/bun/bun.lock), dependency integrity and layer digest. Host Bun 1.3.1 produced the lock with `bun install --lockfile-only --ignore-scripts`. [Preparation](bun_toolchain.py) checks the pinned npm archives and extracts only the Linux executable from the runtime package. The guest sees a read-only `/opt/tool/bin/bun`. The worker verifies whole images and rechecks each 128 KiB block it sends.
+The [manifest](../../profiles/bun/toolchain.json) binds the SDK, kernel, Debian disk, Bun archive and executable, guest RAM, [Bun lockfile](fixtures/bun/bun.lock), dependency integrity and layer digest. Host Bun 1.3.1 produced the lock with `bun install --lockfile-only --ignore-scripts`. [Preparation](bun_toolchain.py) checks the pinned npm archives and extracts only the Linux executable from the runtime package. The guest sees a read-only `/opt/tool/bin/bun`. The worker verifies whole images and rechecks each 128 KiB block it sends.
 
 The drill imports the verified `is-number@7.0.0` tarball as a shared tenant layer under `node_modules` and checks the exact root before launching either project. It imports all four package files, runs no lifecycle scripts and needs no registry or credentials inside the guest. This tests a prepared JavaScript package. It does not qualify in-guest installs, native addons, package symlinks, workspaces, networked scripts or arbitrary Bun projects.
 
@@ -35,7 +35,7 @@ Use a trusted Unix host with Python 3.11+, Rust 1.100.0, `curl`, `tar` and Node 
 ```sh
 export RUSTUP_TOOLCHAIN=1.100.0
 npm ci --ignore-scripts --prefix guest-shell
-cargo build --release --locked --manifest-path qualification/unkernel/embedded/Cargo.toml
+cargo build --release --locked --manifest-path guests/embedded/Cargo.toml
 cargo build --release --locked -p regional-server -p regional-worker -p regional-replica
 work=$(mktemp -d)
 python3 -B qualification/unkernel/bun_toolchain.py "$work/tools"
@@ -43,7 +43,7 @@ python3 -B qualification/unkernel/durable_bun.py "$work/tools" > "$work/sqlite.j
 python3 -B qualification/unkernel/durable_bun.py "$work/tools" --backend log > "$work/log.json"
 ```
 
-Preparation accepts `--offline` with a verified cache and always requires an unused destination. The drills make private copies of the images for fault injection. Allow about one minute per backend including lease expiry. The worker needs only the two pinned images, the matching [embedded host and extension sources](embedded/README.md#execution-boundary), authorized workspace storage and owner access.
+Preparation accepts `--offline` with a verified cache and always requires an unused destination. The drills make private copies of the images for fault injection. Allow about one minute per backend including lease expiry. The worker needs only the two pinned images, the matching [embedded host and extension sources](../../guests/embedded/README.md#execution-boundary), authorized workspace storage and owner access.
 
 ## Rollout
 

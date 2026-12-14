@@ -27,16 +27,16 @@ The [operator procedure](../../ops/README.md#restore-a-workspace-pair) requires 
 
 ## Reproduce
 
-Use Python 3.11+ with SQLite deserialization on both hosts. Build the [embedded guest](embedded/README.md#build-and-exercise) and native binaries for each platform before preparing data. Run from the repository root on the build machines.
+Use Python 3.11+ with SQLite deserialization on both hosts. Build the [embedded guest](../../guests/embedded/README.md#build-and-exercise) and native binaries for each platform before preparing data. Run from the repository root on the build machines.
 
 ```sh
 export RUSTUP_TOOLCHAIN=1.100.0
 npm ci --ignore-scripts --prefix guest-shell
-cargo build --release --locked --manifest-path qualification/unkernel/embedded/Cargo.toml
+cargo build --release --locked --manifest-path guests/embedded/Cargo.toml
 cargo build --release --locked -p regional-server -p regional-worker -p regional-replica
 ```
 
-For the Linux builder, set `CARGO_PROFILE_RELEASE_STRIP=debuginfo` in the environment and use `cargo build --release --locked --no-default-features -p regional-server -p regional-worker` for the last command. Install the destination's server, worker and embedded guest in `$HOME/bin`. Preserve the pinned `deno_web` and `deno_webidl` JavaScript files at the absolute Cargo registry paths used by the builder, as described in the [guest packaging notes](embedded/README.md#execution-boundary). The recovery machine needs no project checkout or build tools.
+For the Linux builder, set `CARGO_PROFILE_RELEASE_STRIP=debuginfo` in the environment and use `cargo build --release --locked --no-default-features -p regional-server -p regional-worker` for the last command. Install the destination's server, worker and embedded guest in `$HOME/bin`. Preserve the pinned `deno_web` and `deno_webidl` JavaScript files at the absolute Cargo registry paths used by the builder, as described in the [guest packaging notes](../../guests/embedded/README.md#execution-boundary). The recovery machine needs no project checkout or build tools.
 
 On the source, create an expendable fixture and package the five Python files. The last command runs the optional same-host control against a separate restore.
 

@@ -6,7 +6,7 @@
 
 The [SDK control](durable-node-control.json) used Node v25.9.0 on the host and inside Linux, the pinned Unkernel SDK, 192 MiB guest RAM, guest JIT and prepared dependencies. All six protocol tests passed. After an edit, only the file-limit test failed. Repair restored all six passes. Its in-memory mount, lazy host tool reads and template restores have a different lifetime from the worker measurements.
 
-The embedded host already bundled the kernel and SDK. The new [manifest](embedded/src/node-toolchain.json) pins the Debian EROFS image, Linux arm64 GNU Node v25.9.0 executable, module ABI 141, kernel, SDK core, lockfile, archive integrity, preparation policy and initial dependency root. The [worker](../../crates/worker/src/guest.rs) fingerprints the executable containing that manifest, the profile selection and engine and isolation settings. The [child](embedded/src/toolchain.rs) verifies the actual image buffers before accepting input, then the [adapter](embedded/src/sdk.mjs) exposes the read-only disk and executable to Linux. No host directory is mounted. The authorized workspace root and generation separately pin the live project, including edits to its dependencies.
+The embedded host already bundled the kernel and SDK. The new [manifest](../../profiles/node/toolchain.json) pins the Debian EROFS image, Linux arm64 GNU Node v25.9.0 executable, module ABI 141, kernel, SDK core, lockfile, archive integrity, preparation policy and initial dependency root. The [worker](../../crates/worker/src/guest.rs) fingerprints the executable containing that manifest, the profile selection and engine and isolation settings. The [child](../../guests/embedded/src/toolchain.rs) verifies the actual image buffers before accepting input, then the [adapter](../../guests/embedded/src/sdk.mjs) exposes the read-only disk and executable to Linux. No host directory is mounted. The authorized workspace root and generation separately pin the live project, including edits to its dependencies.
 
 The [preparation step](node_toolchain.py) verifies downloads outside the worker. The drill verifies the lock and tarball, imports the dependency as a tenant layer and checks its digest. It removes the source and dependency staging directories before starting the worker. The only skipped file is `unkernel/dist/unkernel.wasm` (12,692,003 bytes). Its digest matches the bundled kernel and exceeds the 8 MiB workspace file limit. The guest can import the SDK and verify its factory and version. Launching nested kernels from that package, arbitrary npm installs, lifecycle scripts, native addons and unrestricted symlinks are outside this qualification.
 
@@ -21,7 +21,7 @@ Use Python 3.11+, a Unix host, Rust 1.100.0 and Node 25.9.0 for the control and 
 ```sh
 export RUSTUP_TOOLCHAIN=1.100.0
 npm ci --ignore-scripts --prefix guest-shell
-cargo build --release --locked --manifest-path qualification/unkernel/embedded/Cargo.toml
+cargo build --release --locked --manifest-path guests/embedded/Cargo.toml
 cargo build --release --locked -p regional-server -p regional-worker -p regional-replica
 work=$(mktemp -d)
 python3 -B qualification/unkernel/node_toolchain.py "$work/tools"
@@ -30,7 +30,7 @@ python3 -B qualification/unkernel/durable_node.py "$work/tools" > "$work/sqlite.
 python3 -B qualification/unkernel/durable_node.py "$work/tools" --backend log > "$work/log.json"
 ```
 
-The worker needs the embedded executable and its [Deno extension sources](embedded/README.md#execution-boundary), the two image files, authorized artifact storage and owner access. Only the import harness needs the fixture and npm archive. No provider account or online package install is needed during execution. The drill makes private copies for fault injection. It uses a 768 MiB sampled macOS RSS guard with the pure-computation sandbox. On other hosts the drill does not enable the macOS guard or sample RSS. Keep those runs on trusted, isolated machines.
+The worker needs the embedded executable and its [Deno extension sources](../../guests/embedded/README.md#execution-boundary), the two image files, authorized artifact storage and owner access. Only the import harness needs the fixture and npm archive. No provider account or online package install is needed during execution. The drill makes private copies for fault injection. It uses a 768 MiB sampled macOS RSS guard with the pure-computation sandbox. On other hosts the drill does not enable the macOS guard or sample RSS. Keep those runs on trusted, isolated machines.
 
 ## Measurements
 

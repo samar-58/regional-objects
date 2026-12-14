@@ -148,7 +148,7 @@ if __name__ == "__main__":
     parser.add_argument("--large", action="store_true", help="import 2 GiB of distinct cold file data")
     parser.add_argument("--backend", choices=["sqlite", "log"], default="sqlite")
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/debug")
-    parser.add_argument("--embedded-v8", type=Path, default=ROOT / "qualification/unkernel/embedded/target/release/regional-embedded-guest")
+    parser.add_argument("--embedded-v8", type=Path, default=ROOT / "guests/embedded/target/release/regional-embedded-guest")
     args = parser.parse_args()
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="ro-workspace-") as directory:

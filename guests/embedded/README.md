@@ -4,22 +4,22 @@
 
 ## Execution boundary
 
-The worker starts one disposable Rust process with an empty environment. [Rust](src/main.rs) starts a single-threaded Tokio event loop, embeds V8 through `deno_core` and compiles the bundled Wasm bytes with `v8::WasmModuleObject::compile`. The binary contains the kernel, the SDK core and a fixed list of JS modules. The pinned Deno web extensions also load JavaScript files from absolute Cargo paths during trusted initialization. When moving the binary, include those sources at the same paths. The [Railway image](../../../ops/railway/Dockerfile) copies them and runs a smoke test in the final image. No Deno CLI, Node runtime, disk-backed module loader or network extension is installed in this host.
+The worker starts one disposable Rust process with an empty environment. [Rust](src/main.rs) starts a single-threaded Tokio event loop, embeds V8 through `deno_core` and compiles the bundled Wasm bytes with `v8::WasmModuleObject::compile`. The binary contains the kernel, the SDK core and a fixed list of JS modules. The pinned Deno web extensions also load JavaScript files from absolute Cargo paths during trusted initialization. When moving the binary, include those sources at the same paths. The [Railway image](../../ops/railway/Dockerfile) copies them and runs a smoke test in the final image. No Deno CLI, Node runtime, disk-backed module loader or network extension is installed in this host.
 
-The [bootstrap](src/bootstrap.js) provides text decoding, clocks, timers, streams, entropy and event-loop yielding. The [SDK adapter](src/sdk.mjs) supplies the compiled module to the pinned SDK's internal `createKernelOn` entry point. The SDK handles Linux scheduling, devices, the command channel and the filesystem bridge. Both hosts use the same [runner](../../../guest-shell/src/runner.mjs), [bounded filesystem](../../../guest-shell/src/limited-fs.mjs) and [request validation](../../../guest-shell/src/protocol.mjs). Guest arm64 JIT can be disabled independently of Wasm compilation.
+The [bootstrap](src/bootstrap.js) provides text decoding, clocks, timers, streams, entropy and event-loop yielding. The [SDK adapter](src/sdk.mjs) supplies the compiled module to the pinned SDK's internal `createKernelOn` entry point. The SDK handles Linux scheduling, devices, the command channel and the filesystem bridge. Both hosts use the same [runner](../../guest-shell/src/runner.mjs), [bounded filesystem](../../guest-shell/src/limited-fs.mjs) and [request validation](../../guest-shell/src/protocol.mjs). Guest arm64 JIT can be disabled independently of Wasm compilation.
 
 The worker retains the JSON pipe, cancellation checks, parent deadline, Unix CPU limit and attempt fencing. SQLite holds no guest or V8 state. A fatal V8 error or runaway computation can be handled by terminating the child. The V8 heap limit is 128 MiB. Total resident memory also includes Wasm, generated code, mapped files and other native allocations. Production deployments need independent OS-level memory, filesystem, network and process controls before running untrusted tenants.
 
 ## Build and exercise
 
-For Debian, follow the [Bun](../durable-bun.md), [Python](../durable-python.md) or [Node](../durable-node.md) drill. See the [Node startup comparison](../node-startup.md) for image read measurements. The worker builds a verified index of the two external images. The child checks the selected [profile manifest](../../../crates/profiles/src/lib.rs), kernel and SDK before entering isolation. After isolation, only the existing pipe supplies bounded binary replies to image requests. Each block is verified by the worker. The Node-only eager control loads and verifies complete images in the child before isolation. The BusyBox commands below require neither image.
+For Debian, follow the [Bun](../../qualification/unkernel/durable-bun.md), [Python](../../qualification/unkernel/durable-python.md) or [Node](../../qualification/unkernel/durable-node.md) drill. See the [Node startup comparison](../../qualification/unkernel/node-startup.md) for image read measurements. The worker builds a verified index of the two external images. The child checks the selected [profile manifest](../../crates/profiles/src/lib.rs), kernel and SDK before entering isolation. After isolation, only the existing pipe supplies bounded binary replies to image requests. Each block is verified by the worker. The Node-only eager control loads and verifies complete images in the child before isolation. The BusyBox commands below require neither image.
 
 From the repository root, use the npm lockfile to populate build inputs. The separate Cargo workspace keeps V8 out of ordinary builds. Tested on Apple silicon with Rust 1.100.0. The V8 crate downloads its platform-specific static library during the build.
 
 ```sh
 npm ci --ignore-scripts --prefix guest-shell
-cargo +1.100.0 build --release --locked --manifest-path qualification/unkernel/embedded/Cargo.toml
-guest="$PWD/qualification/unkernel/embedded/target/release/regional-embedded-guest"
+cargo +1.100.0 build --release --locked --manifest-path guests/embedded/Cargo.toml
+guest="$PWD/guests/embedded/target/release/regional-embedded-guest"
 printf '%s' '{"command":"sort input > output && cat output","files":{"input":"b\na\n"}}' | "$guest"
 REGIONAL_TEST_GUEST_BIN="$guest" npm test --prefix guest-shell
 cargo build --locked -p regional-server -p regional-worker -p regional-replica --features regional-worker/scripted-model
@@ -31,13 +31,13 @@ python3 -B ops/demo/external_agent.py --embedded-v8 "$guest"
 
 The MCP client and JS test harness use Node. Run the MCP demo separately from `cargo test --workspace --all-features`. The demo rebuilds the default worker at the same path used by the process tests, which need the HTTP model feature.
 
-The worker needs only the built executable for the embedded guest. Point [the worker config](../../../crates/worker/README.md#offline-guest-and-external-agents) at a trusted read-only copy. The deployment digest covers the whole executable, the guest JIT setting and the Wasm compiler profile. Drain outstanding claims before a rebuild or engine change. Requalify after SDK updates because the bundled chunk and its exports are private implementation details. Review the bundled Linux, SDK and V8 distribution obligations before shipping the binary.
+The worker needs only the built executable for the embedded guest. Point [the worker config](../../crates/worker/README.md#offline-guest-and-external-agents) at a trusted read-only copy. The deployment digest covers the whole executable, the guest JIT setting and the Wasm compiler profile. Drain outstanding claims before a rebuild or engine change. Requalify after SDK updates because the bundled chunk and its exports are private implementation details. Review the bundled Linux, SDK and V8 distribution obligations before shipping the binary.
 
 ## Chromium profile
 
 The `chromium` profile is experimental. Keep browser verification disabled until an isolated guest on the intended pool has returned all three captures and the expected diagnostics within the execution budget. A worker can verify an image's integrity before claiming work. Rendering also depends on the selected binaries, guest kernel and deployment limits.
 
-On a trusted preparation machine, stage reviewed Linux arm64 files in a directory outside the project. Include `bin/node`, `bin/chromium`, `node_modules/playwright-core` with its dependencies, shared libraries in `lib` and optional assets in `share`. Use regular files. The [offline packer](../../../ops/prepare_chromium_profile.py) adds the repository's [launcher](../../../profiles/chromium/bin/preview) and [capture script](../../../profiles/chromium/preview.mjs) and rejects links and replacements for these files.
+On a trusted preparation machine, stage reviewed Linux arm64 files in a directory outside the project. Include `bin/node`, `bin/chromium`, `node_modules/playwright-core` with its dependencies, shared libraries in `lib` and optional assets in `share`. Use regular files. The [offline packer](../../ops/prepare_chromium_profile.py) adds the repository's [launcher](../../profiles/chromium/bin/preview) and [capture script](../../profiles/chromium/preview.mjs) and rejects links and replacements for these files.
 
 Place the pinned `debian.erofs` in an output directory, then run the following command from the repository root with Python 3.11 or later.
 
@@ -45,7 +45,7 @@ Place the pinned `debian.erofs` in an output directory, then run the following c
 python3 -B ops/prepare_chromium_profile.py /reviewed/browser /opt/regional/chromium
 ```
 
-The packer checks the [bundled Debian digest](src/chromium-toolchain.json), writes a new `chromium.img` and prints an `execution_profile` object. Merge it into the [guest configuration](../../../crates/worker/README.md#offline-guest-and-external-agents) alongside the embedded executable, tenant grants and workspace storage. Retain the reviewed SHA-256 and size when moving the image to another host. Only the absolute directory changes on relocation. Keep the worker and guest binaries in sync, then route the dedicated preview agent to a `chromium` pool.
+The packer checks the [bundled Debian digest](../../profiles/chromium/toolchain.json), writes a new `chromium.img` and prints an `execution_profile` object. Merge it into the [guest configuration](../../crates/worker/README.md#offline-guest-and-external-agents) alongside the embedded executable, tenant grants and workspace storage. Retain the reviewed SHA-256 and size when moving the image to another host. Only the absolute directory changes on relocation. Keep the worker and guest binaries in sync, then route the dedicated preview agent to a `chromium` pool.
 
 The image has a 1 MiB padded UTF-8 JSON index of relative path and length pairs followed by regular file data, with a total limit of 512 MiB. The worker hashes both images at startup and checks every block it sends. Each fresh guest sees a read-only `/opt/tool` mount, a writable fork at `/work` and 512 MiB of Linux memory. Changing the runtime pin changes the deployment fingerprint. Drain outstanding claims before rotating the profile.
 
@@ -55,7 +55,7 @@ The 14 December 2026 Apple silicon probe used an embedded release guest, a debug
 
 To reproduce the image, verify each input before unpacking regular files into a clean tool directory. Use the following layout.
 
-- Place the pinned Linux arm64 Node v25.9.0 executable in `bin/node`. Use the same Debian disk as the [offline Node profile](src/node-toolchain.json).
+- Place the pinned Linux arm64 Node v25.9.0 executable in `bin/node`. Use the same Debian disk as the [offline Node profile](../../profiles/node/toolchain.json).
 - Verify the arm64 pack SHA-256 `30000a9cf258b2d933cb2a319325d8625281be2bbf97b239445e5119310a5956`, then Brotli-decompress its four members. Place `chromium` in `bin/`. Unpack `al2023.tar` at the root, `swiftshader.tar` in `lib/` and `fonts.tar` in `share/`. [Chromium v158.0.1 arm64 pack](https://github.com/Sparticuz/chromium/releases/download/v158.0.1/chromium-v158.0.1-pack.arm64.tar)
 - Replace `share/fonts.conf` with the following UTF-8 bytes, omitting the trailing newline. `<fontconfig><dir>/opt/tool/share/fonts</dir><cachedir>/tmp/fonts-cache</cachedir></fontconfig>`
 - Verify npm integrity `sha512-vNSKgH6YqtN7cdT/L334zo0a+YwkrpicyrHJlWWPIm/Q+Nn2SWInil01oT0mbu96U4GgoRtCYQD9CzJQgju+lA==` and place the unpacked `package/` contents in `node_modules/playwright-core/`. [Playwright Core 1.65.0](https://registry.npmjs.org/playwright-core/-/playwright-core-1.65.0.tgz)
@@ -64,17 +64,17 @@ With the harness from `edd0018`, the packer produced 369,858,240 bytes with SHA-
 
 ## Wasmtime compatibility
 
-Run the [probe](../wasmtime_probe.py) from the repository root with `uv run --no-project --with wasmtime==51.0.0 python qualification/unkernel/wasmtime_probe.py`. It uses the Python binding to the native Wasmtime engine as a small test host. It never grants a host directory or invokes a system shell.
+Run the [probe](../../qualification/unkernel/wasmtime_probe.py) from the repository root with `uv run --no-project --with wasmtime==51.0.0 python qualification/unkernel/wasmtime_probe.py`. It uses the Python binding to the native Wasmtime engine as a small test host. It never grants a host directory or invokes a system shell.
 
-The [trace](../wasmtime-results.json) records one memory import, 13 WASI Preview 1 calls and 70 Unkernel-specific imports. The probe implements just the early boot calls, supplies a 64 MiB memory and exposes the bundled initrd via a synthetic descriptor. Unimplemented imports trap on use. The kernel enters `_start`, reads its initrd, writes the console and reaches `wasm_switch_to`. The probe deliberately traps there. This demonstrates kernel startup, leaving userspace and shell execution unverified on Wasmtime.
+The [trace](../../qualification/unkernel/wasmtime-results.json) records one memory import, 13 WASI Preview 1 calls and 70 Unkernel-specific imports. The probe implements just the early boot calls, supplies a 64 MiB memory and exposes the bundled initrd via a synthetic descriptor. Unimplemented imports trap on use. The kernel enters `_start`, reads its initrd, writes the console and reaches `wasm_switch_to`. The probe deliberately traps there. This demonstrates kernel startup, leaving userspace and shell execution unverified on Wasmtime.
 
 The SDK wraps `wasm_switch_to`, `wasm_snapshot_point`, `poll_oneoff`, `sched_yield` and `proc_exit` in `WebAssembly.Suspending`. It enters `_start` or `kw_resume` and `ret_from_fork` via `WebAssembly.promising`. When switching tasks it parks one continuation by task ID and starts or resumes the next on the same kernel instance. An ordinary synchronous import returning an integer would resume the wrong task. A native port needs equivalent independently resumable kernel stacks sharing memory, wakeups, the vsock command transport and the filesystem bridge. A useful first gate is to alternate two real Linux tasks on one instance, then run a timer-driven shell command and edit a mounted file. Turning off the guest JIT only removes the need to translate arm64 blocks dynamically.
 
 ## Local validation and cold starts
 
-The release host passed the same 23 shell tests as Node. The [recovery drill](../../../ops/demo/guest_recovery.py) passed all four crash windows on both SQLite and the three-replica log. The [external MCP demo](../../../ops/demo/external_agent.py) passed with both hosts. The worker treats a signal or unexpected runner exit as an interruption eligible for recovery. Runner exits 2 and 3 report a rejection. A shell's own nonzero exit travels inside a normal JSON reply and may include valid file edits.
+The release host passed the same 23 shell tests as Node. The [recovery drill](../../ops/demo/guest_recovery.py) passed all four crash windows on both SQLite and the three-replica log. The [external MCP demo](../../ops/demo/external_agent.py) passed with both hosts. The worker treats a signal or unexpected runner exit as an interruption eligible for recovery. Runner exits 2 and 3 report a rejection. A shell's own nonzero exit travels inside a normal JSON reply and may include valid file edits.
 
-Run `python3 -B qualification/unkernel/engines.py --count 7` from the repository root on macOS with Python 3.11+ and Node on PATH. The [harness](../engines.py) alternates host order, validates each response and captures process wall time and peak RSS with macOS `/usr/bin/time -l`. The [56 samples](../engine-results.json) used an 8 GiB Apple M2, Node v25.9.0, Unkernel 0.3.0-261130-3ef745b and a 64 MiB guest. Each cell is the median of seven fresh processes. JIT here refers to the guest arm64 translator.
+Run `python3 -B qualification/unkernel/engines.py --count 7` from the repository root on macOS with Python 3.11+ and Node on PATH. The [harness](../../qualification/unkernel/engines.py) alternates host order, validates each response and captures process wall time and peak RSS with macOS `/usr/bin/time -l`. The [56 samples](../../qualification/unkernel/engine-results.json) used an 8 GiB Apple M2, Node v25.9.0, Unkernel 0.3.0-261130-3ef745b and a 64 MiB guest. Each cell is the median of seven fresh processes. JIT here refers to the guest arm64 translator.
 
 | BusyBox workload | JIT | Node time | Rust/V8 time | Node peak RSS | Rust/V8 peak RSS |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -87,13 +87,13 @@ With JIT enabled, the embedded host cut median cold file-edit time by 24% and pe
 
 ## Mounted workspace memory
 
-Run `python3 -B qualification/unkernel/mounted_memory.py --count 5` on macOS with Python 3.11+ and the binaries built above. The [harness](../mounted_memory.py) imports a workspace and submits ordered calls through the HTTP owner and a single worker. It validates command output, completion and a single attempt for every call. Each guest is a fresh process. The worker and its artifact cache persist within each profile. File copies use `cp` followed by `cmp` against the source in the same mount.
+Run `python3 -B qualification/unkernel/mounted_memory.py --count 5` on macOS with Python 3.11+ and the binaries built above. The [harness](../../qualification/unkernel/mounted_memory.py) imports a workspace and submits ordered calls through the HTTP owner and a single worker. It validates command output, completion and a single attempt for every call. Each guest is a fresh process. The worker and its artifact cache persist within each profile. File copies use `cp` followed by `cmp` against the source in the same mount.
 
-The default profile lets V8 promote hot Wasm functions to optimized code. The optional `--wasm-baseline-only` profile uses Liftoff throughout, sets `--optimize-for-size` and limits V8 semi-spaces to 1 MiB. Both profiles use the same 64 MiB Linux guest, arm64 JIT, 128 MiB V8 heap limit and worker deadlines. The V8 heap limit covers only part of process RSS. For the worker configuration use [these settings](../../../crates/worker/README.md#offline-guest-and-external-agents).
+The default profile lets V8 promote hot Wasm functions to optimized code. The optional `--wasm-baseline-only` profile uses Liftoff throughout, sets `--optimize-for-size` and limits V8 semi-spaces to 1 MiB. Both profiles use the same 64 MiB Linux guest, arm64 JIT, 128 MiB V8 heap limit and worker deadlines. The V8 heap limit covers only part of process RSS. For the worker configuration use [these settings](../../crates/worker/README.md#offline-guest-and-external-agents).
 
 The harness wraps the guest with macOS `/usr/bin/time -l` to capture peak RSS and wall time from launch through exit, including filesystem requests. Worker RSS is sampled separately with `ps` at roughly 50 ms intervals during each call. This can miss brief worker peaks. The elapsed times exclude discovery and final owner publication. The memory figures describe one concurrent guest on this machine. OS enforcement and concurrent admission limits require separate qualification.
 
-[Recorded run](../mounted-memory-results.json) on Apple silicon with a release guest and debug worker. Each cell is the median of five calls. The tiered profile ran first.
+[Recorded run](../../qualification/unkernel/mounted-memory-results.json) on Apple silicon with a release guest and debug worker. Each cell is the median of five calls. The tiered profile ran first.
 
 | Mounted workload | Tiered peak RSS | Baseline peak RSS | Tiered time | Baseline time |
 | --- | ---: | ---: | ---: | ---: |
@@ -108,20 +108,20 @@ To exercise worker and owner loss under this profile, run `python3 -B ops/demo/g
 
 ## macOS isolation and concurrency
 
-The [optional worker policy](../../../crates/worker/README.md#macos-guest-isolation) runs the trusted executable with an empty environment. It initializes V8 and the fixed module loader before entering the named macOS `pure-computation` sandbox. The runner reads its first command and loads the shell modules only after the policy succeeds. The sandbox permits communication over inherited pipes. The worker handles artifacts and publication separately. A native test in a fresh process exercises the same policy and requires permission errors for opening a host file, creating a host file, connecting to a local listener, binding a listener and starting another process.
+The [optional worker policy](../../crates/worker/README.md#macos-guest-isolation) runs the trusted executable with an empty environment. It initializes V8 and the fixed module loader before entering the named macOS `pure-computation` sandbox. The runner reads its first command and loads the shell modules only after the policy succeeds. The sandbox permits communication over inherited pipes. The worker handles artifacts and publication separately. A native test in a fresh process exercises the same policy and requires permission errors for opening a host file, creating a host file, connecting to a local listener, binding a listener and starting another process.
 
 Run on macOS with the release guest, debug worker, server and replica binaries from the build instructions above.
 
 ```sh
-cargo +1.100.0 test --release --locked --manifest-path qualification/unkernel/embedded/Cargo.toml
+cargo +1.100.0 test --release --locked --manifest-path guests/embedded/Cargo.toml
 python3 -B qualification/unkernel/isolated_density.py
 python3 -B ops/demo/guest_recovery.py --tree --macos-isolation --embedded-v8 "$guest"
 python3 -B ops/demo/guest_recovery.py --tree --macos-isolation --embedded-v8 "$guest" --backend log
 ```
 
-The [density harness](../isolated_density.py) runs one low-memory worker with four slots, a 128 MiB per-guest RSS guard and separate tenant workspaces. Each command copies and compares 1 MiB and returns its own tenant marker. The drill requires all requested guests to overlap, one attempt per call and zero child processes after publication. A final worker with a 16 MiB budget must reject the command with exit 125 and preserve the original root digest.
+The [density harness](../../qualification/unkernel/isolated_density.py) runs one low-memory worker with four slots, a 128 MiB per-guest RSS guard and separate tenant workspaces. Each command copies and compares 1 MiB and returns its own tenant marker. The drill requires all requested guests to overlap, one attempt per call and zero child processes after publication. A final worker with a 16 MiB budget must reject the command with exit 125 and preserve the original root digest.
 
-[Local observations](../isolated-density-results.json) from one pass on Apple silicon, in increasing concurrency order with a warm worker. The harness samples Darwin’s resident size and physical footprint approximately every 25 ms. Each peak is the largest sampled simultaneous sum across the worker and its direct children. RSS can include shared pages in multiple processes. Physical footprint uses macOS memory accounting. Both omit the owner and measurement process.
+[Local observations](../../qualification/unkernel/isolated-density-results.json) from one pass on Apple silicon, in increasing concurrency order with a warm worker. The harness samples Darwin’s resident size and physical footprint approximately every 25 ms. Each peak is the largest sampled simultaneous sum across the worker and its direct children. RSS can include shared pages in multiple processes. Physical footprint uses macOS memory accounting. Both omit the owner and measurement process.
 
 | Concurrent guests | Peak RSS | Peak physical footprint | Worker footprint after completion |
 | ---: | ---: | ---: | ---: |
@@ -134,19 +134,19 @@ The largest individual guest sample was 106.47 MiB. The supervisor samples RSS a
 
 ## Linux isolation
 
-The [Linux developer profile drill](../linux-toolchains.md) measures cold and warm Node, Python and Bun workloads, memory pressure and task limits under the same worker policy.
+The [Linux developer profile drill](../../qualification/unkernel/linux-toolchains.md) measures cold and warm Node, Python and Bun workloads, memory pressure and task limits under the same worker policy.
 
 Run as an unprivileged user on a Linux host with a systemd user manager, delegated cgroup v2 CPU, memory and task controllers, swap accounting, `close_range` with `CLOSE_RANGE_CLOEXEC` and synchronized seccomp filters. Build the release guest as above. Run each drill from the repository root in its own fresh scope. The script moves only its own process into a supervisor subgroup before enabling the controllers.
 
 ```sh
 cargo build --locked -p regional-worker -p regional-server -p regional-replica
-cargo +1.100.0 test --release --locked --manifest-path qualification/unkernel/embedded/Cargo.toml
+cargo +1.100.0 test --release --locked --manifest-path guests/embedded/Cargo.toml
 systemd-run --user --scope -p Delegate=yes python3 -B qualification/unkernel/linux_isolation.py
 systemd-run --user --scope -p Delegate=yes python3 -B qualification/unkernel/linux_isolation.py --recovery sqlite
 systemd-run --user --scope -p Delegate=yes python3 -B qualification/unkernel/linux_isolation.py --recovery log
 ```
 
-The [native test](src/isolation.rs) checks host file access, TCP connections, listeners and subprocess creation before and after installing the [filter](src/linux.rs). It also checks an existing thread and an attempt to re-enable process dumps. The [worker drill](../linux_isolation.py) runs the [Linux policy](../../../crates/worker/README.md#linux-guest-isolation) against a real mounted workspace.
+The [native test](src/isolation.rs) checks host file access, TCP connections, listeners and subprocess creation before and after installing the [filter](src/linux.rs). It also checks an existing thread and an attempt to re-enable process dumps. The [worker drill](../../qualification/unkernel/linux_isolation.py) runs the [Linux policy](../../crates/worker/README.md#linux-guest-isolation) against a real mounted workspace.
 
 On Ubuntu 24.04.5 LTS arm64, kernel 6.8.0-147-generic, the native test and all three drills passed in a four-vCPU VM.
 

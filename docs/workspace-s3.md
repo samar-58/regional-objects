@@ -45,7 +45,7 @@ Require consistent reads, byte-range GETs and conditional PUT with create-only a
 
 ## Local recovery drill
 
-Build the [embedded guest](../qualification/unkernel/embedded/README.md) and the release binaries above. The drill runs Moto on loopback with fixture credentials, uses separate authority and workspace prefixes, and starts every process in a new directory.
+Build the [embedded guest](../guests/embedded/README.md) and the release binaries above. The drill runs Moto on loopback with fixture credentials, uses separate authority and workspace prefixes, and starts every process in a new directory.
 
 ```sh
 python3 -m venv /tmp/ro-workspace-s3

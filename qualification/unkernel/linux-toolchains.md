@@ -1,6 +1,6 @@
 # Linux budgets for offline developer tools
 
-**13 December 2026 · Keep developer profiles opt-in.** One guest at a time passed the pinned Node, Python and Bun workloads in a 256 MiB cgroup on a local Ubuntu arm64 VM. At 128 MiB each profile hit the memory limit. Keep the [small shell measurements](embedded/README.md#linux-isolation) separate. This gives a starting point for the next controlled experiment. It gives no capacity guarantee for a production host or an arbitrary project.
+**13 December 2026 · Keep developer profiles opt-in.** One guest at a time passed the pinned Node, Python and Bun workloads in a 256 MiB cgroup on a local Ubuntu arm64 VM. At 128 MiB each profile hit the memory limit. Keep the [small shell measurements](../../guests/embedded/README.md#linux-isolation) separate. This gives a starting point for the next controlled experiment. It gives no capacity guarantee for a production host or an arbitrary project.
 
 ## Workload and checks
 
@@ -40,11 +40,11 @@ Wall times run from submission through observed completion, including discovery.
 
 ## Reproduce
 
-Use an unprivileged Linux account with the [delegated scope prerequisites](embedded/README.md#linux-isolation), `memory.peak`, `pids.peak`, Git, Python 3.11+, Rust 1.100.0, `ar`, `curl` and `tar`. Run from a checkout with the pinned [guest SDK build inputs](embedded/README.md#build-and-exercise). Build the Linux binaries on the target platform. The first build and host-side preparation can download dependencies. Use `--offline` with each preparation command once the verified inputs are cached.
+Use an unprivileged Linux account with the [delegated scope prerequisites](../../guests/embedded/README.md#linux-isolation), `memory.peak`, `pids.peak`, Git, Python 3.11+, Rust 1.100.0, `ar`, `curl` and `tar`. Run from a checkout with the pinned [guest SDK build inputs](../../guests/embedded/README.md#build-and-exercise). Build the Linux binaries on the target platform. The first build and host-side preparation can download dependencies. Use `--offline` with each preparation command once the verified inputs are cached.
 
 ```sh
 export RUSTUP_TOOLCHAIN=1.100.0
-cargo build --release --locked --manifest-path qualification/unkernel/embedded/Cargo.toml \
+cargo build --release --locked --manifest-path guests/embedded/Cargo.toml \
   --features require-linux-sandbox
 cargo build --release --locked --no-default-features --features regional-server/log,regional-worker/log \
   -p regional-server -p regional-worker -p regional-replica

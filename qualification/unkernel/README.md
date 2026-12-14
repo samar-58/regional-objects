@@ -8,7 +8,7 @@ Local investigation, 12 December 2026. **Use a verified dependency tree and load
 
 The Linux drills cover [single-guest resource limits](linux-toolchains.md) and [concurrent publication under memory pressure](linux-neighbors.md) on a local Ubuntu arm64 VM.
 
-The [Rust/V8 host](embedded/README.md) runs the pinned BusyBox guest without a Node installation on the worker. It uses the shared shell contract. The [Wasmtime probe](wasmtime_probe.py) runs the same kernel to its first Linux task switch. The separate Debian project and memory experiments below use Node as their host.
+The [Rust/V8 host](../../guests/embedded/README.md) runs the pinned BusyBox guest without a Node installation on the worker. It uses the shared shell contract. The [Wasmtime probe](wasmtime_probe.py) runs the same kernel to its first Linux task switch. The separate Debian project and memory experiments below use Node as their host.
 
 ## Cold project recovery
 

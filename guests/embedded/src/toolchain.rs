@@ -5,9 +5,9 @@ use sha2::{Digest, Sha256};
 use std::{fs::File, io::Read, path::Path};
 
 pub const KERNEL: &[u8] =
-    include_bytes!("../../../../guest-shell/node_modules/unkernel/dist/unkernel.wasm");
+    include_bytes!("../../../guest-shell/node_modules/unkernel/dist/unkernel.wasm");
 pub const CORE: &str =
-    include_str!("../../../../guest-shell/node_modules/unkernel/dist/_chunks/core.mjs");
+    include_str!("../../../guest-shell/node_modules/unkernel/dist/_chunks/core.mjs");
 
 pub struct Toolchain {
     pub source: Source,
@@ -95,8 +95,8 @@ mod tests {
 
     #[test]
     fn image_requires_both_size_and_digest() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/node-toolchain.json");
-        let bytes = include_bytes!("node-toolchain.json");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../profiles/node/toolchain.json");
+        let bytes = include_bytes!("../../../profiles/node/toolchain.json");
         let mut image = Pin {
             size: bytes.len() as u64,
             sha256: format!("{:x}", Sha256::digest(bytes)),

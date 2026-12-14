@@ -2,7 +2,7 @@
 
 **13 December 2026 · Adopt verified image blocks for the opt-in Node profile.** Keep BusyBox as the default. On a warm worker, the median time from preparation to the first workspace request fell from 972 to 375 ms. Median peak guest RSS fell from 496 to 296 MiB. Every call still starts a fresh process. No idle guest remains.
 
-These are local measurements on an 8 GiB Apple M2 running macOS 26.0.1. Branch `perf/verified-node-images` contains the worker experiment at `407a43b` and the separate SDK comparison at `20c572d`. The worker used Rust 1.100.0 release builds, tiered Wasm, arm64 JIT, a 192 MiB Linux guest, the macOS pure-computation sandbox and a sampled 768 MiB RSS guard. The [manifest](embedded/src/node-toolchain.json) pins Debian, Linux arm64 Node v25.9.0, the SDK, kernel and dependency inputs. The [original qualification](durable-node.md) describes the fixture and its single oversized dependency exclusion.
+These are local measurements on an 8 GiB Apple M2 running macOS 26.0.1. Branch `perf/verified-node-images` contains the worker experiment at `407a43b` and the separate SDK comparison at `20c572d`. The worker used Rust 1.100.0 release builds, tiered Wasm, arm64 JIT, a 192 MiB Linux guest, the macOS pure-computation sandbox and a sampled 768 MiB RSS guard. The [manifest](../../profiles/node/toolchain.json) pins Debian, Linux arm64 Node v25.9.0, the SDK, kernel and dependency inputs. The [original qualification](durable-node.md) describes the fixture and its single oversized dependency exclusion.
 
 ## Matched worker comparison
 
@@ -35,7 +35,7 @@ Darwin samples cover one worker and its direct child. Sampling can miss peaks an
 
 The [worker](../../crates/worker/src/toolchain_image.rs) computes the full SHA-256 and 128 KiB block digests from the same streaming pass. A full manifest match admits each index. Together their digest payloads occupy 50,560 bytes. Each attempt opens fresh read handles. Unix device, inode, size and change and modification times invalidate the index. Other platforms rebuild. Every requested block is hashed again in a private buffer before delivery, including cache hits in the worker. An existing handle stays bound to the original file across a rename.
 
-The [child](embedded/src/toolchain.rs) checks the manifest identity, embedded kernel and SDK. The [pipe](../../crates/worker/src/tree.rs) accepts only an image selector, block number and exact length from a block-enabled guest. The 512 MiB transfer budget is separate from workspace traffic. A failed read aborts the exchange and discards the private edits even if the shell reports success. The [adapter](embedded/src/sdk.mjs) caches at most 2 MiB of block data per image per child. No deployment path or image descriptor enters the guest in this mode.
+The [child](../../guests/embedded/src/toolchain.rs) checks the manifest identity, embedded kernel and SDK. The [pipe](../../crates/worker/src/tree.rs) accepts only an image selector, block number and exact length from a block-enabled guest. The 512 MiB transfer budget is separate from workspace traffic. A failed read aborts the exchange and discards the private edits even if the shell reports success. The [adapter](../../guests/embedded/src/sdk.mjs) caches at most 2 MiB of block data per image per child. No deployment path or image descriptor enters the guest in this mode.
 
 Both [SQLite](node-blocks-sqlite.json) and the [three-replica log](node-blocks-log.json) passed the [recovery drill](durable_node.py) with local SQLite artifacts. It verified cross-block and end-of-file reads, write denial, dependency isolation, the deliberate failure and repair, cold restart and the second project's build. Each backend recorded 6,737,745 logical workspace bytes read, 9,351 new bytes stored and 58 cache hits across completed staging records. The private interruption and recovery calls are separate.
 
@@ -69,7 +69,7 @@ Use the [build prerequisites](durable-node.md#reproduce) on macOS for memory acc
 ```sh
 export RUSTUP_TOOLCHAIN=1.100.0
 npm ci --ignore-scripts --prefix guest-shell
-cargo build --release --locked --manifest-path qualification/unkernel/embedded/Cargo.toml
+cargo build --release --locked --manifest-path guests/embedded/Cargo.toml
 cargo build --release --locked -p regional-worker -p regional-server -p regional-replica
 work=$(mktemp -d)
 python3 -B qualification/unkernel/node_toolchain.py "$work/tools"

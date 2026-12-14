@@ -94,7 +94,7 @@ An experimental alternative bundles V8, Unkernel and the runner in a single Rust
 {"embedded_v8":"/opt/regional/bin/regional-embedded-guest","tenants":["demo"]}
 ```
 
-Use a trusted, immutable absolute executable path. The [build and qualification guide](../../qualification/unkernel/embedded/README.md) describes the tested host and limitations. The worker still starts one killable process per command and clears its environment. The embedded option fingerprints the binary and JIT setting. Switching hosts changes the execution identity. Existing Node configurations continue to select Node.
+Use a trusted, immutable absolute executable path. The [build and qualification guide](../../guests/embedded/README.md) describes the tested host and limitations. The worker still starts one killable process per command and clears its environment. The embedded option fingerprints the binary and JIT setting. Switching hosts changes the execution identity. Existing Node configurations continue to select Node.
 
 For a mounted workspace, set one deployment-owned `execution_profile` in the guest configuration. The [shared profile definitions](../profiles/src/lib.rs) determine which image and entrypoints the guest can use. For example, a Bun worker uses the following settings with its configured artifact store.
 
@@ -106,7 +106,7 @@ For a mounted workspace, set one deployment-owned `execution_profile` in the gue
 }
 ```
 
-Node, Python and Bun use built-in image pins. Chromium requires the operator to supply a trusted `runtime` pin with the image size and SHA-256 digest. See [preparing the browser profile](../../qualification/unkernel/embedded/README.md#chromium-profile) for the packaging and qualification steps. Existing installations can use the following equivalent settings.
+Node, Python and Bun use built-in image pins. Chromium requires the operator to supply a trusted `runtime` pin with the image size and SHA-256 digest. See [preparing the browser profile](../../guests/embedded/README.md#chromium-profile) for the packaging and qualification steps. Existing installations can use the following equivalent settings.
 
 For the [experimental offline Node project](../../qualification/unkernel/durable-node.md), add `"node_toolchain": "/opt/regional/node"` to an embedded worker with workspace storage. This selects the 192 MiB Debian guest for all its granted tenants and requires a mounted tree. Keep the pinned `node` and `debian.erofs` files in a trusted, immutable directory. Prepare project dependencies separately in the workspace.
 
@@ -118,7 +118,7 @@ Choose one profile per worker. Omit all toolchain options for BusyBox. The small
 
 Deploy a matching worker and guest together. The worker verifies both images before the first launch and retains their block digests. Each attempt opens its own files. The worker verifies each requested 128 KiB block before sending it over the private pipe. The guest keeps up to 2 MiB per image and exits after one command. A failed image read discards the private workspace changes. See the [measurements and limits](../../qualification/unkernel/node-startup.md). For the eager control or rollback, set `"eager_node_images": true` alongside `node_toolchain` to load and verify both full buffers in every child. Drain active attempts before changing mode or binary. Both affect retry identity.
 
-For memory-sensitive embedded deployments, set `"wasm_baseline_only": true`. The worker passes `--wasm-baseline-only` to the embedded binary. This selects V8’s Liftoff compiler, favors smaller allocations and limits the young generation’s semi-space to 1 MiB. Guest RAM stays at the profile's setting (64 MiB for BusyBox). Leave `disable_jit` off to keep the guest arm64 translator enabled. The default tiered compiler is faster on sustained CPU work. Both settings participate in the offline execution fingerprint, so drain active attempts before switching. See the [mounted measurements](../../qualification/unkernel/embedded/README.md#mounted-workspace-memory).
+For memory-sensitive embedded deployments, set `"wasm_baseline_only": true`. The worker passes `--wasm-baseline-only` to the embedded binary. This selects V8’s Liftoff compiler, favors smaller allocations and limits the young generation’s semi-space to 1 MiB. Guest RAM stays at the profile's setting (64 MiB for BusyBox). Leave `disable_jit` off to keep the guest arm64 translator enabled. The default tiered compiler is faster on sustained CPU work. Both settings participate in the offline execution fingerprint, so drain active attempts before switching. See the [mounted measurements](../../guests/embedded/README.md#mounted-workspace-memory).
 
 For the Node SDK host, the worker fingerprints the installed Node executable, guest modules, bundled kernel and JIT setting once at startup. Install the locked npm package and keep those paths immutable while the worker runs. Drain in-flight work before changing the guest deployment. Upgrade all object readers before starting these workers. An offline claim raises the object’s storage format to at least 8.
 
@@ -144,7 +144,7 @@ The runner initializes its trusted runtime, enters the macOS `pure-computation` 
 
 The worker polls the child’s resident size about every 20 ms. A sample above budget terminates the child, discards the overlay and returns exit 125. A missing sample for a live child also fails closed. Scheduling and owner calls can delay checks, and brief spikes can escape observation. Budget separately for the worker, cache, owner and other children. The existing CPU and wall deadlines still apply.
 
-Apple has deprecated this sandbox API. Treat this as a local development option. See the [isolation drill](../../qualification/unkernel/embedded/README.md#macos-isolation-and-concurrency) for tested operations and deployment limits.
+Apple has deprecated this sandbox API. Treat this as a local development option. See the [isolation drill](../../guests/embedded/README.md#macos-isolation-and-concurrency) for tested operations and deployment limits.
 
 ### Linux guest isolation
 
@@ -167,7 +167,7 @@ For an embedded worker on Linux, set `linux_isolation` in the file named by `REG
 }
 ```
 
-Use a dedicated [cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html) subtree delegated to the unprivileged worker account. Place the worker in a child such as `supervisor`, leave the root empty and enable `cpu`, `memory` and `pids` in the root’s `cgroup.subtree_control`. The worker needs permission to create children, write their controls and move its child processes into them. Keep that delegation private to trusted supervisors. The [Linux drill](../../qualification/unkernel/embedded/README.md#linux-isolation) demonstrates setup in a disposable systemd scope.
+Use a dedicated [cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html) subtree delegated to the unprivileged worker account. Place the worker in a child such as `supervisor`, leave the root empty and enable `cpu`, `memory` and `pids` in the root’s `cgroup.subtree_control`. The worker needs permission to create children, write their controls and move its child processes into them. Keep that delegation private to trusted supervisors. The [Linux drill](../../guests/embedded/README.md#linux-isolation) demonstrates setup in a disposable systemd scope.
 
 Each command reserves one of 64 reusable guest cgroups before launch. The worker sets a hard memory budget, disables swap and counts threads toward the task limit. CPU quota uses a 100 ms period with 100 percent equal to one core. The kernel charges memory to cgroups, so these figures can differ from process RSS. Budget separately for the worker, cache, owner and concurrent guests.
 
@@ -177,7 +177,7 @@ Use an immutable, matching worker and runner. The policy and all three positive 
 
 ### Durable workspaces
 
-Use the [embedded build](../../qualification/unkernel/embedded/README.md#build-and-exercise). For independent machines follow the [shared S3 configuration and SQLite migration guide](../../docs/workspace-s3.md). For local storage add an absolute `workspace_db` path to the guest configuration. All workers serving these agents need access to the same artifact database. Store it outside the checkout, separately from the owner database.
+Use the [embedded build](../../guests/embedded/README.md#build-and-exercise). For independent machines follow the [shared S3 configuration and SQLite migration guide](../../docs/workspace-s3.md). For local storage add an absolute `workspace_db` path to the guest configuration. All workers serving these agents need access to the same artifact database. Store it outside the checkout, separately from the owner database.
 
 ```json
 {"embedded_v8":"/opt/regional/bin/regional-embedded-guest","workspace_db":"/var/lib/regional/artifacts.sqlite","tenants":["demo"]}

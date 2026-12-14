@@ -7,14 +7,15 @@ RUN npm ci --ignore-scripts --no-audit --no-fund
 FROM rust:1.100.0-bookworm AS build
 WORKDIR /src
 ENV CARGO_BUILD_JOBS=3 CARGO_PROFILE_RELEASE_STRIP=debuginfo
-COPY qualification/unkernel/embedded/Cargo.* qualification/unkernel/embedded/
-COPY qualification/unkernel/embedded/src/ qualification/unkernel/embedded/src/
+COPY guests/embedded/Cargo.* guests/embedded/
+COPY guests/embedded/src/ guests/embedded/src/
 COPY crates/profiles/ crates/profiles/
+COPY profiles/ profiles/
 COPY guest-shell/src/ guest-shell/src/
 COPY --from=sdk /sdk/node_modules/unkernel/dist/unkernel.wasm guest-shell/node_modules/unkernel/dist/
 COPY --from=sdk /sdk/node_modules/unkernel/dist/_chunks/core.mjs guest-shell/node_modules/unkernel/dist/_chunks/
-RUN cargo build --locked --release --features require-linux-sandbox --manifest-path qualification/unkernel/embedded/Cargo.toml && \
-    mkdir /out && cp qualification/unkernel/embedded/target/release/regional-embedded-guest /out/
+RUN cargo build --locked --release --features require-linux-sandbox --manifest-path guests/embedded/Cargo.toml && \
+    mkdir /out && cp guests/embedded/target/release/regional-embedded-guest /out/
 COPY Cargo.toml Cargo.lock ./
 COPY src/ src/
 COPY crates/ crates/

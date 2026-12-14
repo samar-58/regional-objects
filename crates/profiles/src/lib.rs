@@ -88,18 +88,10 @@ impl Profile {
 
     fn manifest(self) -> &'static str {
         match self {
-            Self::Node => {
-                include_str!("../../../qualification/unkernel/embedded/src/node-toolchain.json")
-            }
-            Self::Python => {
-                include_str!("../../../qualification/unkernel/embedded/src/python-toolchain.json")
-            }
-            Self::Bun => {
-                include_str!("../../../qualification/unkernel/embedded/src/bun-toolchain.json")
-            }
-            Self::Chromium => {
-                include_str!("../../../qualification/unkernel/embedded/src/chromium-toolchain.json")
-            }
+            Self::Node => include_str!("../../../profiles/node/toolchain.json"),
+            Self::Python => include_str!("../../../profiles/python/toolchain.json"),
+            Self::Bun => include_str!("../../../profiles/bun/toolchain.json"),
+            Self::Chromium => include_str!("../../../profiles/chromium/toolchain.json"),
         }
     }
 

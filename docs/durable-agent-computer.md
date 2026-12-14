@@ -53,7 +53,7 @@ A crash can cause repeated computation. The guarantee is **one visible result pe
 
 ### Wasm execution
 
-Use **embedded V8 in a disposable Rust process** for the next offline execution backend. Keep Node as the default until the new host has deployment evidence. Both reuse the Unkernel SDK and the same shell implementation. The [Rust host](../qualification/unkernel/embedded/README.md) supplies the kernel directly to V8. The SDK manages suspended Linux tasks, devices and mounts through JavaScript Promise Integration. Wasmtime can start this kernel but needs its own task scheduler and device layer to run commands.
+Use **embedded V8 in a disposable Rust process** for the next offline execution backend. Keep Node as the default until the new host has deployment evidence. Both reuse the Unkernel SDK and the same shell implementation. The [Rust host](../guests/embedded/README.md) supplies the kernel directly to V8. The SDK manages suspended Linux tasks, devices and mounts through JavaScript Promise Integration. Wasmtime can start this kernel but needs its own task scheduler and device layer to run commands.
 
 The supervisor owns cancellation, the execution deadline and the durable claim. Each child owns its V8 isolate, guest RAM and temporary files. Keep the engine out of the SQLite owner so a runaway command or fatal engine error can be contained by terminating its process. The worker still sends a bounded JSON request and validates the response. For tree workspaces the same pipes carry bounded filesystem requests scoped to one attempt.
 

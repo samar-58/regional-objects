@@ -10,7 +10,7 @@ from pathlib import Path
 import project
 
 HERE = Path(__file__).resolve().parent
-MANIFEST = HERE / "embedded/src/node-toolchain.json"
+MANIFEST = HERE.parents[1] / "profiles/node/toolchain.json"
 PIN = json.loads(MANIFEST.read_bytes())
 
 

@@ -10,7 +10,7 @@ import tempfile
 from node_toolchain import HERE, digest
 from project import fetch
 
-MANIFEST = HERE / "embedded/src/bun-toolchain.json"
+MANIFEST = HERE.parents[1] / "profiles/bun/toolchain.json"
 PIN = json.loads(MANIFEST.read_bytes())
 FIXTURE = HERE / "fixtures/bun"
 PACKAGE = "is-number-7.0.0.tgz"

@@ -9,7 +9,6 @@ from pathlib import Path
 from statistics import median
 
 from durable_node import (
-    HERE,
     PIN,
     PROTOCOL,
     ROOT,
@@ -120,7 +119,7 @@ if __name__ == "__main__":
     parser.add_argument("toolchain", type=Path)
     parser.add_argument("--count", type=int, default=6, help="number of paired worker starts")
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/release")
-    parser.add_argument("--guest", type=Path, default=HERE / "embedded/target/release/regional-embedded-guest")
+    parser.add_argument("--guest", type=Path, default=ROOT / "guests/embedded/target/release/regional-embedded-guest")
     parser.set_defaults(backend="sqlite")
     args = parser.parse_args()
     if args.count < 1:

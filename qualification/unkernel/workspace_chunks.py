@@ -12,7 +12,6 @@ from statistics import median
 from urllib.parse import urlencode
 
 from durable_node import (
-    HERE,
     ROOT,
     Drill,
     agent,
@@ -134,7 +133,7 @@ if __name__ == "__main__":
     parser.add_argument("--baseline", type=Path, help="compare roots, file hashes and diffs with this report")
     parser.add_argument("--backend", choices=["sqlite", "log"], default="sqlite")
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/release")
-    parser.add_argument("--guest", type=Path, default=HERE / "embedded/target/release/regional-embedded-guest")
+    parser.add_argument("--guest", type=Path, default=ROOT / "guests/embedded/target/release/regional-embedded-guest")
     args = parser.parse_args()
     if not 1 <= args.count <= 13:
         parser.error("choose 1 through 13 pairs for unique A-Z replacements")

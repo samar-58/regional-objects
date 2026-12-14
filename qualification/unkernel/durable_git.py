@@ -14,7 +14,7 @@ from urllib.parse import urlencode
 from durable_node import Drill, ROOT, agent, replicas, request, require, sample
 from durable_python import ARTIFACT, BUILD, TEST
 from project import fetch
-from python_toolchain import FIXTURE, HERE, MANIFEST, RUNTIME, WHEEL, verify
+from python_toolchain import FIXTURE, MANIFEST, RUNTIME, WHEEL, verify
 
 DEB = "git_2.47.3-0+deb13u1_arm64.deb"
 PACKAGE_SHA = "8c6b1e96b226211260d7814472215a8a1ed38ee37400c421d454391c1807cb5a"
@@ -164,7 +164,7 @@ if __name__ == "__main__":
     parser.add_argument("--offline", action="store_true", help="require the cached Git package")
     parser.add_argument("--backend", choices=["sqlite", "log"], default="sqlite")
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/release")
-    parser.add_argument("--guest", type=Path, default=HERE / "embedded/target/release/regional-embedded-guest")
+    parser.add_argument("--guest", type=Path, default=ROOT / "guests/embedded/target/release/regional-embedded-guest")
     args = parser.parse_args()
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="ro-durable-git-") as tmp:

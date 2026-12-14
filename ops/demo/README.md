@@ -48,13 +48,13 @@ Each external batch must contain one committed line and one read. The model run 
 
 ## Durable workspace drill
 
-Build the [embedded guest](../../qualification/unkernel/embedded/README.md#build-and-exercise) and the three Rust binaries above. From the repository root, run
+Build the [embedded guest](../../guests/embedded/README.md#build-and-exercise) and the three Rust binaries above. From the repository root, run
 
 ```sh
 python3 -B ops/demo/workspace.py
 python3 -B ops/demo/workspace.py --backend log
 python3 -B ops/demo/workspace.py --large
-guest="$PWD/qualification/unkernel/embedded/target/release/regional-embedded-guest"
+guest="$PWD/guests/embedded/target/release/regional-embedded-guest"
 python3 -B ops/demo/guest_recovery.py --tree --embedded-v8 "$guest"
 python3 -B ops/demo/guest_recovery.py --tree --embedded-v8 "$guest" --backend log
 ```
@@ -65,7 +65,7 @@ The recovery drill supports the same four interruption cases in tree mode. It ch
 
 ## Shared queue regression drill
 
-Build the [embedded guest](../../qualification/unkernel/embedded/README.md#build-and-exercise) and run from the repository root.
+Build the [embedded guest](../../guests/embedded/README.md#build-and-exercise) and run from the repository root.
 
 ```sh
 cargo build --release --locked -p regional-server -p regional-worker -p regional-replica

@@ -310,7 +310,7 @@ if __name__ == "__main__":
     parser.add_argument("--source-report", type=Path, help="trusted JSON from prepare, required for verify")
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/release")
     parser.add_argument("--embedded-v8", type=Path,
-                        default=ROOT / "qualification/unkernel/embedded/target/release/regional-embedded-guest")
+                        default=ROOT / "guests/embedded/target/release/regional-embedded-guest")
     args = parser.parse_args()
     if (args.phase == "verify") != bool(args.source_report):
         parser.error("supply --source-report only for verify")

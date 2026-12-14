@@ -182,7 +182,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/release")
     parser.add_argument("--embedded-v8", type=Path,
-                        default=ROOT / "qualification/unkernel/embedded/target/release/regional-embedded-guest")
+                        default=ROOT / "guests/embedded/target/release/regional-embedded-guest")
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="ro-gc-") as tmp:
         print(json.dumps(drill(parser.parse_args(), Path(tmp).resolve()), indent=2))

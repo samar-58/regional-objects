@@ -1,6 +1,6 @@
 # An offline Python build on a durable workspace
 
-**13 December 2026 · Keep Python opt-in for local qualification.** The [drill](durable_python.py) runs CPython 3.13.5 in a disposable Debian arm64 guest. The [worker](../../crates/worker/src/guest.rs) and [embedded host](embedded/src/toolchain.rs) at `a28adc7` on `feat/offline-python` use verified blocks for both Python and Node. BusyBox remains the default.
+**13 December 2026 · Keep Python opt-in for local qualification.** The [drill](durable_python.py) runs CPython 3.13.5 in a disposable Debian arm64 guest. The [worker](../../crates/worker/src/guest.rs) and [embedded host](../../guests/embedded/src/toolchain.rs) at `a28adc7` on `feat/offline-python` use verified blocks for both Python and Node. BusyBox remains the default.
 
 ## Reproduce
 
@@ -9,7 +9,7 @@ Use a trusted Unix host with Rust 1.100.0, Python 3.11+, `ar`, `curl` and Node 2
 ```sh
 export RUSTUP_TOOLCHAIN=1.100.0
 npm ci --ignore-scripts --prefix guest-shell
-cargo build --release --locked --manifest-path qualification/unkernel/embedded/Cargo.toml
+cargo build --release --locked --manifest-path guests/embedded/Cargo.toml
 cargo build --release --locked -p regional-server -p regional-worker -p regional-replica
 work=$(mktemp -d)
 python3 -B qualification/unkernel/python_toolchain.py "$work/tools"
@@ -17,13 +17,13 @@ python3 -B qualification/unkernel/durable_python.py "$work/tools" > "$work/sqlit
 python3 -B qualification/unkernel/durable_python.py "$work/tools" --backend log > "$work/log.json"
 ```
 
-Allow about two minutes per drill, including a real claim expiry. The harness uses loopback services, temporary credentials and private copies of both images for fault injection. No workload runs on the host Python interpreter. To use the profile on a worker, follow the [deployment instructions](../../crates/worker/README.md#offline-guest-and-external-agents). Keep the wheel separate from the runtime files. The [guest packaging notes](embedded/README.md#execution-boundary) apply when moving the executable.
+Allow about two minutes per drill, including a real claim expiry. The harness uses loopback services, temporary credentials and private copies of both images for fault injection. No workload runs on the host Python interpreter. To use the profile on a worker, follow the [deployment instructions](../../crates/worker/README.md#offline-guest-and-external-agents). Keep the wheel separate from the runtime files. The [guest packaging notes](../../guests/embedded/README.md#execution-boundary) apply when moving the executable.
 
 ## Inputs and limits
 
-The [manifest](embedded/src/python-toolchain.json) pins the runtime, Debian disk, kernel, SDK core, package archives, lockfile, wheel, shared layer and guest memory. [Preparation](python_toolchain.py) reads the verified Debian packages without installing them or running their scripts. It selects the interpreter and regular files under `usr/lib/python3.13`. Two symlinks are omitted, the alternate sysconfig module name and `sitecustomize.py`. The resulting 655 files occupy 22,594,201 bytes including a 64 KiB JSON index. A fresh download and a separate cached build produced identical images.
+The [manifest](../../profiles/python/toolchain.json) pins the runtime, Debian disk, kernel, SDK core, package archives, lockfile, wheel, shared layer and guest memory. [Preparation](python_toolchain.py) reads the verified Debian packages without installing them or running their scripts. It selects the interpreter and regular files under `usr/lib/python3.13`. Two symlinks are omitted, the alternate sysconfig module name and `sitecustomize.py`. The resulting 655 files occupy 22,594,201 bytes including a 64 KiB JSON index. A fresh download and a separate cached build produced identical images.
 
-The [worker](../../crates/worker/src/toolchain_image.rs) hashes each whole image, checks every requested 128 KiB block and transfers it over the guest pipe. The [mount](embedded/src/runtime-mount.mjs) confines reads to one indexed file. Linux gets a read-only `/opt/tool`, writable `/work`, disposable scratch space and no guest network device. The worker and child agree on a manifest digest before boot. The fingerprint also covers the embedded binary and execution settings. The project root separately pins the actual files used in an attempt.
+The [worker](../../crates/worker/src/toolchain_image.rs) hashes each whole image, checks every requested 128 KiB block and transfers it over the guest pipe. The [mount](../../guests/embedded/src/runtime-mount.mjs) confines reads to one indexed file. Linux gets a read-only `/opt/tool`, writable `/work`, disposable scratch space and no guest network device. The worker and child agree on a manifest digest before boot. The fingerprint also covers the embedded binary and execution settings. The project root separately pins the actual files used in an attempt.
 
 The [fixture](fixtures/python/catalog.py) checks the SHA-256 of a pure Python wheel against [requirements.lock](fixtures/python/requirements.lock) before importing it directly from the tenant layer. The probe exercises a relative workspace symlink, OpenSSL and an in-memory SQLite query as uid 1000. It checks that the tool mount rejects writes and the next guest has fresh scratch space. This qualifies one wheel and selected standard library modules. Third-party native extensions, arbitrary symlinks, build backends, install scripts, pip, virtual environments and complete distribution compatibility remain untested. No host source directory, package registry or provider credentials enter the guest.
 

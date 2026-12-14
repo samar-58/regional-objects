@@ -14,7 +14,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from bun_cache import CACHE_ROOT
-from bun_toolchain import FIXTURE, HERE, MANIFEST, digest, verify
+from bun_toolchain import FIXTURE, MANIFEST, digest, verify
 from durable_bun import ARTIFACT, BUILD
 from durable_node import ROOT, Drill, replicas, request, require, send, wait_for
 
@@ -170,7 +170,7 @@ if __name__ == "__main__":
     parser.add_argument("toolchain", type=Path)
     parser.add_argument("--backend", choices=["sqlite", "log"], default="sqlite")
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/release")
-    parser.add_argument("--guest", type=Path, default=HERE / "embedded/target/release/regional-embedded-guest")
+    parser.add_argument("--guest", type=Path, default=ROOT / "guests/embedded/target/release/regional-embedded-guest")
     args = parser.parse_args()
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="ro-verification-") as directory:

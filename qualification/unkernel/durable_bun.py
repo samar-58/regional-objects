@@ -8,7 +8,7 @@ import tempfile
 from contextlib import ExitStack
 from pathlib import Path
 
-from bun_toolchain import FIXTURE, HERE, MANIFEST, PACKAGE, PIN, verify
+from bun_toolchain import FIXTURE, MANIFEST, PACKAGE, PIN, verify
 from durable_node import (
     ROOT,
     Drill,
@@ -130,7 +130,7 @@ if __name__ == "__main__":
     parser.add_argument("toolchain", type=Path)
     parser.add_argument("--backend", choices=["sqlite", "log"], default="sqlite")
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/release")
-    parser.add_argument("--guest", type=Path, default=HERE / "embedded/target/release/regional-embedded-guest")
+    parser.add_argument("--guest", type=Path, default=ROOT / "guests/embedded/target/release/regional-embedded-guest")
     args = parser.parse_args()
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="ro-durable-bun-") as directory:

@@ -9,7 +9,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from urllib.parse import urlencode
 
-from durable_node import ROOT, HERE, Drill, agent, replicas, request, require, wait_for
+from durable_node import ROOT, Drill, agent, replicas, request, require, wait_for
 
 
 def exercise(args, work):
@@ -17,7 +17,7 @@ def exercise(args, work):
     require(deployment["name"] == "chromium", "expected Chromium execution_profile")
     args.toolchain = Path(deployment["directory"])
     drill = Drill(work, args, profile="chromium", runtime="chromium.img",
-                  manifest=HERE / "embedded/src/chromium-toolchain.json")
+                  manifest=ROOT / "profiles/chromium/toolchain.json")
     del drill.config["chromium_toolchain"]
     deployment["directory"] = str(drill.tools)
     if "macos_isolation" in drill.config:
@@ -102,7 +102,7 @@ if __name__ == "__main__":
     parser.add_argument("config", type=Path, help="JSON emitted by ops/prepare_chromium_profile.py")
     parser.add_argument("--backend", choices=["sqlite", "log"], default="sqlite")
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/release")
-    parser.add_argument("--guest", type=Path, default=HERE / "embedded/target/release/regional-embedded-guest")
+    parser.add_argument("--guest", type=Path, default=ROOT / "guests/embedded/target/release/regional-embedded-guest")
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="ro-browser-") as directory:
         print(json.dumps(exercise(parser.parse_args(), Path(directory).resolve()), indent=2))

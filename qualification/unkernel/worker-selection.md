@@ -35,7 +35,7 @@ Run from the repository root on a trusted Unix host. The first builds and [Pytho
 ```sh
 export RUSTUP_TOOLCHAIN=1.100.0
 npm ci --ignore-scripts --prefix guest-shell
-cargo build --release --locked --manifest-path qualification/unkernel/embedded/Cargo.toml
+cargo build --release --locked --manifest-path guests/embedded/Cargo.toml
 cargo build --release --locked -p regional-server -p regional-worker -p regional-replica
 work=$(mktemp -d)
 python3 -B qualification/unkernel/python_toolchain.py "$work/python"

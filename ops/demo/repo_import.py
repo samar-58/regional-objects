@@ -36,7 +36,7 @@ def fixture(path):
 def exercise(work):
     artifacts = work / "artifacts.sqlite"
     config = work / "config.json"
-    guest = ROOT / "qualification/unkernel/embedded/target/release/regional-embedded-guest"
+    guest = ROOT / "guests/embedded/target/release/regional-embedded-guest"
     config.write_text(json.dumps({"tenants": ["fixture"], "workspace_db": str(artifacts),
                                   "embedded_v8": str(guest)}))
     authority = str(work / "owner.sqlite")

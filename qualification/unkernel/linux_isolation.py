@@ -1,4 +1,4 @@
-"""Run in a fresh delegated systemd user scope. See embedded/README.md."""
+"""Run in a fresh delegated systemd user scope. See guests/embedded/README.md."""
 import argparse
 from contextlib import ExitStack
 import json
@@ -117,7 +117,7 @@ def limits(work, binaries, engine):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/debug")
-    parser.add_argument("--guest", type=Path, default=ROOT / "qualification/unkernel/embedded/target/release/regional-embedded-guest")
+    parser.add_argument("--guest", type=Path, default=ROOT / "guests/embedded/target/release/regional-embedded-guest")
     parser.add_argument("--recovery", choices=["sqlite", "log"])
     args = parser.parse_args()
     if sys.platform != "linux" or os.geteuid() == 0:

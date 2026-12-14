@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { MemoryFs } from "unkernel";
-import { runtimeMount } from "../../qualification/unkernel/embedded/src/runtime-mount.mjs";
+import { runtimeMount } from "../../guests/embedded/src/runtime-mount.mjs";
 
 function mount(entries, payload, profile = "python", entrypoints = []) {
   const header = entries ? JSON.stringify(entries).padEnd(64 * 1024, " ") : "";

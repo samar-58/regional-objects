@@ -11,7 +11,7 @@ import tempfile
 from node_toolchain import HERE, digest
 from project import fetch
 
-MANIFEST = HERE / "embedded/src/python-toolchain.json"
+MANIFEST = HERE.parents[1] / "profiles/python/toolchain.json"
 PIN = json.loads(MANIFEST.read_bytes())
 FIXTURE = HERE / "fixtures/python"
 WHEEL = "packaging-25.0-py3-none-any.whl"

@@ -9,7 +9,7 @@ import tempfile
 from contextlib import ExitStack, closing
 from pathlib import Path
 
-from bun_toolchain import HERE, MANIFEST, PACKAGE, PIN, digest, verify
+from bun_toolchain import MANIFEST, PACKAGE, PIN, digest, verify
 from durable_bun import ARTIFACT, BUILD, PASS, TEST, fixture
 from durable_node import ROOT, Drill, replicas, require, sample
 from node_startup import summarize
@@ -200,7 +200,7 @@ if __name__ == "__main__":
     parser.add_argument("--count", type=int, default=3)
     parser.add_argument("--backend", choices=["sqlite", "log"], default="sqlite")
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/release")
-    parser.add_argument("--guest", type=Path, default=HERE / "embedded/target/release/regional-embedded-guest")
+    parser.add_argument("--guest", type=Path, default=ROOT / "guests/embedded/target/release/regional-embedded-guest")
     args = parser.parse_args()
     if args.count < 1:
         parser.error("choose at least one install pair")

@@ -18,7 +18,7 @@ The [accepted architecture](durable-agent-computer.md) defines the recovery cont
 
 1. A caller submits a run with a stable event ID. The [owner](../crates/runtime/README.md) publishes a bounded turn. The agent orders calls and permits one active run. Inspection and cancellation remain available during execution.
 2. The [driver](../crates/driver/src/lib.rs) and [worker](../crates/worker/src/main.rs) claim a call. A fresh [offline claim](../crates/agent/src/offline.rs) pins an attempt, input root and execution fingerprint, and arms an expiry alarm in the same transaction. A replayed claim receipt cannot authorize another launch.
-3. The [guest supervisor](../crates/worker/src/guest.rs) starts a disposable child. The [embedded Rust host](../qualification/unkernel/embedded/src/main.rs) uses V8 via `deno_core` to compile the bundled Unkernel Wasm. The [SDK adapter](../qualification/unkernel/embedded/src/sdk.mjs) and [runner](../guest-shell/src/runner.mjs) boot Linux and run BusyBox by default. The Node SDK host supports the inline path. Mounted trees require the embedded host and a configured artifact backend. The opt-in [Node](../qualification/unkernel/embedded/src/node-toolchain.json), [Python](../qualification/unkernel/embedded/src/python-toolchain.json) and [Bun](../qualification/unkernel/embedded/src/bun-toolchain.json) profiles run inside Debian. The [personal Railway launcher](../ops/railway/start.py) selects embedded V8 with baseline Wasm compilation.
+3. The [guest supervisor](../crates/worker/src/guest.rs) starts a disposable child. The [embedded Rust host](../guests/embedded/src/main.rs) uses V8 via `deno_core` to compile the bundled Unkernel Wasm. The [SDK adapter](../guests/embedded/src/sdk.mjs) and [runner](../guest-shell/src/runner.mjs) boot Linux and run BusyBox by default. The Node SDK host supports the inline path. Mounted trees require the embedded host and a configured artifact backend. The opt-in [Node](../profiles/node/toolchain.json), [Python](../profiles/python/toolchain.json) and [Bun](../profiles/bun/toolchain.json) profiles run inside Debian. The [personal Railway launcher](../ops/railway/start.py) selects embedded V8 with baseline Wasm compilation.
 4. Linux sees `/work`. A [bounded pipe protocol](../crates/workspace/src/bridge.rs) serves the attempt's private [tree](../crates/workspace/src/lib.rs). The worker verifies immutable content, stages changed files and ancestor manifests, and submits the new root. Host paths, object storage credentials and provider grants stay outside the guest.
 5. The [agent](../crates/agent/src/tree.rs) checks the active run, ordered call, attempt and expected root. Accepted publication advances the generation and commits the result with the workspace change. The guest exits. The next command starts at `/work` with fresh processes, environment and scratch space.
 
@@ -49,11 +49,11 @@ The archive decoder accepts up to 256 MiB compressed and 2 GiB expanded. A repos
 
 These are historical measurements. They cover different machines, hosts and timing windows. Reproduce a baseline on the target host before choosing budgets.
 
-- [Cold host benchmark](../qualification/unkernel/embedded/README.md#local-validation-and-cold-starts). On an Apple M2, a fresh embedded process sorting two lines with the guest JIT enabled took a median 212.2 ms and 164.9 MiB peak RSS. This excludes discovery and publication.
-- [Mounted memory benchmark](../qualification/unkernel/embedded/README.md#mounted-workspace-memory). Baseline-only Wasm peaked at 124.78 MiB across 20 mounted guest calls on Apple silicon. Worker and owner memory are additional. The shell loop took 3,030 ms versus 1,200 ms with tiered compilation.
+- [Cold host benchmark](../guests/embedded/README.md#local-validation-and-cold-starts). On an Apple M2, a fresh embedded process sorting two lines with the guest JIT enabled took a median 212.2 ms and 164.9 MiB peak RSS. This excludes discovery and publication.
+- [Mounted memory benchmark](../guests/embedded/README.md#mounted-workspace-memory). Baseline-only Wasm peaked at 124.78 MiB across 20 mounted guest calls on Apple silicon. Worker and owner memory are additional. The shell loop took 3,030 ms versus 1,200 ms with tiered compilation.
 - [Offline Node experiment](../qualification/unkernel/README.md#offline-node-project). A separate Debian SDK harness ran six protocol tests with a prepared dependency at 64 MiB guest RAM and 575 MiB peak host RSS. Installation at that size exited 137. At 192 MiB, preparing dependencies ahead of time avoided a 9.14 s install. These experiments used an in-memory project mount.
 - [Restore experiment](durable-agent-computer.md#why-a-memory-snapshot-alone-is-insufficient). Guest memory restored a scratch marker while the supplied workspace mount determined the files at `/work`. A template restore of 20–31 ms in the Node experiment excluded decoding and transport.
-- [Linux qualification](../qualification/unkernel/embedded/README.md#linux-isolation). A single arm64 VM passed the resource, worker-loss and recovery drills. Repeat on deployment hardware before offering untrusted tenants access.
+- [Linux qualification](../guests/embedded/README.md#linux-isolation). A single arm64 VM passed the resource, worker-loss and recovery drills. Repeat on deployment hardware before offering untrusted tenants access.
 
 **Proposed performance goals.** Investigate sub-100 ms launch to first successful shell response and under 128 MiB peak guest-process RSS for the small shell profile. Report cold and warm results separately. Establish a measured budget for developer workloads before setting their admission limits. Measure the cost of restoring a live session against replaying from committed files.
 
@@ -115,7 +115,7 @@ Keep Unkernel as the Linux compatibility layer for the first developer image. St
 1. Repeat the [instrumented Node comparison](../qualification/unkernel/node_startup.py) on deployment hardware. Use the [worker scheduler](../crates/worker/src/schedule.rs) and [shell mix](../qualification/shell-mix/README.md) to separate queue delays from guest work. Capture filesystem operation counts and bytes with `REGIONAL_WORKSPACE_METRICS=1`.
 2. Compare any embedded prototype with a fresh process under the same memory limits. The [pinned SDK microbenchmarks](../qualification/unkernel/README.md#measurements) measured 181.1 ms for cold launch, 123.2 ms with a compiled module, 16.8 ms with a pristine boot snapshot and 9.5 ms with an unused prebooted guest on a small shell workload. These SDK timers exclude process startup and preparation. The current child exits after one request, so compiled-module reuse requires an explicit change in process lifetime or a compatible cache.
 3. If demand warrants a worker pool, prepare single-use children before any tenant data arrives, bind exactly one claim, then terminate the child. Limit idle time and total memory, fall back to cold launch, and report hit rate and wasted boots. Verify isolation of scratch, environment, mounts, entropy and descriptors across attempts. Repeat cancellation and crash tests under load. Treat reuse across tenants and eliminating the child process as separate isolation research.
-4. If profiling implicates the SDK, isolate a minimal upstream change and compare it with the pinned version. Track the private SDK entry point and bundled assets across upgrades. A [Wasmtime probe](../qualification/unkernel/embedded/README.md#wasmtime-compatibility) reached the kernel task switch. A native port still needs resumable task stacks, devices, command transport and mounts. Require a two-task scheduling demo and a mounted shell edit before considering a backend switch.
+4. If profiling implicates the SDK, isolate a minimal upstream change and compare it with the pinned version. Track the private SDK entry point and bundled assets across upgrades. A [Wasmtime probe](../guests/embedded/README.md#wasmtime-compatibility) reached the kernel task switch. A native port still needs resumable task stacks, devices, command transport and mounts. Require a two-task scheduling demo and a mounted shell edit before considering a backend switch.
 
 ## Proposed follow-on work
 
@@ -160,8 +160,8 @@ Run these sequentially after the Rust tests. The embedded host has its own Cargo
 
 ```sh
 npm ci --ignore-scripts --prefix guest-shell
-cargo build --release --locked --manifest-path qualification/unkernel/embedded/Cargo.toml
-guest="$PWD/qualification/unkernel/embedded/target/release/regional-embedded-guest"
+cargo build --release --locked --manifest-path guests/embedded/Cargo.toml
+guest="$PWD/guests/embedded/target/release/regional-embedded-guest"
 REGIONAL_TEST_GUEST_BIN="$guest" npm test --prefix guest-shell
 cargo build --locked -p regional-server -p regional-worker -p regional-replica --features regional-worker/scripted-model
 python3 -B ops/demo/workspace.py
@@ -170,7 +170,7 @@ python3 -B ops/demo/guest_recovery.py --tree --embedded-v8 "$guest" --backend lo
 python3 -B qualification/unkernel/project.py --sdk pin --prepared --memory 192
 ```
 
-For larger changes use the [repository import drill](workspace-api.md#github-import-and-recovery), [S3 qualification](workspace-s3.md), [Linux isolation drills](../qualification/unkernel/embedded/README.md#linux-isolation) and [shell scheduling harness](../qualification/shell-mix/README.md) as applicable. Record resource requirements and platform restrictions before running a drill.
+For larger changes use the [repository import drill](workspace-api.md#github-import-and-recovery), [S3 qualification](workspace-s3.md), [Linux isolation drills](../guests/embedded/README.md#linux-isolation) and [shell scheduling harness](../qualification/shell-mix/README.md) as applicable. Record resource requirements and platform restrictions before running a drill.
 
 ## Handoff after each experiment
 

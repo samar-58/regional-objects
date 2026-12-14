@@ -45,7 +45,7 @@ The decoder accepts up to 256 MiB compressed and 2 GiB expanded including tar ov
 
 The worker and server stage immutable data before the owner compares the base and publishes. An interrupted import can leave unreachable data charged against the 2 GiB and 250,000 artifact quota per object. A surviving session can resume file uploads, including on a replacement owner with shared storage. Archive retries start from the beginning and reuse existing chunks. See [paired backup and compaction](../ops/README.md#tree-workspaces) before changing machines or recovering space.
 
-Run the local crash and restore drill with Python 3.11+ and the [embedded guest](../qualification/unkernel/embedded/README.md) built in release mode. Allow several GiB of temporary space.
+Run the local crash and restore drill with Python 3.11+ and the [embedded guest](../guests/embedded/README.md) built in release mode. Allow several GiB of temporary space.
 
 ```sh
 cargo build --release --locked --no-default-features -p regional-server -p regional-worker
