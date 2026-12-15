@@ -37,7 +37,7 @@ The worker needs only the built executable for the embedded guest. Point [the wo
 
 The `chromium` profile is experimental. Keep browser verification disabled until an isolated guest on the intended pool has returned all three captures and the expected diagnostics within the execution budget. A worker can verify an image's integrity before claiming work. Rendering also depends on the selected binaries, guest kernel and deployment limits.
 
-On a trusted preparation machine, stage reviewed Linux arm64 files in a directory outside the project. Include `bin/node`, `bin/chromium`, `node_modules/playwright-core` with its dependencies, shared libraries in `lib` and optional assets in `share`. Use regular files. The [offline packer](../../ops/prepare_chromium_profile.py) adds the repository's [launcher](../../profiles/chromium/bin/preview) and [capture script](../../profiles/chromium/preview.mjs) and rejects links and replacements for these files.
+On a trusted preparation machine, stage reviewed Linux arm64 files in a directory outside the project. Include `bin/node`, `bin/chromium`, shared libraries in `lib` and optional assets in `share`. Use regular files. The [offline packer](../../ops/prepare_chromium_profile.py) adds the repository's [launcher](../../profiles/chromium/bin/preview) and [capture script](../../profiles/chromium/preview.mjs) and rejects links and replacements for these files.
 
 Place the pinned `debian.erofs` in an output directory, then run the following command from the repository root with Python 3.11 or later.
 
@@ -51,16 +51,17 @@ The image has a 1 MiB padded UTF-8 JSON index of relative path and length pairs 
 
 ### Local browser image
 
-The 14 December 2026 Apple silicon probe used an embedded release guest, a debug worker with a 1,100 MiB macOS RSS guard and a SQLite owner. A BusyBox build copied one HTML page into `dist`. The isolated browser reported 33 CSS pixels of horizontal overflow at 375 px and zero at 768 and 1280 px. The repaired build changed the heading width from 400 to 200 px and passed at all three widths. The client verified six downloaded PNGs against the reports, checked the previous report after reuse and compared the original source state before and after. The browser commands took 17.05 and 17.82 seconds of the 20-second allowance. This fixture exercises CPU rendering with WebGL disabled.
+Node controls headless Chromium through the Chrome DevTools Protocol over private pipes inside the guest. The harness creates a fresh browser context at each width, pauses new targets for interception, serves local GET requests from the pinned static tree and blocks downloads and service workers. It inspects layout in a separate JavaScript world and records console errors and exceptions. The guest has no external network device. Chromium runs without a nested browser sandbox, so this launcher must stay inside the isolated guest.
+
+On 15 December 2026 the previous Playwright-based image repeatedly reached the 30-second guest CPU limit on an Apple silicon host in Low Power Mode. Importing the library alone consumed about 24 seconds of guest CPU in a diagnostic run. The direct driver keeps the 25-second command deadline, 30-second supervisor deadline and 30-second CPU limit. See the [React DOM results](../../qualification/unkernel/react-verification.md) for end-to-end timings and image hashes. The same host ran both backend configurations using the embedded release guest and a 1,100 MiB RSS guard.
 
 To reproduce the image, verify each input before unpacking regular files into a clean tool directory. Use the following layout.
 
 - Place the pinned Linux arm64 Node v25.9.0 executable in `bin/node`. Use the same Debian disk as the [offline Node profile](../../profiles/node/toolchain.json).
 - Verify the arm64 pack SHA-256 `30000a9cf258b2d933cb2a319325d8625281be2bbf97b239445e5119310a5956`, then Brotli-decompress its four members. Place `chromium` in `bin/`. Unpack `al2023.tar` at the root, `swiftshader.tar` in `lib/` and `fonts.tar` in `share/`. [Chromium v158.0.1 arm64 pack](https://github.com/Sparticuz/chromium/releases/download/v158.0.1/chromium-v158.0.1-pack.arm64.tar)
 - Replace `share/fonts.conf` with the following UTF-8 bytes, omitting the trailing newline. `<fontconfig><dir>/opt/tool/share/fonts</dir><cachedir>/tmp/fonts-cache</cachedir></fontconfig>`
-- Verify npm integrity `sha512-vNSKgH6YqtN7cdT/L334zo0a+YwkrpicyrHJlWWPIm/Q+Nn2SWInil01oT0mbu96U4GgoRtCYQD9CzJQgju+lA==` and place the unpacked `package/` contents in `node_modules/playwright-core/`. [Playwright Core 1.65.0](https://registry.npmjs.org/playwright-core/-/playwright-core-1.65.0.tgz)
 
-With the harness from `edd0018`, the packer produced 369,858,240 bytes with SHA-256 `304e947af62e35bc89fd89fdebb238097f8a847d0291491807f63f82907653e1`. Requalify whenever the harness, guest, image or resource budget changes.
+The qualified direct Chromium image is 355,899,972 bytes with SHA-256 `daa52f1d1b580d80a29a5aca1a27220dc57f2269c5e2e203c399c41335e6d0d7`. Prepare it without a `node_modules` directory. Requalify whenever the harness, guest, image or resource budget changes.
 
 ## Wasmtime compatibility
 

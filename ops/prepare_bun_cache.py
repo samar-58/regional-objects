@@ -18,7 +18,9 @@ from pathlib import Path
 # Only ordinary npm resolutions. No aliases, git, links or platform packages.
 PART = r"[a-z0-9][a-z0-9_.-]*"
 NAME = re.compile(rf"(?:@{PART}/)?{PART}")
-SPEC = re.compile(rf"({NAME.pattern})@([0-9]+\.[0-9]+\.[0-9]+)")
+VERSION = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+SPEC = re.compile(rf"({NAME.pattern})@({VERSION})")
+COMPARATOR = re.compile(rf"(\^|~|>=|<=|>|<|=)?({VERSION})")
 MAX_FILE = 8 << 20
 MAX_TOTAL = 64 << 20
 
@@ -36,14 +38,75 @@ def unique(pairs):
     return result
 
 
+def dep_map(value, label):
+    if not isinstance(value, dict) or any(
+            not NAME.fullmatch(k) or len(k) > 214 or not isinstance(v, str) or not v
+            for k, v in value.items()):
+        raise ValueError(f"invalid {label}")
+    return value
+
+
+def parse_version(text):
+    return tuple(int(part) for part in text.split("."))
+
+
+def parse_peer_range(text):
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError(f"unsupported peer version range: {text!r}")
+    branches = []
+    for branch in text.split("||"):
+        tokens = [token for token in branch.split(" ") if token]
+        if not tokens:
+            raise ValueError(f"unsupported peer version range: {text!r}")
+        comparators = []
+        for token in tokens:
+            matched = COMPARATOR.fullmatch(token)
+            if not matched:
+                raise ValueError(f"unsupported peer version range: {text!r}")
+            comparators.append((matched[1] or "=", parse_version(matched[2])))
+        branches.append(comparators)
+    return branches
+
+
+def satisfies(version, branches):
+    def match(op, target):
+        major, minor, patch = target
+        if op == "=":
+            return version == target
+        if op == ">":
+            return version > target
+        if op == ">=":
+            return version >= target
+        if op == "<":
+            return version < target
+        if op == "<=":
+            return version <= target
+        if op == "~":
+            return target <= version < (major, minor + 1, 0)
+        if op == "^":
+            if major > 0:
+                upper = (major + 1, 0, 0)
+            elif minor > 0:
+                upper = (0, minor + 1, 0)
+            else:
+                upper = (0, 0, patch + 1)
+            return target <= version < upper
+        raise ValueError(f"unsupported peer comparator: {op}")
+
+    return any(all(match(op, target) for op, target in branch) for branch in branches)
+
+
 def records(raw):
     # Bun writes trailing commas. Preserve every character inside quoted strings.
     text = re.sub(r'"(?:[^"\\]|\\.)*"|,(?=\s*[}\]])', lambda m: "" if m[0] == "," else m[0],
                   raw.decode("utf-8"))
     lock = json.loads(text, object_pairs_hook=unique)
-    if (not isinstance(lock, dict) or lock.get("lockfileVersion") != 1
-            or not isinstance(lock.get("workspaces"), dict) or list(lock["workspaces"]) != [""]):
+    if (not isinstance(lock, dict) or set(lock) - {"lockfileVersion", "workspaces", "packages"}
+            or lock.get("lockfileVersion") != 1
+            or not isinstance(lock.get("workspaces"), dict) or list(lock["workspaces"]) != [""]
+            or not isinstance(lock["workspaces"][""], dict)):
         raise ValueError("expected a single-project Bun v1 text lockfile")
+    root_deps = dep_map(lock["workspaces"][""].get("dependencies", {}), "root workspace dependencies")
     packages = lock.get("packages")
     if not isinstance(packages, dict) or not 1 <= len(packages) <= 256:
         raise ValueError("expected 1 to 256 locked npm packages")
@@ -51,6 +114,9 @@ def records(raw):
     # locations but only one cache directory per exact package and version.
     versions = {}
     nested = []
+    parents = {}
+    root_versions = {}
+    peer_checks = []
     for key, entry in packages.items():
         if not isinstance(entry, list) or len(entry) != 4 or not isinstance(entry[0], str):
             raise ValueError("unsupported lock entry")
@@ -60,13 +126,11 @@ def records(raw):
         # the workspace's 255-byte component budget after Bun's suffix.
         if (not matched or len(matched[1]) > 214 or len(spec + "@@@1") > 255
                 or registry != "" or not isinstance(meta, dict)
-                or set(meta) - {"dependencies"} or not isinstance(integrity, str)):
+                or set(meta) - {"dependencies", "peerDependencies"} or not isinstance(integrity, str)):
             raise ValueError(f"unsupported npm dependency: {key}")
         name, version = matched.groups()
-        deps = meta.get("dependencies", {})
-        if not isinstance(deps, dict) or any(not NAME.fullmatch(k) or not isinstance(v, str)
-                                             for k, v in deps.items()):
-            raise ValueError(f"invalid npm dependencies for {key}")
+        deps = dep_map(meta.get("dependencies", {}), f"npm dependencies for {key}")
+        peers = dep_map(meta.get("peerDependencies", {}), f"npm peerDependencies for {key}")
         if key != name:
             # Strip one whole name, including its scope. Never use a lock
             # location as a path on the preparation host.
@@ -74,12 +138,34 @@ def records(raw):
             if not slash or tail or parent not in packages:
                 raise ValueError(f"unsupported npm dependency: {key}")
             nested.append((parent, name))
-        if versions.setdefault((name, version), (deps, integrity)) != (deps, integrity):
+            parents[key] = parent
+        else:
+            root_versions[name] = (parse_version(version), version)
+        if versions.setdefault((name, version), (deps, peers, integrity)) != (deps, peers, integrity):
             raise ValueError(f"conflicting npm resolutions for {spec}")
+        if peers:
+            peer_checks.append((key, name, peers))
     for parent, name in nested:
         if name not in packages[parent][2].get("dependencies", {}):
             raise ValueError(f"undeclared nested dependency: {parent}/{name}")
-    for (name, version), (_, integrity) in versions.items():
+    for key, name, peers in peer_checks:
+        for peer, constraint in peers.items():
+            if peer == name:
+                raise ValueError(f"unsupported peer dependency: {key} -> {peer}")
+            parsed = parse_peer_range(constraint)
+            if peer not in root_deps or peer not in root_versions:
+                raise ValueError(f"unresolved peer dependency: {key} -> {peer}")
+            prefix = key
+            while prefix is not None:
+                if f"{prefix}/{peer}" in packages:
+                    raise ValueError(f"shadowed peer dependency: {key} -> {peer}")
+                prefix = parents.get(prefix)
+            peer_ver, peer_ver_str = root_versions[peer]
+            if not satisfies(peer_ver, parsed):
+                raise ValueError(
+                    f"unsatisfied peer dependency: {key} requires {peer} {constraint}, got {peer_ver_str}"
+                )
+    for (name, version), (_, _, integrity) in versions.items():
         yield name, version, integrity
 
 

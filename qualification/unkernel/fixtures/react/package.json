@@ -5,6 +5,7 @@
   "dependencies": {
     "@jridgewell/resolve-uri": "3.0.0",
     "@jridgewell/trace-mapping": "0.3.31",
-    "react": "19.1.1"
+    "react": "19.1.1",
+    "react-dom": "19.1.1"
   }
 }

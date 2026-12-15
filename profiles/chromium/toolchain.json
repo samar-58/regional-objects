@@ -6,7 +6,7 @@
   "memory_mib": 512,
   "index_bytes": 1048576,
   "max_image_bytes": 536870912,
-  "entrypoints": ["bin/preview", "bin/node", "bin/chromium", "preview.mjs", "node_modules/playwright-core/package.json"],
+  "entrypoints": ["bin/preview", "bin/node", "bin/chromium", "preview.mjs"],
   "debian": {
     "size": 77791232,
     "sha256": "3287d779063081d036e1e616ef0b41c601736ad46ad778ad048644a26eaa7450"

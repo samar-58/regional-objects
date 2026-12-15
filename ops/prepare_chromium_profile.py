@@ -27,7 +27,7 @@ def contents(source):
             raise ValueError(f"unexpected link or reserved path: {name}")
         if path.is_dir():
             continue
-        if not path.is_file() or name.split("/")[0] not in {"bin", "lib", "node_modules", "share"}:
+        if not path.is_file() or name.split("/")[0] not in {"bin", "lib", "share"}:
             raise ValueError(f"unexpected tool file: {name}")
         files[name] = path
     for name in PROFILE["entrypoints"]:

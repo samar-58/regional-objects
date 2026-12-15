@@ -32,7 +32,14 @@ def exercise(args, work):
         '<!doctype html><title>Profile check</title><h1 style="width:400px;background:#fed">Hello world</h1>'
         '<style>@media(max-width:400px){.broken{width:10px;white-space:nowrap;overflow:hidden}}</style>'
         '<p class="broken">Clipped sample</p>'
-        '<script>if(innerWidth===375 && document.querySelector(".broken")) console.error("mobile issue")</script>')
+        '<script>'
+        'if(localStorage.getItem("previous")) console.error("shared browsing state");'
+        'localStorage.setItem("previous",String(innerWidth));'
+        'if(innerWidth===375 && document.querySelector(".broken")){'
+        'console.error("mobile issue");'
+        'const pixel=new Image();pixel.src="https://external.invalid/pixel.png";document.body.append(pixel);'
+        '}'
+        '</script>')
     (source / "private.txt").write_text("must remain outside the static output")
 
     def check(dest, src, run, body, **config):
@@ -81,7 +88,11 @@ def exercise(args, work):
             require([p["width"] for p in pages] == [375, 768, 1280], f"incomplete capture: {result}")
             require([p["width"] for p in pages if p["overflow"]] == ([375] if run == "broken" else [])
                     and result["ok"] == (run == "fixed"), f"wrong layout result: {result}")
+            require(all("shared browsing state" not in page["errors"] for page in pages),
+                    "a previous viewport left storage behind")
             if run == "broken":
+                require("Blocked offline request https://external.invalid" in pages[0]["errors"],
+                        f"offline routing diagnostic missing: {pages[0]}")
                 require("Clipped sample" in pages[0]["clipped"] and "mobile issue" in pages[0]["errors"],
                         f"mobile diagnostics missing: {pages[0]}")
                 first_url, first = url, result
