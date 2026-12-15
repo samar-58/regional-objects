@@ -18,7 +18,10 @@ use crate::hint;
 use crate::key::{event_id_ok, validate_event_id, ObjectKey};
 use crate::store::{self, Staged, Stored, Turn};
 
+use self::read_cache::{CachedRead, ReadCache};
+
 mod builtins;
+mod read_cache;
 
 /// Resource bounds. Defaults suit the beta qualification envelope.
 #[derive(Debug, Clone)]
@@ -101,6 +104,15 @@ struct SlotState {
     rev: Option<i64>,
     /// Wake hint from the same confirmed publication as rev.
     due: Option<i64>,
+    /// Derived only from the verified image at `rev`.
+    reads: ReadCache,
+}
+
+impl SlotState {
+    fn invalidate(&mut self) {
+        self.rev = None;
+        self.reads = ReadCache::default();
+    }
 }
 
 struct Slot {
@@ -375,7 +387,7 @@ fn file_identity(_path: &Path) -> Option<(u64, u64)> {
 /// Replace the local copy with `head` and record its revision, which is
 /// returned. The copy is untrusted (`rev = None`) until restore completes.
 fn restore_head(st: &mut SlotState, path: &Path, head: Option<Head>) -> Result<i64> {
-    st.rev = None;
+    st.invalidate();
     store::restore(path, head.as_ref().map(|h| h.1.as_slice()))?;
     st.due = head.as_ref().and_then(|h| h.2);
     let rev = head.map_or(0, |h| h.0);
@@ -390,7 +402,7 @@ impl Drop for Admit<'_> {
     }
 }
 
-// Every inspection gets its own writable database. Handlers can make
+// Every handler invocation gets its own writable database. Handlers can make
 // temporary changes in their transaction without touching the owner's file.
 enum ReadCopy {
     Memory(Connection),
@@ -657,14 +669,16 @@ impl Runtime {
     pub fn inspect(&self, key: &str) -> Result<Option<Value>> {
         let (k, handler) = self.resolve(key)?;
         let _admit = self.admit()?;
-        self.read_published(&k, |tx, _, _| handler.inspect(tx).map_err(Error::Handler))
+        self.read_published(&k, Some(&read_cache::Inspection(&handler)), |tx, _, _| {
+            handler.inspect(tx).map_err(Error::Handler)
+        })
     }
 
     /// Read the handler view, wake hint and latest receipt at a single published revision.
     pub fn inspect_evidence(&self, key: &str) -> Result<Option<PublishedInspection>> {
         let (k, handler) = self.resolve(key)?;
         let _admit = self.admit()?;
-        self.read_published(&k, |tx, revision, due| {
+        self.read_published(&k, None, |tx, revision, due| {
             let (pending_dispatch, next_alarm) = hint::decode(due);
             let receipt = store::receipts_after(tx, revision - 1, 1)?
                 .first()
@@ -687,7 +701,9 @@ impl Runtime {
         }
         let _admit = self.admit()?;
         Ok(self
-            .read_published(&k, |tx, _, _| store::find_receipt(tx, event_id))?
+            .read_published(&k, Some(&read_cache::Receipt(event_id)), |tx, _, _| {
+                store::find_receipt(tx, event_id)
+            })?
             .flatten()
             .map(|s| s.to_json(key)))
     }
@@ -705,7 +721,7 @@ impl Runtime {
         let (k, _) = self.resolve(key)?;
         let limit = limit.min(self.limits.max_events_page);
         let _admit = self.admit()?;
-        self.read_published(&k, |tx, _, _| {
+        self.read_published(&k, None, |tx, _, _| {
             Ok(store::receipts_after(tx, after_revision, limit)?
                 .into_iter()
                 .map(|s| {
@@ -721,7 +737,7 @@ impl Runtime {
     pub fn wake_state(&self, key: &str) -> Result<Option<Value>> {
         let (k, _) = self.resolve(key)?;
         let _admit = self.admit()?;
-        self.read_published(&k, |tx, rev, due| {
+        self.read_published(&k, None, |tx, rev, due| {
             let detail = store::pending_of(tx)?;
             let (_, alarm) = hint::decode(due);
             Ok(json!({"revision": rev, "pending": detail, "next_alarm": alarm}))
@@ -841,6 +857,7 @@ impl Runtime {
     fn read_published<T>(
         &self,
         k: &ObjectKey,
+        query: Option<&dyn CachedRead<T>>,
         f: impl FnOnce(&Transaction<'_>, i64, Option<i64>) -> Result<T>,
     ) -> Result<Option<T>> {
         #[cfg(feature = "replicated-log")]
@@ -856,26 +873,30 @@ impl Runtime {
                 Ordering::Relaxed,
             );
             if let Ok(mut state) = slot.state.try_lock() {
-                let cached = state.rev.filter(|&rev| rev > 0).and_then(|rev| {
-                    let meta = slot.path.metadata().ok()?;
-                    meta.is_file().then_some((rev, meta.len()))
-                });
-                if let Some((rev, len)) = cached {
-                    // Capture a private view under the slot lock, then release
-                    // it before running application code.
-                    let copy = match self.call(|b| b.load_changed(key, rev))? {
-                        HeadCheck::Unchanged => ReadCopy::from_file(&self.worker, &slot.path, len)?,
+                if let Some(rev) = state.rev.filter(|&rev| rev > 0) {
+                    // Always check the authority, including on a result hit.
+                    // Only a miss needs the local file and a private transaction.
+                    match self.call(|b| b.load_changed(key, rev))? {
+                        HeadCheck::Unchanged => {
+                            if let Some(value) = query.and_then(|q| q.lookup(&state.reads)) {
+                                return Ok(Some(value));
+                            }
+                            if let Some(meta) = slot.path.metadata().ok().filter(|m| m.is_file()) {
+                                let copy =
+                                    ReadCopy::from_file(&self.worker, &slot.path, meta.len())?;
+                                verified = Some((copy, rev, state.due));
+                            }
+                        }
                         HeadCheck::Changed(None) => {
                             restore_head(&mut state, &slot.path, None)?;
                             return Ok(None);
                         }
                         HeadCheck::Changed(Some(head)) => {
                             let copy = ReadCopy::from_bytes(&self.worker, &head.1)?;
-                            restore_head(&mut state, &slot.path, Some(head))?;
-                            copy
+                            let rev = restore_head(&mut state, &slot.path, Some(head))?;
+                            verified = Some((copy, rev, state.due));
                         }
-                    };
-                    verified = state.rev.map(|revision| (copy, revision, state.due));
+                    }
                 }
             }
         }
@@ -900,13 +921,20 @@ impl Runtime {
                 (copy, rev, due)
             }
         };
+        drop(slot); // The private copy can outlive eviction of the original.
         let mut conn = match copy {
             ReadCopy::Memory(conn) => conn,
             ReadCopy::File(ref scratch) => store::open_local(&scratch.0)?,
         };
         let tx = conn.transaction()?;
         store::check_published(&tx, key, rev)?;
-        f(&tx, rev, due).map(Some)
+        let value = f(&tx, rev, due)?;
+        // A turn may have published while the handler ran on its private copy.
+        // Never wait for a writer or install an old result on a newer revision.
+        if let Some(query) = query {
+            self.worker.remember(key, rev, query, &value);
+        }
+        Ok(Some(value))
     }
 
     /// Own `key`, restore its head, stage one turn and publish it. Returns
@@ -988,7 +1016,7 @@ impl Runtime {
             })?;
             let (receipt, due) = match staged {
                 Err(e) => {
-                    st.rev = None;
+                    st.invalidate();
                     return Err(e);
                 }
                 // Nothing to publish means no fenced publication confirmed the
@@ -1005,7 +1033,7 @@ impl Runtime {
                 Ok(Staged::Existing(s)) => return Ok(TurnOut::Existing(s)),
                 Ok(Staged::Committed { receipt, hint }) => (receipt, hint),
             };
-            st.rev = None; // local copy is now ahead of the head until published
+            st.invalidate(); // local copy is now ahead of the head until published
             let bytes = metrics.time(Stage::SnapshotRead, || fs::read(&path))?;
             metrics
                 .snapshot_read_bytes

@@ -17,7 +17,8 @@ use serde_json::Value;
 ///   receipt. `Err(message)` rolls them back and commits a `rejected` receipt
 ///   carrying `message`. A panic commits nothing.
 /// - `inspect` produces the read view returned by `Runtime::inspect`. Its
-///   transaction is rolled back.
+///   transaction is rolled back. The runtime may reuse a successful view
+///   for the same handler instance and published revision.
 /// - `pending` reports whether the object awaits an external driver. `Some`
 ///   puts the key in the published wake index; the value
 ///   is stored with the object for diagnostics.

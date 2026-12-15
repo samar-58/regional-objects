@@ -39,7 +39,7 @@ impl Runtime {
         }
         let _admit = self.admit()?;
         Ok(self
-            .read_published(&k, |tx, _, _| {
+            .read_published(&k, None, |tx, _, _| {
                 regional_agent::inspect_run(tx, run_id).map_err(Error::Handler)
             })?
             .flatten())
