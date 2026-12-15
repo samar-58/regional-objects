@@ -10,8 +10,11 @@ try {
   const toolchain = offlineToolchain();
   const measure = toolchain && args.at(-1) === "--node-metrics";
   if (measure) args.pop();
+  const preboot = args.indexOf("--preboot");
+  if (preboot !== -1) args.splice(preboot, 1);
   const options = parseArgs(mounted ? args.slice(1) : args);
-  const request = parseRequest(core.ops.op_request());
+  const receive = () => parseRequest(core.ops.op_request());
+  const request = preboot === -1 ? receive() : receive;
   const start = performance.now();
   let result = await run(options, request, line => core.print(line, true), mounted, toolchain);
   if (measure) {

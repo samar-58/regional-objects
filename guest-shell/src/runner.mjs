@@ -70,13 +70,20 @@ function collectFiles(fs) {
   return validateFiles(files, "output");
 }
 
-export async function run(opts, request, log, mounted = null, toolchain = null) {
-  const fs = mounted ?? new LimitedFs();
+function populate(fs, request) {
   for (const [path, text] of request.files) fs.writeFile(`/${path}`, text);
+}
+
+// Only the embedded BusyBox host can defer receiving a request until boot.
+export async function run(opts, input, log, mounted = null, toolchain = null) {
+  const fs = mounted ?? new LimitedFs();
+  const preboot = typeof input === "function";
+  let request = preboot ? null : input;
+  if (!preboot) populate(fs, request);
 
   // The embedded host can supply a verified offline profile. The request
   // protocol cannot select a profile, attach devices or provide host paths.
-  const mounts = { [GUEST_ROOT]: fs };
+  const mounts = preboot ? {} : { [GUEST_ROOT]: fs };
   if (toolchain) mounts["/opt/tool"] = { fs: toolchain.tools, readOnly: true };
   let logged = 0;
   const vm = await createKernel({
@@ -96,6 +103,17 @@ export async function run(opts, request, log, mounted = null, toolchain = null) 
 
   let res;
   try {
+    if (preboot) {
+      // Do not mount even a placeholder. Linux could cache stale lookups
+      // or contact the workspace before the worker has assigned a claim.
+      const boot = await vm.exec("sh", ["-c", "true"], {
+        cwd: "/", env: GUEST_ENV, signal: AbortSignal.timeout(DEFAULTS.timeoutMs),
+      });
+      if (boot.exitCode !== 0) throw new RunnerError("guest_failure", "guest failed to start", "run");
+      request = input();
+      populate(fs, request);
+      await vm.mount(GUEST_ROOT, fs);
+    }
     const start = toolchain && performance.now();
     // `exec 2>&1` interleaves stderr into stdout in order; the command is passed as $1 so
     // its text reaches the shell unchanged.
@@ -113,6 +131,7 @@ export async function run(opts, request, log, mounted = null, toolchain = null) 
       toolchain.timings.toolBytesRead = vm.mounts.get("/opt/tool").stats.bytesRead;
     }
   } catch (err) {
+    if (err instanceof RunnerError) throw err;
     const code = err?.code;
     if (code === "ABORTED" || err?.name === "TimeoutError") {
       throw new RunnerError("timeout", `command exceeded ${opts.timeoutMs} ms`, "run");
