@@ -1729,6 +1729,59 @@ async fn worker_denial_is_internal_and_cannot_replace_client_cancellation() {
 }
 
 #[tokio::test]
+async fn worker_arrival_hints_are_authenticated_bounded_and_leave_capacity_for_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = configured_app(dir.path(), None, Some(WORKER)).unwrap();
+    let api = router(app.clone());
+    let url = "/internal/v1/ready-changes?after=0";
+    let limits = response_json(
+        call(&api, Method::GET, LIMITS_ROUTE, WORKER, "").await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(limits["ready_generation"], 0);
+    for token in [A, O] {
+        assert_eq!(
+            call(&api, Method::GET, url, token, "").await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let mut waiters = Vec::new();
+    for _ in 0..app.limits.global_slots {
+        let mut waiter = Box::pin(call(&api, Method::GET, url, WORKER, ""));
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        waiters.push(waiter);
+    }
+    assert_eq!(app.slots.available_permits(), app.limits.global_slots);
+    assert_eq!(
+        call(&api, Method::GET, url, WORKER, "").await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    let start = r#"{"event_id":"start","command":{"op":"start","run_id":"r","prompt":"hi"}}"#;
+    assert_eq!(
+        call(&api, Method::POST, "/v1/agent/job/events", A, start)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    // All waiters receive the same advisory change, even a worker that
+    // starts its request after publication without a pending long poll.
+    for waiter in waiters {
+        let result = response_json(waiter.await, StatusCode::OK).await;
+        assert_eq!(result, 1);
+    }
+    assert_eq!(
+        response_json(
+            call(&api, Method::GET, url, WORKER, "").await,
+            StatusCode::OK
+        )
+        .await,
+        1
+    );
+    assert_eq!(app.runtime.ready_agents(1).unwrap(), ["agent/a/job"]);
+}
+
+#[tokio::test]
 async fn worker_claim_and_replay_share_the_tenant_objects_committed_state() {
     let dir = tempfile::tempdir().unwrap();
     let grants =

@@ -12,7 +12,12 @@ use serde_json::{json, Value};
 use std::{
     env, io,
     path::Path,
-    sync::{atomic::AtomicBool, mpsc::SyncSender, Arc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{SyncSender, TrySendError},
+        Arc,
+    },
+    thread,
     time::Duration,
 };
 
@@ -86,6 +91,8 @@ struct Limits {
     max_command_bytes: usize,
     #[serde(default)]
     heartbeat: bool,
+    #[serde(default)]
+    ready_generation: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -182,6 +189,44 @@ impl Remote {
 }
 
 impl WorkerRuntime for Remote {
+    fn watch(&self, _db: &Path, notify: SyncSender<()>, stop: Arc<AtomicBool>) -> io::Result<()> {
+        let Some(mut generation) = self.limits.ready_generation else {
+            return Ok(());
+        };
+        let url = format!("{}/ready-changes", self.base);
+        let client = self.client.clone();
+        let token = self.token.clone();
+        // A failed or slow wait must never delay discovery or occupy a turn.
+        thread::Builder::new()
+            .name("worker-arrivals".into())
+            .spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let request = client
+                        .get(&url)
+                        .bearer_auth(&token)
+                        .query(&[("after", generation)])
+                        .timeout(Duration::from_secs(4));
+                    match response::<u64>(request) {
+                        Ok(next) if next != generation => {
+                            generation = next;
+                            if matches!(notify.try_send(()), Err(TrySendError::Disconnected(_))) {
+                                break;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            thread::sleep(Duration::from_secs(1));
+                            continue;
+                        }
+                    }
+                    // Coalesce bursts and guard against an intermediary that
+                    // responds immediately even without a generation change.
+                    thread::sleep(Duration::from_millis(25));
+                }
+            })?;
+        Ok(())
+    }
+
     fn heartbeat_target(&self) -> Result<Option<Endpoint>> {
         Ok(self.limits.heartbeat.then(|| Endpoint {
             client: self.client.clone(),
@@ -268,7 +313,6 @@ mod tests {
     use std::{
         io::{BufRead, BufReader, Read, Write},
         net::{TcpListener, TcpStream},
-        thread,
     };
 
     fn read_request(stream: &TcpStream) -> (String, Vec<u8>) {
@@ -294,6 +338,46 @@ mod tests {
 
     fn reply(mut stream: TcpStream, body: &str) {
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    }
+
+    #[test]
+    fn remote_arrival_cursor_accepts_an_owner_restart_and_ignores_unchanged_replies() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let shutdown = stop.clone();
+        let fixture = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            assert!(read_request(&stream)
+                .0
+                .starts_with("GET /internal/v1/limits "));
+            reply(
+                stream,
+                r#"{"max_command_bytes":65536,"ready_generation":42}"#,
+            );
+            for (after, next) in [(42, "42"), (42, "0"), (0, "3")] {
+                let (stream, _) = listener.accept().unwrap();
+                let request = read_request(&stream).0;
+                assert!(
+                    request.starts_with(&format!("GET /internal/v1/ready-changes?after={after} "))
+                );
+                if next == "3" {
+                    shutdown.store(true, Ordering::Release);
+                }
+                reply(stream, next);
+            }
+        });
+        let remote = Remote::connect(&url, "w".repeat(32)).unwrap();
+        let (notify, wake) = std::sync::mpsc::sync_channel(3);
+        remote.watch(Path::new(""), notify, stop).unwrap();
+        fixture.join().unwrap();
+        for _ in 0..2 {
+            wake.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
+        assert!(matches!(
+            wake.recv_timeout(Duration::from_secs(3)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ));
     }
 
     #[test]
@@ -384,6 +468,14 @@ mod tests {
         });
         let remote = Remote::connect(&url, "w".repeat(32)).unwrap();
         assert!(remote.heartbeat_target().unwrap().is_none(), "older owner");
+        let (notify, wake) = std::sync::mpsc::sync_channel(1);
+        remote
+            .watch(Path::new(""), notify, Default::default())
+            .unwrap();
+        assert!(matches!(
+            wake.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
         let mut object = Object {
             key: "agent/a/job".into(),
             runtime: Arc::new(remote),

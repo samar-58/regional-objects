@@ -259,6 +259,10 @@ pub struct App {
     worker_digest: Option<[u8; 32]>,
     health: health::Registry,
     slots: Arc<Semaphore>,
+    // Waiting for a change never holds a database connection or a request
+    // slot that the corresponding publication might need.
+    wait_slots: Semaphore,
+    ready_generation: tokio::sync::watch::Sender<u64>,
     draining: AtomicBool,
     wake_ok: AtomicBool,
     admitted: AtomicU64,
@@ -391,6 +395,8 @@ impl App {
             worker_digest,
             health: health::Registry::default(),
             slots: Arc::new(Semaphore::new(limits.global_slots)),
+            wait_slots: Semaphore::new(limits.global_slots),
+            ready_generation: tokio::sync::watch::channel(0).0,
             limits,
             draining: false.into(),
             wake_ok: false.into(),
@@ -401,6 +407,11 @@ impl App {
             alarms_fired: 0.into(),
             alarm_failures: 0.into(),
         }))
+    }
+
+    fn wake_workers(&self) {
+        self.ready_generation
+            .send_modify(|n| *n = n.wrapping_add(1));
     }
 
     /// Access the underlying owner runtime.
@@ -516,7 +527,14 @@ async fn dispatch(
     } else {
         30
     };
-    tokio::time::timeout(Duration::from_secs(timeout), next.run(req))
+    // External submissions can enqueue new work. The worker that published
+    // an internal turn wakes its scheduler directly on completion.
+    let arrival = app.worker_digest.is_some()
+        && req.method() == axum::http::Method::POST
+        && (req.uri().path().starts_with("/v1/agent/")
+            || req.uri().path().starts_with("/v1/jobs/")
+            || req.uri().path().starts_with("/operator/v1/agent/"));
+    let response = tokio::time::timeout(Duration::from_secs(timeout), next.run(req))
         .await
         .map_err(|_| {
             ApiError::new(
@@ -525,7 +543,11 @@ async fn dispatch(
                 "request timed out",
                 true,
             )
-        })
+        })?;
+    if arrival && response.status().is_success() {
+        app.wake_workers();
+    }
+    Ok(response)
 }
 pub(crate) type Leases = Arc<(
     Option<tokio::sync::OwnedSemaphorePermit>,
@@ -958,6 +980,9 @@ async fn wake(app: Arc<App>, mut stop: tokio::sync::watch::Receiver<bool>) {
             let Ok(report) = worker.runtime.tick_report(time.as_secs() as i64) else {
                 return false;
             };
+            if report.fired != 0 {
+                worker.wake_workers();
+            }
             worker
                 .alarms_fired
                 .fetch_add(report.fired as u64, Ordering::Relaxed);
