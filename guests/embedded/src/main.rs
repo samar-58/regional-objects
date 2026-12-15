@@ -76,10 +76,39 @@ fn op_image_block(state: &OpState, runtime: bool, block: u32, #[buffer] bytes: &
     .is_ok()
 }
 
+fn read_request(tree: bool) -> std::io::Result<Vec<u8>> {
+    let mut request = Vec::new();
+    let mut input = std::io::stdin().lock().take(2 * 1024 * 1024 + 1);
+    if tree {
+        input.read_until(b'\n', &mut request)?;
+    } else {
+        input.read_to_end(&mut request)?;
+    }
+    Ok(request)
+}
+
+// A prebooted child has no workspace access until the supervisor sends
+// its one request. Normal launches still read stdin before loading JS.
+enum Input {
+    Received(Vec<u8>),
+    Preboot { tree: bool },
+}
+
 #[op2]
 #[buffer]
-fn op_request(state: &mut OpState) -> Vec<u8> {
-    state.take::<Vec<u8>>()
+fn op_request(state: &mut OpState) -> Result<Vec<u8>, std::io::Error> {
+    match state.take::<Input>() {
+        Input::Received(bytes) => Ok(bytes),
+        Input::Preboot { tree } => {
+            let mut out = std::io::stdout().lock();
+            out.write_all(b"{\"ready\":true}\n")?;
+            out.flush()?;
+            drop(out);
+            let request = read_request(tree)?;
+            *state.borrow_mut::<bool>() = tree;
+            Ok(request)
+        }
+    }
 }
 
 #[op2]
@@ -192,10 +221,15 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         ],
         ..Default::default()
     });
+    let preboot = args.iter().any(|arg| arg == "--preboot");
     if let Some(i) = args.iter().position(|arg| {
         arg.starts_with("--node-toolchain=")
             || regional_profiles::Profile::block_profile(arg).is_some()
     }) {
+        if preboot {
+            eprintln!("preboot requires BusyBox");
+            return Ok(ExitCode::from(2));
+        }
         let flag = args.remove(i);
         if !args.iter().any(|arg| arg == "--tree") {
             eprintln!("offline toolchains require --tree");
@@ -218,19 +252,16 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         isolation::enter_linux()?;
         args.retain(|arg| arg != "--linux-sandbox");
     }
-    let mut request = Vec::new();
     let tree = args.first().is_some_and(|arg| arg == "--tree");
-    let mut input = std::io::stdin().lock().take(2 * 1024 * 1024 + 1);
-    if tree {
-        input.read_until(b'\n', &mut request)?;
+    let input = if preboot {
+        Input::Preboot { tree }
     } else {
-        input.read_to_end(&mut request)?;
-    }
-    drop(input);
+        Input::Received(read_request(tree)?)
+    };
     js.op_state().borrow_mut().put(args);
     js.op_state().borrow_mut().put(start);
-    js.op_state().borrow_mut().put(tree);
-    js.op_state().borrow_mut().put(request);
+    js.op_state().borrow_mut().put(tree && !preboot);
+    js.op_state().borrow_mut().put(input);
     js.execute_script("bootstrap.js", include_str!("bootstrap.js"))?;
     let id = js.load_main_es_module(&main).await?;
     let pending = js.mod_evaluate(id);
