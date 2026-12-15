@@ -1,0 +1,140 @@
+{
+  "revision": "7db7d91",
+  "host": "Darwin",
+  "arch": "arm64",
+  "samplesPerMode": 6,
+  "macosSandbox": true,
+  "regional-worker": "4e8fff9a9d94591bc04c3cbd756c1f9b139072093f8a2ca844ffdf2f04977446",
+  "regional-server": "435c7f2349cf2301327e6f0b7325dfd6d749206a1c62384724d04fac7b43038f",
+  "regional-embedded-guest": "18c5a840420c3bcd4ccdbd7a8af481a8aa52022c7a12b97a8495c2051b7862d5",
+  "local": {
+    "ordinary": {
+      "medianMs": 420.6,
+      "p95Ms": 429.2
+    },
+    "preboot": {
+      "medianMs": 104.4,
+      "p95Ms": 112.5
+    },
+    "spareRssMiB": {
+      "median": 98.0,
+      "max": 98.1
+    },
+    "freshBoots": 14,
+    "timings": [
+      {
+        "mode": "ordinary",
+        "ms": 408.2
+      },
+      {
+        "mode": "ordinary",
+        "ms": 417.9
+      },
+      {
+        "mode": "ordinary",
+        "ms": 429.2
+      },
+      {
+        "mode": "ordinary",
+        "ms": 425.4
+      },
+      {
+        "mode": "ordinary",
+        "ms": 419.4
+      },
+      {
+        "mode": "ordinary",
+        "ms": 421.9
+      },
+      {
+        "mode": "preboot",
+        "ms": 84.0
+      },
+      {
+        "mode": "preboot",
+        "ms": 103.0
+      },
+      {
+        "mode": "preboot",
+        "ms": 109.3
+      },
+      {
+        "mode": "preboot",
+        "ms": 105.5
+      },
+      {
+        "mode": "preboot",
+        "ms": 112.5
+      },
+      {
+        "mode": "preboot",
+        "ms": 103.3
+      }
+    ]
+  },
+  "remote": {
+    "ordinary": {
+      "medianMs": 435.4,
+      "p95Ms": 436.9
+    },
+    "preboot": {
+      "medianMs": 75.3,
+      "p95Ms": 91.6
+    },
+    "spareRssMiB": {
+      "median": 98.0,
+      "max": 98.0
+    },
+    "freshBoots": 14,
+    "timings": [
+      {
+        "mode": "ordinary",
+        "ms": 436.9
+      },
+      {
+        "mode": "ordinary",
+        "ms": 436.0
+      },
+      {
+        "mode": "ordinary",
+        "ms": 426.1
+      },
+      {
+        "mode": "ordinary",
+        "ms": 420.2
+      },
+      {
+        "mode": "ordinary",
+        "ms": 434.7
+      },
+      {
+        "mode": "ordinary",
+        "ms": 436.1
+      },
+      {
+        "mode": "preboot",
+        "ms": 71.1
+      },
+      {
+        "mode": "preboot",
+        "ms": 74.4
+      },
+      {
+        "mode": "preboot",
+        "ms": 76.2
+      },
+      {
+        "mode": "preboot",
+        "ms": 78.2
+      },
+      {
+        "mode": "preboot",
+        "ms": 73.9
+      },
+      {
+        "mode": "preboot",
+        "ms": 91.6
+      }
+    ]
+  }
+}
