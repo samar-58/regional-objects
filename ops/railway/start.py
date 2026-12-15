@@ -24,8 +24,10 @@ TENANT = "owner"
 IMAGES = Path(__file__).resolve().parent / "images"
 
 
-def worker_plan(count, targets, directory, images):
+def worker_plan(count, targets, directory, images, preboot=None):
     """Give each scratch agent exactly one route, never the project shell route."""
+    if preboot is not None and not re.fullmatch(r"[1-9][0-9]{0,3}|10000", preboot):
+        raise SystemExit("REGIONAL_SHELL_PREBOOT_MS must be 1..10000 or unset")
     if not 0 <= count <= 32:
         raise SystemExit("REGIONAL_WORKSPACE_COUNT must be between 0 and 32")
     if not isinstance(targets, list):
@@ -55,6 +57,8 @@ def worker_plan(count, targets, directory, images):
         guest = dict(embedded_v8=str(GUEST), workspace_db=str(ARTIFACTS), tenants=[TENANT])
         if profiles[pool] == "busybox":
             guest["wasm_baseline_only"] = True
+            if pool == "shell" and preboot is not None:
+                guest["preboot_idle_ms"] = int(preboot)
         else:
             tools = images / pool
             binary = "chromium.img" if pool == "chromium" else "bun"
@@ -172,7 +176,7 @@ def prepare(monitor):
     backup_legacy_pair(AUTHORITY, ARTIFACTS)
     count = int(os.environ.get("REGIONAL_WORKSPACE_COUNT", "0"))
     targets = json.loads(os.environ.get("REGIONAL_VERIFIERS", "[]"))
-    pools, worker = worker_plan(count, targets, DATA, IMAGES)
+    pools, worker = worker_plan(count, targets, DATA, IMAGES, os.environ.get("REGIONAL_SHELL_PREBOOT_MS"))
     setup_env = dict(REGIONAL_DB=str(AUTHORITY), REGIONAL_GUEST_CONFIG=str(DATA / "guest-shell.json"))
     for name in pools:
         setup = subprocess.run([WORKER, "import-workspace", f"agent/{TENANT}/{name}"],
