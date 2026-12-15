@@ -4,7 +4,7 @@
 
 ## Execution boundary
 
-The worker starts one disposable Rust process with an empty environment. [Rust](src/main.rs) starts a single-threaded Tokio event loop, embeds V8 through `deno_core` and compiles the bundled Wasm bytes with `v8::WasmModuleObject::compile`. The binary contains the kernel, the SDK core and a fixed list of JS modules. The pinned Deno web extensions also load JavaScript files from absolute Cargo paths during trusted initialization. When moving the binary, include those sources at the same paths. The [Railway image](../../ops/railway/Dockerfile) copies them and runs a smoke test in the final image. No Deno CLI, Node runtime, disk-backed module loader or network extension is installed in this host.
+The worker starts one disposable Rust process with an empty environment. [Rust](src/main.rs) starts a single-threaded Tokio event loop, embeds V8 through `deno_core` and compiles the bundled Wasm bytes with `v8::WasmModuleObject::compile`. The binary contains the kernel, the SDK core and a fixed list of JS modules. The default build captures a V8 startup snapshot holding the pinned Deno web extensions, static web globals and the parsed, linked SDK module. Each child evaluates the SDK only after it sets up its own clock and entropy source, so no time origin or random state comes from the build. The executable needs no Cargo source tree at runtime. The [Railway image](../../ops/railway/Dockerfile) runs a smoke test in the final image. Snapshots require a native build. Use `--no-default-features` to cross-compile or to build the source-startup control. That build loads the extension JavaScript from absolute Cargo paths during trusted initialization, so include those sources at the same paths when moving it. No Deno CLI, Node runtime, disk-backed module loader or network extension is installed in this host.
 
 The [bootstrap](src/bootstrap.js) provides text decoding, clocks, timers, streams, entropy and event-loop yielding. The [SDK adapter](src/sdk.mjs) supplies the compiled module to the pinned SDK's internal `createKernelOn` entry point. The SDK handles Linux scheduling, devices, the command channel and the filesystem bridge. Both hosts use the same [runner](../../guest-shell/src/runner.mjs), [bounded filesystem](../../guest-shell/src/limited-fs.mjs) and [request validation](../../guest-shell/src/protocol.mjs). Guest arm64 JIT can be disabled independently of Wasm compilation.
 
@@ -85,6 +85,19 @@ Run `python3 -B qualification/unkernel/engines.py --count 7` from the repository
 | 12,000 shell increments | Off | 1,259.4 ms | 1,299.8 ms | 150.2 MiB | 130.9 MiB |
 
 With JIT enabled, the embedded host cut median cold file-edit time by 24% and peak RSS by 10%. The arithmetic loop took about 3% longer. Keep JIT enabled for mixed workloads. Even with JIT disabled the embedded medians exceeded 128 MiB RSS. These small, single-process tests exclude worker discovery and durable publication. Measure concurrent workloads and repository-scale commands on the deployment OS before setting admission limits.
+
+### Startup snapshot
+
+The [comparison](../../qualification/unkernel/startup_snapshot.py) alternated the default build with a `--no-default-features` control at `06cdde3`. Each sample was a fresh sandboxed process with a 64 MiB guest, arm64 JIT on, on the same 8 GiB M2 in Low Power Mode. A request rejected during validation loads all JavaScript without starting the kernel. The edit is the sort command above. Each cell is the median of 15 samples. [Raw results](../../qualification/unkernel/startup-snapshot.json)
+
+| Workload | Wasm | Source time | Snapshot time | Source peak RSS | Snapshot peak RSS |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Rejected request | Tiered | 51.3 ms | 18.5 ms | 34.3 MiB | 24.5 MiB |
+| Rejected request | Baseline | 54.5 ms | 19.4 ms | 34.3 MiB | 25.0 MiB |
+| Sort two lines and write a file | Tiered | 401.4 ms | 368.0 ms | 167.0 MiB | 166.9 MiB |
+| Sort two lines and write a file | Baseline | 406.1 ms | 371.0 ms | 101.7 MiB | 99.9 MiB |
+
+The snapshot removes about 33 ms of JavaScript setup from every guest. Kernel compilation and Linux boot dominate the remaining time. To remove that from the request path, see [single-use preboot](../../crates/worker/README.md#single-use-busybox-preboot).
 
 ## Mounted workspace memory
 
