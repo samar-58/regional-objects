@@ -134,6 +134,7 @@ impl Dispatch {
         };
         Some(NativeTools {
             guest,
+            preboot: None,
             assigned: matches!(self, Self::Routed { .. }),
             #[cfg(feature = "github")]
             github: None,

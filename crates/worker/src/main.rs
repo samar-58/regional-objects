@@ -82,9 +82,10 @@ impl DriverRuntime for Object {
         })
     }
 }
-#[derive(Default, Clone, Copy)]
+#[derive(Default)]
 struct NativeTools<'a> {
     guest: Option<&'a guest::Config>,
+    preboot: Option<guest::preboot::Ticket>,
     #[cfg(feature = "github")]
     github: Option<&'a Arc<regional_github::Github>>,
     assigned: bool,
@@ -130,7 +131,9 @@ fn turn(
         driver = driver.with_sandbox_budget(limit);
     }
     if let Some(config) = guest {
-        driver = driver.with_workspace_shell(guest::Shell::new(config, key, shutdown.clone()));
+        driver = driver.with_workspace_shell(
+            guest::Shell::new(config, key, shutdown.clone()).with_preboot(tools.preboot),
+        );
     }
     // Count the first file operation against the budget. Every subsequent
     // operation still inspects committed state and makes its own fenced claim.
@@ -300,6 +303,7 @@ fn run() -> Result<()> {
         heartbeat::Reporter::start(runtime.heartbeat_target()?, &dispatch, parallel)?;
     thread::scope(|scope| -> Result<()> {
         let mut active = discovery::Active::new();
+        let mut preboot = guest::preboot::Pool::default();
         let mut discovery = discovery::Discovery::new();
         discovery.watch(runtime.as_ref(), &db, &stop);
         while !stop.load(Ordering::Acquire) {
@@ -343,9 +347,11 @@ fn run() -> Result<()> {
                             let tenant = key.split('/').nth(1).unwrap().to_owned();
                             let (runtime, mode) = (&runtime, &mode);
                             // Placement is immutable. Unmatched objects never enter this batch.
-                            let Some(tools) = dispatch.select(&key) else {
+                            let Some(mut tools) = dispatch.select(&key) else {
                                 continue;
                             };
+                            tools.preboot =
+                                preboot.admit(tools.guest.filter(|c| c.tenants.contains(&tenant)));
                             #[cfg(feature = "github")]
                             let tools = NativeTools {
                                 github: github.get(&key),
@@ -373,6 +379,9 @@ fn run() -> Result<()> {
                     }
                     Err(e) => eprintln!("worker discovery: {e}"),
                 }
+            }
+            if active.is_empty() && !stop.load(Ordering::Acquire) {
+                preboot.idle(paused);
             }
             discovery.wait();
         }
