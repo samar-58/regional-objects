@@ -127,10 +127,12 @@ Because of this encoding, `due_keys(-1)` returns exactly the objects awaiting a 
 - **Approval:** `Expire` is accepted only from its alarm; `send` refuses it. An `Approve` that commits before the alarm fires wins.
 - **Alarm delivery failures:** If the handler accepts an alarm but a runtime limit prevents committing its result, the alarm stays due and `tick_report` lists the failure. After correcting the limit or freeing capacity, the scheduler can deliver it on a later tick. An explicit handler rejection consumes the alarm and records a rejected receipt.
 - **Scans:** `tick` scans `due_keys` up to four times. The regional backend lists populated shards out of 4,096 possible shards. Each process verifies shard metadata on cold start and reuses wake hints when listing validators match the previous read. A changed or unverifiable shard needs another read.
-- **Reads:** Inspection, receipt, history, evidence and wake-state reads validate a cached revision against the authority. On snapshot backends each read gets a private SQLite database. Images up to 2 MiB are copied into memory for the duration of the read. Larger images use a temporary file. Cold or busy slots can require a full download.
+- **Reads:** Every read checks the published revision with the authority. On snapshot backends, `inspect` and `receipt` can reuse small results for that revision. On a miss, the runtime opens a private SQLite database. Images up to 2 MiB are copied into memory for the duration of the read. Larger images use a temporary file. Cold or busy slots can require a full download.
 - **Snapshots:** the whole object file is the snapshot, bounded by `max_state_bytes` (default 8 MiB). There are no delta checkpoints yet.
 
 ## Snapshot read benchmark
+
+Each cached object can retain one successful inspection for the same handler instance and one receipt for the same event ID. Inspections have an estimated 8 KiB budget for JSON nodes and text. Receipt strings have a combined 4 KiB limit. Larger results are returned normally without caching. Replacing the snapshot, staging a new publication or evicting the object clears both entries. A failed revision check returns an error. History, evidence, wake-state and run-specific reads still use the private database.
 
 Run the [warm read benchmark](tests/warm_head.rs) from the repository root.
 
@@ -138,9 +140,27 @@ Run the [warm read benchmark](tests/warm_head.rs) from the repository root.
 cargo test --locked --release -p regional-runtime --features agent --test warm_head bench_snapshot_reads -- --ignored --nocapture
 ```
 
-On an Apple M2 with 8 GiB RAM, macOS 26.0.1 and Rust 1.92.0, the benchmark compared the file-only implementation at `2861e06` with the in-memory read path. Both builds used the same benchmark. Two workers shared a local SQLite authority. Each row measures 1,000 sequential reads of an unchanged revision after one warm-up read. Each result was checked outside the timer. The agent had one claimed model call. The benchmark also checked that the next poll saw a cancellation from the other worker.
+Two workers shared a local SQLite authority on an Apple M2 with 8 GiB RAM, macOS 26.0.1 and Rust 1.92.0. Each row measures 1,000 sequential reads of an unchanged revision after one warm-up read. Each result was checked outside the timer. The agent had one claimed model call. The benchmark also checked that the next poll saw a cancellation from the other worker.
 
-The table shows the median of each latency percentile across five runs per build, alternating which build ran first in each pair. Times are in microseconds.
+Both comparisons show the median of each latency percentile across five runs per build, alternating which build ran first in each pair. Times are in microseconds.
+
+### Reusing results after a revision check
+
+The baseline at `00ccfe6` already used in-memory SQLite. Repeated reads now skip copying the image, opening SQLite and running the query or handler again.
+
+| Warm read | Baseline p50 | Baseline p95 | Cached p50 | Cached p95 | p50 speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Counter inspection | 57.54 | 61.08 | 1.38 | 1.54 | 41.70× |
+| Counter receipt | 62.79 | 71.00 | 1.83 | 2.04 | 34.31× |
+| Counter inspection with a 1 MiB blob | 83.42 | 95.25 | 1.33 | 1.42 | 62.72× |
+| Counter receipt with a 1 MiB blob | 88.25 | 94.92 | 1.83 | 1.92 | 48.22× |
+| Agent inspection | 63.46 | 74.62 | 1.88 | 2.00 | 33.76× |
+
+These numbers measure cache hits on the local Rust read API. The 1 MiB blob stays in the object and the returned result is small. Cold reads, changing revisions, writes, HTTP, guest execution, remote storage latency and the replicated log are outside this comparison.
+
+### Earlier file and in-memory comparison
+
+The original benchmark compared the file-only implementation at `2861e06` with in-memory reads at `6180b9c`. Both copied the full image on each read.
 
 | Warm read | File p50 | File p95 | In-memory p50 | In-memory p95 | p50 speedup |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -149,8 +169,6 @@ The table shows the median of each latency percentile across five runs per build
 | Counter inspection with a 1 MiB blob | 608.71 | 726.38 | 82.46 | 97.75 | 7.38× |
 | Counter receipt with a 1 MiB blob | 613.88 | 729.46 | 87.17 | 106.17 | 7.04× |
 | Agent inspection | 601.17 | 776.08 | 62.67 | 72.54 | 9.59× |
-
-These measurements cover the local Rust read API. They exclude writes, HTTP, guest execution, remote storage latency and the replicated log. The in-memory path still copies the full image on each read, so larger objects cost more.
 
 ## Commit-path metrics
 

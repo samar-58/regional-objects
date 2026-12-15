@@ -19,6 +19,7 @@ struct Counting {
     inner: SqliteAuthority,
     loads: AtomicUsize,
     checks: AtomicUsize,
+    fail_check: AtomicBool,
     drop_publish: AtomicBool,
     lose_reply: AtomicBool,
 }
@@ -29,6 +30,7 @@ impl Counting {
             inner: SqliteAuthority::open(path, 2).unwrap(),
             loads: AtomicUsize::new(0),
             checks: AtomicUsize::new(0),
+            fail_check: AtomicBool::new(false),
             drop_publish: AtomicBool::new(false),
             lose_reply: AtomicBool::new(false),
         })
@@ -49,6 +51,9 @@ impl Backend for Counting {
     }
     fn load_changed(&self, key: &str, cached: i64) -> BackendResult<HeadCheck> {
         self.checks.fetch_add(1, Relaxed);
+        if self.fail_check.load(Relaxed) {
+            return Err(BackendError::Unavailable("injected: revision check".into()));
+        }
         self.inner.load_changed(key, cached)
     }
     fn publish(
@@ -107,6 +112,19 @@ fn warm_turns_check_the_revision_without_loading_the_head() {
     assert_eq!(rt.inspect(KEY).unwrap().unwrap()["n"], 3);
     assert_eq!(rt.inspect("counter/acme/none").unwrap(), None);
     assert_eq!(backend.take(), (1, 1));
+}
+
+#[test]
+fn cached_results_still_require_a_successful_revision_check() {
+    let (_dir, backend, rt) = setup();
+    let receipt = rt.send(KEY, "e1", json!({"add": 1})).unwrap();
+    assert_eq!(rt.inspect(KEY).unwrap().unwrap()["n"], 1);
+    assert_eq!(rt.receipt(KEY, "e1").unwrap(), Some(receipt));
+    backend.take();
+    backend.fail_check.store(true, Relaxed);
+    assert!(matches!(rt.inspect(KEY), Err(Error::Backend { .. })));
+    assert!(matches!(rt.receipt(KEY, "e1"), Err(Error::Backend { .. })));
+    assert_eq!(backend.take(), (0, 2));
 }
 
 #[test]
