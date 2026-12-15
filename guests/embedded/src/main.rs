@@ -5,13 +5,13 @@ mod isolation;
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
 mod linux;
+mod startup;
 mod toolchain;
 use deno_core::{JsRuntime, ModuleSpecifier, OpState, RuntimeOptions, StaticModuleLoader, op2, v8};
 use std::{
     io::{BufRead, Read, Write},
     process::ExitCode,
     rc::Rc,
-    sync::Arc,
     time::Instant,
 };
 
@@ -170,19 +170,7 @@ deno_core::extension!(
     ]
 );
 
-const BASELINE_FLAG: &str = "--wasm-baseline-only";
-
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
-    let start = Instant::now();
-    // Set process-wide V8 flags before creating the single isolate. This
-    // controls Wasm compilation independently of Unkernel's arm64 translator.
-    let mut args: Vec<_> = std::env::args().skip(1).collect();
-    if args.iter().any(|arg| arg == BASELINE_FLAG) {
-        args.retain(|arg| arg != BASELINE_FLAG);
-        v8::V8::set_flags_from_string("--liftoff-only --max-semi-space-size=1 --optimize-for-size");
-    }
-    let main = ModuleSpecifier::parse("file:///guest/main.mjs")?;
+fn guest_runtime(main: &ModuleSpecifier) -> Result<JsRuntime, Box<dyn std::error::Error>> {
     let loader = StaticModuleLoader::new([
         (main.clone(), include_str!("main.mjs")),
         (main.join("tree.mjs")?, include_str!("tree.mjs")),
@@ -191,7 +179,8 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
             main.join("runtime-mount.mjs")?,
             include_str!("runtime-mount.mjs"),
         ),
-        (main.join("core.mjs")?, toolchain::CORE),
+        #[cfg(not(feature = "startup-snapshot"))]
+        (main.join("core.mjs")?, startup::CORE),
         (
             main.join("protocol.mjs")?,
             include_str!("../../../guest-shell/src/protocol.mjs"),
@@ -205,22 +194,33 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
             include_str!("../../../guest-shell/src/runner.mjs"),
         ),
     ]);
-    let mut js = JsRuntime::new(RuntimeOptions {
+    let mut extensions = startup::extensions();
+    extensions.push(guest::init());
+    Ok(JsRuntime::new(RuntimeOptions {
         // The supervisor also bounds CPU time and can kill the process.
         create_params: Some(v8::CreateParams::default().heap_limits(0, 128 << 20)),
         module_loader: Some(Rc::new(loader)),
-        extensions: vec![
-            deno_webidl::deno_webidl::init(),
-            deno_web::deno_web::init(
-                Arc::new(deno_web::BlobStore::default()),
-                None,
-                Default::default(),
-                Default::default(),
-            ),
-            guest::init(),
-        ],
+        extensions,
+        #[cfg(feature = "startup-snapshot")]
+        startup_snapshot: Some(include_bytes!(concat!(env!("OUT_DIR"), "/startup.bin"))),
         ..Default::default()
-    });
+    }))
+}
+
+const BASELINE_FLAG: &str = "--wasm-baseline-only";
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let start = Instant::now();
+    // Set process-wide V8 flags before creating the single isolate. This
+    // controls Wasm compilation independently of Unkernel's arm64 translator.
+    let mut args: Vec<_> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == BASELINE_FLAG) {
+        args.retain(|arg| arg != BASELINE_FLAG);
+        v8::V8::set_flags_from_string("--liftoff-only --max-semi-space-size=1 --optimize-for-size");
+    }
+    let main = ModuleSpecifier::parse("file:///guest/main.mjs")?;
+    let mut js = guest_runtime(&main)?;
     let preboot = args.iter().any(|arg| arg == "--preboot");
     if let Some(i) = args.iter().position(|arg| {
         arg.starts_with("--node-toolchain=")
@@ -262,7 +262,7 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     js.op_state().borrow_mut().put(start);
     js.op_state().borrow_mut().put(tree && !preboot);
     js.op_state().borrow_mut().put(input);
-    js.execute_script("bootstrap.js", include_str!("bootstrap.js"))?;
+    bootstrap(&mut js)?;
     let id = js.load_main_es_module(&main).await?;
     let pending = js.mod_evaluate(id);
     js.run_event_loop(Default::default()).await?;
@@ -278,4 +278,45 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         eprintln!("{line}");
     }
     Ok(ExitCode::from(code as u8))
+}
+
+fn bootstrap(js: &mut JsRuntime) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(not(feature = "startup-snapshot"))]
+    js.execute_script("web.js", include_str!("web.js"))?;
+    js.execute_script("bootstrap.js", include_str!("bootstrap.js"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn each_runtime_bootstraps_its_own_clock_and_entropy() {
+        const EMPTY: &str = r#"
+            if (globalThis.performance?.timeOrigin !== undefined || globalThis.crypto !== undefined)
+                throw Error("runtime state present before bootstrap");
+        "#;
+        const CHECK: &str = r#"
+            if (!Number.isFinite(performance.timeOrigin) ||
+                Math.abs(performance.timeOrigin + performance.now() - Date.now()) > 1000)
+                throw Error("invalid time origin");
+            crypto.getRandomValues(new Uint8Array(32)).toString()
+        "#;
+        let main = ModuleSpecifier::parse("file:///guest/main.mjs").unwrap();
+        let mut previous = None;
+        for _ in 0..2 {
+            let mut js = guest_runtime(&main).unwrap();
+            let state = js.op_state();
+            assert!(!state.borrow().has::<Input>());
+            assert!(!state.borrow().has::<toolchain::Toolchain>());
+            js.execute_script("check-empty.js", EMPTY).unwrap();
+            bootstrap(&mut js).unwrap();
+            let value = js.execute_script("check-runtime.js", CHECK).unwrap();
+            deno_core::scope!(scope, js);
+            let bytes = v8::Local::new(scope, value).to_rust_string_lossy(scope);
+            assert_ne!(previous.as_ref(), Some(&bytes));
+            previous = Some(bytes);
+        }
+    }
 }

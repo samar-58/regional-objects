@@ -139,6 +139,8 @@ class ContextTest(unittest.TestCase):
             self.assertEqual(context.stat().st_mode & 0o077, 0)
             self.assertEqual((context / "Dockerfile").read_bytes(),
                              (context / "ops/railway/Dockerfile").read_bytes())
+            for source in ["build.rs", "src/startup.rs", "src/web.js"]:
+                self.assertTrue((context / "guests/embedded" / source).is_file())
             for script in ["workspace_snapshot", "workspace_inventory", "workspace_restore", "local_snapshot"]:
                 self.assertTrue((context / f"ops/{script}.py").is_file())
             self.assertFalse((context / ".git").exists())
