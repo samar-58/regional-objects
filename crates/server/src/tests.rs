@@ -207,7 +207,7 @@ async fn overloaded_tenant_leaves_capacity_for_another_and_drain_refuses_admissi
             .status(),
         StatusCode::BAD_REQUEST
     );
-    app.draining.store(true, Ordering::Release);
+    app.begin_drain();
     assert_eq!(
         call(&api, Method::GET, "/ready", B, "").await.status(),
         StatusCode::SERVICE_UNAVAILABLE
@@ -1779,6 +1779,26 @@ async fn worker_arrival_hints_are_authenticated_bounded_and_leave_capacity_for_w
         1
     );
     assert_eq!(app.runtime.ready_agents(1).unwrap(), ["agent/a/job"]);
+}
+
+#[tokio::test]
+async fn draining_owner_releases_active_waits_without_announcing_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = configured_app(dir.path(), None, Some(WORKER)).unwrap();
+    let api = router(app.clone());
+    let url = "/internal/v1/ready-changes?after=0";
+    let mut waiter = Box::pin(call(&api, Method::GET, url, WORKER, ""));
+    assert!(futures_util::poll!(&mut waiter).is_pending());
+    app.begin_drain();
+    let reply = futures_util::poll!(&mut waiter);
+    let std::task::Poll::Ready(reply) = reply else {
+        panic!("drain left a pending wait")
+    };
+    assert_eq!(response_json(reply, StatusCode::OK).await, 0);
+    assert_eq!(
+        call(&api, Method::GET, url, WORKER, "").await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
 }
 
 #[tokio::test]
