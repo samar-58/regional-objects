@@ -1,0 +1,626 @@
+{
+  "revision": "06cdde3",
+  "host": "Apple M2, macOS 26.0.1, Low Power Mode",
+  "rust": "1.100.0",
+  "sdk": "0.3.0-261130-3ef745b",
+  "guestMiB": 64,
+  "jit": true,
+  "sandbox": true,
+  "system": "Darwin",
+  "machine": "arm64",
+  "sha256": {
+    "source": "349dd2fc90dba2ed8c7c39100c27504c8b3fa8d169cbf6d72912b8fec4c0139a",
+    "snapshot": "18c5a840420c3bcd4ccdbd7a8af481a8aa52022c7a12b97a8495c2051b7862d5"
+  },
+  "samplesPerMode": 15,
+  "workloads": [
+    {
+      "wasm": "tiered",
+      "command": "reject",
+      "summary": {
+        "source": {
+          "wallMs": {
+            "median": 51.25,
+            "p95": 52.46
+          },
+          "rssMiB": {
+            "median": 34.27,
+            "p95": 34.31
+          }
+        },
+        "snapshot": {
+          "wallMs": {
+            "median": 18.46,
+            "p95": 19.03
+          },
+          "rssMiB": {
+            "median": 24.47,
+            "p95": 24.53
+          }
+        }
+      },
+      "samples": {
+        "source": [
+          {
+            "wallMs": 52.18,
+            "rssMiB": 34.27
+          },
+          {
+            "wallMs": 51.53,
+            "rssMiB": 34.3
+          },
+          {
+            "wallMs": 50.79,
+            "rssMiB": 34.14
+          },
+          {
+            "wallMs": 51.25,
+            "rssMiB": 34.27
+          },
+          {
+            "wallMs": 50.68,
+            "rssMiB": 34.3
+          },
+          {
+            "wallMs": 51.07,
+            "rssMiB": 34.14
+          },
+          {
+            "wallMs": 51.13,
+            "rssMiB": 34.31
+          },
+          {
+            "wallMs": 51.48,
+            "rssMiB": 34.25
+          },
+          {
+            "wallMs": 50.83,
+            "rssMiB": 34.3
+          },
+          {
+            "wallMs": 52.46,
+            "rssMiB": 34.28
+          },
+          {
+            "wallMs": 50.75,
+            "rssMiB": 34.19
+          },
+          {
+            "wallMs": 51.36,
+            "rssMiB": 34.19
+          },
+          {
+            "wallMs": 51.31,
+            "rssMiB": 34.31
+          },
+          {
+            "wallMs": 51.86,
+            "rssMiB": 34.3
+          },
+          {
+            "wallMs": 50.83,
+            "rssMiB": 34.27
+          }
+        ],
+        "snapshot": [
+          {
+            "wallMs": 18.98,
+            "rssMiB": 24.5
+          },
+          {
+            "wallMs": 17.93,
+            "rssMiB": 24.48
+          },
+          {
+            "wallMs": 18.76,
+            "rssMiB": 24.53
+          },
+          {
+            "wallMs": 18.02,
+            "rssMiB": 24.42
+          },
+          {
+            "wallMs": 18.46,
+            "rssMiB": 24.44
+          },
+          {
+            "wallMs": 17.85,
+            "rssMiB": 24.5
+          },
+          {
+            "wallMs": 18.83,
+            "rssMiB": 24.47
+          },
+          {
+            "wallMs": 18.07,
+            "rssMiB": 24.45
+          },
+          {
+            "wallMs": 18.56,
+            "rssMiB": 24.53
+          },
+          {
+            "wallMs": 17.9,
+            "rssMiB": 24.44
+          },
+          {
+            "wallMs": 18.68,
+            "rssMiB": 24.42
+          },
+          {
+            "wallMs": 17.69,
+            "rssMiB": 24.48
+          },
+          {
+            "wallMs": 19.03,
+            "rssMiB": 24.42
+          },
+          {
+            "wallMs": 17.96,
+            "rssMiB": 24.47
+          },
+          {
+            "wallMs": 18.74,
+            "rssMiB": 24.5
+          }
+        ]
+      }
+    },
+    {
+      "wasm": "tiered",
+      "command": "edit",
+      "summary": {
+        "source": {
+          "wallMs": {
+            "median": 401.42,
+            "p95": 403.79
+          },
+          "rssMiB": {
+            "median": 167.02,
+            "p95": 170.02
+          }
+        },
+        "snapshot": {
+          "wallMs": {
+            "median": 367.97,
+            "p95": 372.45
+          },
+          "rssMiB": {
+            "median": 166.88,
+            "p95": 169.2
+          }
+        }
+      },
+      "samples": {
+        "source": [
+          {
+            "wallMs": 399.33,
+            "rssMiB": 165.42
+          },
+          {
+            "wallMs": 401.57,
+            "rssMiB": 166.95
+          },
+          {
+            "wallMs": 401.09,
+            "rssMiB": 166.73
+          },
+          {
+            "wallMs": 383.65,
+            "rssMiB": 167.09
+          },
+          {
+            "wallMs": 400.58,
+            "rssMiB": 167.02
+          },
+          {
+            "wallMs": 402.51,
+            "rssMiB": 166.81
+          },
+          {
+            "wallMs": 399.19,
+            "rssMiB": 167.27
+          },
+          {
+            "wallMs": 403.47,
+            "rssMiB": 166.5
+          },
+          {
+            "wallMs": 398.36,
+            "rssMiB": 167.55
+          },
+          {
+            "wallMs": 402.82,
+            "rssMiB": 170.02
+          },
+          {
+            "wallMs": 401.42,
+            "rssMiB": 168.3
+          },
+          {
+            "wallMs": 401.71,
+            "rssMiB": 167.56
+          },
+          {
+            "wallMs": 402.95,
+            "rssMiB": 166.81
+          },
+          {
+            "wallMs": 403.79,
+            "rssMiB": 169.3
+          },
+          {
+            "wallMs": 398.49,
+            "rssMiB": 166.84
+          }
+        ],
+        "snapshot": [
+          {
+            "wallMs": 370.25,
+            "rssMiB": 169.09
+          },
+          {
+            "wallMs": 364.39,
+            "rssMiB": 155.94
+          },
+          {
+            "wallMs": 369.4,
+            "rssMiB": 169.12
+          },
+          {
+            "wallMs": 369.26,
+            "rssMiB": 168.84
+          },
+          {
+            "wallMs": 372.45,
+            "rssMiB": 165.45
+          },
+          {
+            "wallMs": 368.1,
+            "rssMiB": 167.61
+          },
+          {
+            "wallMs": 370.11,
+            "rssMiB": 166.88
+          },
+          {
+            "wallMs": 351.34,
+            "rssMiB": 167.47
+          },
+          {
+            "wallMs": 367.97,
+            "rssMiB": 166.38
+          },
+          {
+            "wallMs": 369.59,
+            "rssMiB": 169.2
+          },
+          {
+            "wallMs": 366.13,
+            "rssMiB": 154.89
+          },
+          {
+            "wallMs": 349.6,
+            "rssMiB": 168.56
+          },
+          {
+            "wallMs": 363.18,
+            "rssMiB": 156.08
+          },
+          {
+            "wallMs": 365.84,
+            "rssMiB": 155.89
+          },
+          {
+            "wallMs": 364.92,
+            "rssMiB": 154.73
+          }
+        ]
+      }
+    },
+    {
+      "wasm": "baseline",
+      "command": "reject",
+      "summary": {
+        "source": {
+          "wallMs": {
+            "median": 54.45,
+            "p95": 57.49
+          },
+          "rssMiB": {
+            "median": 34.33,
+            "p95": 34.36
+          }
+        },
+        "snapshot": {
+          "wallMs": {
+            "median": 19.37,
+            "p95": 65.14
+          },
+          "rssMiB": {
+            "median": 25.03,
+            "p95": 25.11
+          }
+        }
+      },
+      "samples": {
+        "source": [
+          {
+            "wallMs": 54.45,
+            "rssMiB": 34.33
+          },
+          {
+            "wallMs": 54.38,
+            "rssMiB": 34.34
+          },
+          {
+            "wallMs": 54.22,
+            "rssMiB": 34.28
+          },
+          {
+            "wallMs": 54.69,
+            "rssMiB": 34.3
+          },
+          {
+            "wallMs": 52.37,
+            "rssMiB": 34.33
+          },
+          {
+            "wallMs": 54.39,
+            "rssMiB": 34.36
+          },
+          {
+            "wallMs": 54.62,
+            "rssMiB": 34.34
+          },
+          {
+            "wallMs": 57.49,
+            "rssMiB": 34.23
+          },
+          {
+            "wallMs": 55.13,
+            "rssMiB": 34.28
+          },
+          {
+            "wallMs": 53.35,
+            "rssMiB": 34.34
+          },
+          {
+            "wallMs": 54.39,
+            "rssMiB": 34.23
+          },
+          {
+            "wallMs": 53.82,
+            "rssMiB": 34.33
+          },
+          {
+            "wallMs": 56.26,
+            "rssMiB": 34.31
+          },
+          {
+            "wallMs": 55.15,
+            "rssMiB": 34.27
+          },
+          {
+            "wallMs": 55.57,
+            "rssMiB": 34.34
+          }
+        ],
+        "snapshot": [
+          {
+            "wallMs": 20.01,
+            "rssMiB": 25.0
+          },
+          {
+            "wallMs": 19.6,
+            "rssMiB": 25.05
+          },
+          {
+            "wallMs": 20.05,
+            "rssMiB": 24.98
+          },
+          {
+            "wallMs": 19.28,
+            "rssMiB": 25.03
+          },
+          {
+            "wallMs": 18.83,
+            "rssMiB": 25.03
+          },
+          {
+            "wallMs": 18.89,
+            "rssMiB": 25.0
+          },
+          {
+            "wallMs": 19.37,
+            "rssMiB": 25.02
+          },
+          {
+            "wallMs": 65.14,
+            "rssMiB": 25.05
+          },
+          {
+            "wallMs": 20.16,
+            "rssMiB": 25.06
+          },
+          {
+            "wallMs": 18.76,
+            "rssMiB": 24.98
+          },
+          {
+            "wallMs": 19.77,
+            "rssMiB": 25.05
+          },
+          {
+            "wallMs": 19.02,
+            "rssMiB": 25.0
+          },
+          {
+            "wallMs": 20.68,
+            "rssMiB": 25.05
+          },
+          {
+            "wallMs": 18.45,
+            "rssMiB": 25.0
+          },
+          {
+            "wallMs": 19.37,
+            "rssMiB": 25.11
+          }
+        ]
+      }
+    },
+    {
+      "wasm": "baseline",
+      "command": "edit",
+      "summary": {
+        "source": {
+          "wallMs": {
+            "median": 406.08,
+            "p95": 450.88
+          },
+          "rssMiB": {
+            "median": 101.67,
+            "p95": 102.19
+          }
+        },
+        "snapshot": {
+          "wallMs": {
+            "median": 371.01,
+            "p95": 385.69
+          },
+          "rssMiB": {
+            "median": 99.94,
+            "p95": 100.08
+          }
+        }
+      },
+      "samples": {
+        "source": [
+          {
+            "wallMs": 406.51,
+            "rssMiB": 101.75
+          },
+          {
+            "wallMs": 407.01,
+            "rssMiB": 101.98
+          },
+          {
+            "wallMs": 450.88,
+            "rssMiB": 102.19
+          },
+          {
+            "wallMs": 426.83,
+            "rssMiB": 101.38
+          },
+          {
+            "wallMs": 411.61,
+            "rssMiB": 101.67
+          },
+          {
+            "wallMs": 393.65,
+            "rssMiB": 101.81
+          },
+          {
+            "wallMs": 390.95,
+            "rssMiB": 101.66
+          },
+          {
+            "wallMs": 394.24,
+            "rssMiB": 101.84
+          },
+          {
+            "wallMs": 406.08,
+            "rssMiB": 101.59
+          },
+          {
+            "wallMs": 409.86,
+            "rssMiB": 101.64
+          },
+          {
+            "wallMs": 409.54,
+            "rssMiB": 101.73
+          },
+          {
+            "wallMs": 403.84,
+            "rssMiB": 101.67
+          },
+          {
+            "wallMs": 404.19,
+            "rssMiB": 101.58
+          },
+          {
+            "wallMs": 391.29,
+            "rssMiB": 101.81
+          },
+          {
+            "wallMs": 405.37,
+            "rssMiB": 101.61
+          }
+        ],
+        "snapshot": [
+          {
+            "wallMs": 378.54,
+            "rssMiB": 99.73
+          },
+          {
+            "wallMs": 382.85,
+            "rssMiB": 99.92
+          },
+          {
+            "wallMs": 385.69,
+            "rssMiB": 100.03
+          },
+          {
+            "wallMs": 359.78,
+            "rssMiB": 99.97
+          },
+          {
+            "wallMs": 359.35,
+            "rssMiB": 99.94
+          },
+          {
+            "wallMs": 360.63,
+            "rssMiB": 99.69
+          },
+          {
+            "wallMs": 377.6,
+            "rssMiB": 100.08
+          },
+          {
+            "wallMs": 362.35,
+            "rssMiB": 99.91
+          },
+          {
+            "wallMs": 351.47,
+            "rssMiB": 99.89
+          },
+          {
+            "wallMs": 370.49,
+            "rssMiB": 99.95
+          },
+          {
+            "wallMs": 373.87,
+            "rssMiB": 99.94
+          },
+          {
+            "wallMs": 372.43,
+            "rssMiB": 99.95
+          },
+          {
+            "wallMs": 371.91,
+            "rssMiB": 99.97
+          },
+          {
+            "wallMs": 370.4,
+            "rssMiB": 99.91
+          },
+          {
+            "wallMs": 371.01,
+            "rssMiB": 99.86
+          }
+        ]
+      }
+    }
+  ]
+}
