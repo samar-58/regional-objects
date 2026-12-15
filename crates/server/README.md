@@ -54,8 +54,11 @@ The worker credential can operate on objects across tenants, independently of te
 | `POST /internal/v1/objects/{kind}/{tenant}/{name}/send` | Accepts `{"event_id":"id","command":{...}}`, including agent claims and effect results. Returns `{"fresh":true,"receipt":{...}}` for a fresh commit. An identical replay returns the stored receipt with `"fresh":false`. |
 | `GET /internal/v1/objects/{kind}/{tenant}/{name}` | The committed object inspection, or 404 for an unpublished object. |
 | `GET /internal/v1/ready-agents?now=<i64>` | A JSON array of ready agent keys at the supplied Unix time in seconds. |
-| `GET /internal/v1/limits` | A JSON object with the runtime's `max_command_bytes` and `heartbeat` support flag. |
+| `GET /internal/v1/limits` | A JSON object with the runtime's `max_command_bytes`, `heartbeat` support flag and current `ready_generation`. |
+| `GET /internal/v1/ready-changes?after=<u64>` | The current ready generation as a JSON number. Waits up to 2 seconds while it still equals `after`. |
 | `POST /internal/v1/heartbeat` | Advisory worker observation. Returns HTTP 204. Permits the worker token or a dedicated reporting token. |
+
+The ready generation is an advisory wake cursor local to the owner process. Successful tenant and operator `POST` requests under the agent and job routes advance it, as do fired alarms. It restarts at zero with the process, so a worker rescans on any different value. A waiting request holds a slot from a separate pool sized like the global concurrency limit and returns 429 when that pool is full. Draining releases waiting requests immediately.
 
 Internal send preserves the event ID and uses the public send error mapping, including 409 `event_conflict`, 422 `rejected` with a receipt, and 503 `unconfirmed` with `retryable:true`. After a lost or unconfirmed response, resend the same event ID and command. Only a confirmed fresh claim authorizes dispatch. Internal requests share the daemon's global concurrency slots, drain behavior and 30-second request timeout. The send body limit is the runtime command limit plus 1 KiB for the JSON envelope.
 

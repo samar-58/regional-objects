@@ -108,7 +108,9 @@ Errors name the tenant and the variable but never the token value. Configuration
 
 Before claiming model work, the worker selects the provider by the object's tenant. A missing model grant blocks the call without a claim or provider request. Only an explicitly assigned worker can cancel for that missing grant. The driver also applies 90 seconds per external call. Model timeouts can leave ambiguous outcomes.
 
-Create the configured pause file to stop admitting turns. Delete it to resume. SIGINT and SIGTERM stop new admissions and drain admitted turns. On each 500 ms discovery tick, a free slot can accept another tenant while slower turns are still running. Individual synchronous provider requests can extend shutdown beyond a call deadline.
+Create the configured pause file to stop admitting turns. Delete it to resume. SIGINT and SIGTERM stop new admissions and drain admitted turns. A free slot can accept another tenant while slower turns are still running. Individual synchronous provider requests can extend shutdown beyond a call deadline.
+
+Discovery scans the owner's ready index when a turn releases its slot and at least every 500 ms. A local SQLite worker on Linux or macOS also scans shortly after the authority's WAL changes. A remote worker holds a 2-second [ready-changes](../server/README.md#internal-worker-api) request and scans when the owner's generation moves. Owners that predate this route leave the worker on periodic scans. Wakeups are hints only. Every admission still reads the ready index, and the periodic scan covers missed hints, local alarms and other workers' completions.
 
 To use the regional object store, build the worker with the `s3` feature, set `REGIONAL_BACKEND=s3`, and supply the same `REGIONAL_S3_BUCKET`, `REGIONAL_S3_PREFIX` and provider credentials as the server. `REGIONAL_CACHE_DIR` selects the disposable local object cache. The SQLite default is `authority.sqlite`.
 
@@ -208,6 +210,26 @@ Each command reserves one of 64 reusable guest cgroups before launch. The worker
 The child joins its group before exec, drops inherited worker descriptors and receives SIGKILL if its worker thread dies. After trusted V8 initialization the runner applies a [seccomp filter](https://docs.kernel.org/userspace-api/seccomp_filter.html) across all threads before reading input. The host denies opening files, creating sockets and starting processes. Workspace I/O continues over the existing pipes.
 
 Use an immutable, matching worker and runner. The policy and all three positive limits enter the execution fingerprint. The cgroup path can vary between machines. Drain active calls before changing limits. A missing controller or invalid root fails startup. A failed reservation, detected guest OOM kill or denied task creation returns exit 125 and discards private edits. Setup errors never trigger an unrestricted fallback. Omitting the setting retains the existing execution path.
+
+### Single-use BusyBox preboot
+
+Set `preboot_idle_ms` from 1 to 10,000 on an embedded BusyBox configuration to keep one booted guest ready after a command. The worker rejects it with the Node SDK host, a developer toolchain or a non-Unix host.
+
+```json
+{
+  "embedded_v8": "/opt/regional/bin/regional-embedded-guest",
+  "workspace_db": "/var/lib/regional/artifacts.sqlite",
+  "tenants": ["demo"],
+  "preboot_idle_ms": 2000,
+  "macos_isolation": {"rss_limit_mib": 128}
+}
+```
+
+A completed command with this configuration records demand. Once every slot is free, the scheduler starts one runner with `--preboot`. The runner enters its isolation, boots Linux, writes `{"ready":true}` and waits without workspace access. The next admitted turn takes the guest if it uses the same configuration and mount mode, then sends the ordinary request over the existing pipe. Any other admission reaps the spare before launching its own guest. A spare can serve any tenant in that configuration. Each guest still serves exactly one command and exits.
+
+The window starts when the command completes and includes boot. The worker discards a spare that misses the window, takes more than five seconds to become ready, exits, writes anything besides the greeting or exceeds its RSS budget. Creating the pause file and shutdown also reap it. Expiry starts no replacement, so an idle worker holds no guest and the first request after a quiet period starts cold. If the spare is not ready at admission, the worker reaps it and launches cold.
+
+Unless `wasm_baseline_only` is set explicitly, preboot selects baseline Wasm. A waiting spare holds memory with no request to serve. It held 98 MiB RSS in the [preboot drill](../../qualification/unkernel/preboot.md), which measured a median end-to-end edit of 104 ms against 421 ms cold through local SQLite. Budget it like an active guest. Turning preboot on or off changes the execution fingerprint, so drain active attempts first. With `REGIONAL_WORKSPACE_METRICS=1` the worker logs `workspace preboot` followed by `started`, `ready`, `hit`, `miss` or `discarded`. The drill used macOS isolation. Qualify Linux cgroup isolation and the deployment's memory budget before enabling it there.
 
 ### Durable workspaces
 
