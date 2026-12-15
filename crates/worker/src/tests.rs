@@ -244,7 +244,7 @@ fn busy_tenant_preserves_other_tenants_progress_and_its_own_cursor() {
 mod tenant_models {
     use super::*;
     use crate::effects::Provider;
-    use std::net::TcpListener;
+    use std::{collections::HashMap, net::TcpListener};
 
     fn http_mode(endpoint: &str) -> Mode {
         Mode::http(HashMap::from([(
