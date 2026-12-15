@@ -1,4 +1,5 @@
 //! Tenant-scoped, offline workspace shells. Only the trusted runner sees this protocol.
+pub mod preboot;
 use crate::toolchain_image::{Installed, Selection};
 use agent_driver::{Result, ShellResult, TreeResult, WorkspaceShell};
 use regional_profiles::Profile;
@@ -21,6 +22,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn explicit_bool<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Option<bool>, D::Error> {
+    bool::deserialize(input).map(Some)
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Engine {
@@ -35,8 +42,9 @@ enum Engine {
         selection: Selection,
         #[serde(default)]
         eager_node_images: bool,
-        #[serde(default)]
-        wasm_baseline_only: bool,
+        #[serde(default, deserialize_with = "explicit_bool")]
+        wasm_baseline_only: Option<bool>,
+        preboot_idle_ms: Option<NonZeroU32>,
         macos_isolation: Option<MacIsolation>,
         #[cfg(target_os = "linux")]
         linux_isolation: Option<LinuxIsolation>,
@@ -101,8 +109,36 @@ impl Config {
         }
     }
 
+    fn preboot_idle(&self) -> Option<Duration> {
+        match self.engine {
+            Engine::Embedded {
+                preboot_idle_ms: Some(ms),
+                ..
+            } => Some(Duration::from_millis(ms.get().into())),
+            _ => None,
+        }
+    }
+
+    fn baseline_only(&self) -> bool {
+        match self.engine {
+            // Preboot targets short, memory-sensitive shells. Preserve explicit
+            // overrides and the existing default for ordinary and CPU-heavy work.
+            Engine::Embedded {
+                wasm_baseline_only, ..
+            } => wasm_baseline_only.unwrap_or_else(|| self.preboot_idle().is_some()),
+            _ => false,
+        }
+    }
+
     fn validate_toolchain(&self) -> Result<()> {
         let tool = self.toolchain();
+        if let Some(ttl) = self.preboot_idle() {
+            if !cfg!(unix) || tool.is_some() || ttl > Duration::from_secs(10) {
+                return Err(
+                    "preboot_idle_ms requires embedded BusyBox on Unix and 1..10000 ms".into(),
+                );
+            }
+        }
         if matches!(
             &self.engine,
             Engine::Embedded {
@@ -258,7 +294,6 @@ impl Config {
             Engine::Embedded {
                 embedded_v8,
                 eager_node_images,
-                wasm_baseline_only,
                 macos_isolation,
                 #[cfg(target_os = "linux")]
                 linux_isolation,
@@ -278,8 +313,11 @@ impl Config {
                         }
                     }
                 }
-                if *wasm_baseline_only {
+                if self.baseline_only() {
                     hash.update(b"wasm-baseline-only");
+                }
+                if self.preboot_idle().is_some() {
+                    hash.update(b"busybox-single-use-preboot-v1");
                 }
                 if let Some(policy) = macos_isolation {
                     hash.update(b"macos-pure-computation-v1");
@@ -367,6 +405,7 @@ pub struct Shell {
     key: String,
     config: Config,
     shutdown: Arc<AtomicBool>,
+    ticket: Option<preboot::Ticket>,
 }
 
 type Files = BTreeMap<String, String>;
@@ -423,6 +462,7 @@ impl Config {
     fn launch(
         &self,
         tree: bool,
+        preboot: bool,
         expired: &dyn Fn() -> bool,
         stop: &mut dyn FnMut() -> bool,
     ) -> std::result::Result<Launch, GuestError> {
@@ -434,7 +474,6 @@ impl Config {
             Engine::Embedded {
                 embedded_v8,
                 eager_node_images,
-                wasm_baseline_only,
                 macos_isolation,
                 #[cfg(target_os = "linux")]
                 linux_isolation,
@@ -448,7 +487,7 @@ impl Config {
                     if *eager_node_images {
                         cmd.arg(format!("--node-toolchain={}", tool.directory.display()));
                     } else {
-                        let opened = self.images.open(tool, &expired);
+                        let opened = self.images.open(tool, expired);
                         if expired() || stop() {
                             return Err("guest stopped or timed out".into());
                         }
@@ -466,7 +505,7 @@ impl Config {
                     cmd.arg("--macos-sandbox");
                     rss_limit = Some(u64::from(policy.rss_limit_mib.get()) << 20);
                 }
-                if *wasm_baseline_only {
+                if self.baseline_only() {
                     cmd.arg("--wasm-baseline-only");
                 }
                 cmd
@@ -501,6 +540,9 @@ impl Config {
             if seconds != 20 {
                 cmd.arg(format!("--timeout-ms={}", seconds * 1000));
             }
+        }
+        if preboot {
+            cmd.arg("--preboot");
         }
         if self.disable_jit {
             cmd.arg("--no-jit");
@@ -553,7 +595,13 @@ impl Shell {
             key: key.into(),
             config: config.clone(),
             shutdown,
+            ticket: None,
         }
+    }
+
+    pub fn with_preboot(mut self, ticket: Option<preboot::Ticket>) -> Self {
+        self.ticket = ticket;
+        self
     }
 
     fn supervise(
@@ -605,7 +653,7 @@ impl Shell {
     }
 
     fn run(
-        &self,
+        &mut self,
         request: Vec<u8>,
         tree: Option<&mut Tree>,
         stop: &mut dyn FnMut() -> bool,
@@ -615,13 +663,23 @@ impl Shell {
         let preparation = Instant::now();
         let deadline = preparation + Duration::from_secs(30);
         let expired = || self.shutdown.load(Ordering::Acquire) || Instant::now() >= deadline;
+        let mounted = tree.is_some();
+        let warm = self.ticket.as_mut().and_then(|ticket| ticket.take(mounted));
         let Launch {
             mut process,
             images,
             measure,
             start,
             spawn,
-        } = self.config.launch(tree.is_some(), &expired, stop)?;
+        } = match warm {
+            Some(launch) => {
+                if expired() || stop() {
+                    return Err("guest stopped or timed out".into());
+                }
+                launch
+            }
+            None => self.config.launch(mounted, false, &expired, stop)?,
+        };
         let indexed = images.as_ref().map_or(0, |i| i.indexed_bytes());
         let child = &mut process.child;
         let mut stdin = child.stdin.take().unwrap();
@@ -701,6 +759,11 @@ impl Shell {
                 eprintln!("workspace guest {record}");
             }
             Ok(result)
+        })
+        .inspect(|_| {
+            if let Some(ticket) = &self.ticket {
+                ticket.completed(&self.config, mounted);
+            }
         })
     }
 }
