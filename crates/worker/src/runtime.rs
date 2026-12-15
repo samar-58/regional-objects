@@ -9,9 +9,17 @@ use reqwest::{
 };
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
-use std::{env, path::Path, sync::Arc, time::Duration};
+use std::{
+    env, io,
+    path::Path,
+    sync::{atomic::AtomicBool, mpsc::SyncSender, Arc},
+    time::Duration,
+};
 
 pub(crate) trait WorkerRuntime: Send + Sync {
+    fn watch(&self, _db: &Path, _notify: SyncSender<()>, _stop: Arc<AtomicBool>) -> io::Result<()> {
+        Ok(())
+    }
     fn max_command_bytes(&self) -> usize;
     fn heartbeat_target(&self) -> Result<Option<Endpoint>>;
     fn inspect(&self, key: &str) -> Result<Option<Value>>;
@@ -25,6 +33,14 @@ pub(crate) trait WorkerRuntime: Send + Sync {
 pub(crate) struct Local(pub Runtime);
 
 impl WorkerRuntime for Local {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn watch(&self, db: &Path, notify: SyncSender<()>, stop: Arc<AtomicBool>) -> io::Result<()> {
+        if env::var_os("REGIONAL_BACKEND").is_some_and(|name| name != "sqlite") {
+            return Ok(());
+        }
+        crate::discovery::wal::watch(db, notify, stop)
+    }
+
     fn heartbeat_target(&self) -> Result<Option<Endpoint>> {
         Endpoint::local()
     }
