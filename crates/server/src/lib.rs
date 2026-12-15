@@ -409,6 +409,12 @@ impl App {
         }))
     }
 
+    fn begin_drain(&self) {
+        self.draining.store(true, Ordering::Release);
+        // Release waiting requests without prompting a new ready scan.
+        self.ready_generation.send_modify(|_| {});
+    }
+
     fn wake_workers(&self) {
         self.ready_generation
             .send_modify(|n| *n = n.wrapping_add(1));
@@ -1026,7 +1032,7 @@ pub async fn serve_until(
     let result = axum::serve(listener, router(app))
         .with_graceful_shutdown(async move {
             shutdown.await;
-            draining.draining.store(true, Ordering::Release);
+            draining.begin_drain();
             stopping.send_replace(true);
         })
         .await;

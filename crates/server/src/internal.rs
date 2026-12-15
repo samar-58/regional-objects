@@ -173,7 +173,7 @@ async fn ready_changes(
     Query(query): Query<After>,
 ) -> impl IntoResponse {
     let mut generation = app.ready_generation.subscribe();
-    if *generation.borrow_and_update() == query.after {
+    if *generation.borrow_and_update() == query.after && !app.draining.load(Ordering::Acquire) {
         let _ = tokio::time::timeout(Duration::from_secs(2), generation.changed()).await;
     }
     let current = *generation.borrow();
