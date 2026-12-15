@@ -1,6 +1,8 @@
 //! Worker ingress shares the owner's runtime and process admission slots.
 use super::*;
 
+const WAIT: &str = "/internal/v1/ready-changes";
+
 pub(super) fn routes(app: &Arc<App>) -> Router<Arc<App>> {
     let mut health = Router::new();
     if app.worker_digest.is_some() || app.health.digest.is_some() {
@@ -23,6 +25,7 @@ pub(super) fn routes(app: &Arc<App>) -> Router<Arc<App>> {
         .route("/internal/v1/objects/{kind}/{tenant}/{name}", get(inspect))
         .route("/internal/v1/ready-agents", get(ready_agents))
         .route("/internal/v1/limits", get(limits))
+        .route(WAIT, get(ready_changes))
         .route_layer(middleware::from_fn_with_state(app.clone(), admit_worker))
         .layer(DefaultBodyLimit::max(body_limit))
         .merge(health)
@@ -36,6 +39,10 @@ async fn admit_worker(State(app): State<Arc<App>>, req: Request, next: Next) -> 
         req.uri().path() == "/internal/v1/heartbeat" && app.health.digest.is_some_and(matches);
     if !reporter && !app.worker_digest.is_some_and(matches) {
         return Err(ApiError::unauthorized());
+    }
+    if req.uri().path() == WAIT {
+        let _permit = app.wait_slots.try_acquire().map_err(|_| limited(&app))?;
+        return Ok(next.run(req).await);
     }
     dispatch(app, req, next, None).await
 }
@@ -153,6 +160,33 @@ async fn ready_agents(
     .await
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct After {
+    after: u64,
+}
+
+// Generation is an advisory cursor scoped to this owner process. A worker
+// seeing a different number (even a lower one after restart) rescans.
+async fn ready_changes(
+    State(app): State<Arc<App>>,
+    Query(query): Query<After>,
+) -> impl IntoResponse {
+    let mut generation = app.ready_generation.subscribe();
+    if *generation.borrow_and_update() == query.after {
+        let _ = tokio::time::timeout(Duration::from_secs(2), generation.changed()).await;
+    }
+    let current = *generation.borrow();
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(current),
+    )
+}
+
 async fn limits(State(app): State<Arc<App>>) -> Json<Value> {
-    Json(json!({"max_command_bytes": app.runtime.limits().max_command_bytes,"heartbeat":true}))
+    Json(json!({
+        "max_command_bytes": app.runtime.limits().max_command_bytes,
+        "heartbeat": true,
+        "ready_generation": *app.ready_generation.borrow(),
+    }))
 }
