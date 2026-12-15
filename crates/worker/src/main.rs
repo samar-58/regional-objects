@@ -1,6 +1,7 @@
 // Both deployable binaries use the same backend configuration.
 #[path = "../../server/src/backend.rs"]
 mod backend;
+mod discovery;
 mod effects;
 #[cfg(feature = "github")]
 mod github;
@@ -23,7 +24,6 @@ use effects::Mode;
 use runtime::{RuntimeConfig, WorkerRuntime};
 use serde_json::Value;
 use std::{
-    collections::HashMap,
     env,
     path::PathBuf,
     sync::{
@@ -89,13 +89,14 @@ struct NativeTools<'a> {
     github: Option<&'a Arc<regional_github::Github>>,
     assigned: bool,
 }
+/// Whether the turn advanced the queue. Discovery defers idle keys until reconciliation.
 fn turn(
     runtime: &Arc<dyn WorkerRuntime>,
     key: &str,
     mode: &Mode,
     tools: NativeTools,
     shutdown: Arc<AtomicBool>,
-) -> Result<()> {
+) -> Result<bool> {
     let tenant = key.split('/').nth(1).ok_or("invalid object key")?;
     let mut object = Object {
         runtime: runtime.clone(),
@@ -104,7 +105,7 @@ fn turn(
     let guest = tools.guest.filter(|cfg| cfg.tenants.contains(tenant));
     let state = object.inspect()?;
     if shutdown.load(Ordering::Acquire) {
-        return Ok(());
+        return Ok(false);
     }
     // Select the model capability by tenant before any claim.
     let capability = mode.capability(tenant);
@@ -162,7 +163,7 @@ fn turn(
                 .iter()
                 .find(|c| c["call_id"] == call_id && c["status"] == "pending")
         }) else {
-            return Ok(());
+            return Ok(false);
         };
         // A revoked guest has no shell attached to the driver. Check the
         // deployment itself before allowing even an assigned pool to deny a retry.
@@ -175,7 +176,7 @@ fn turn(
                     .guest
                     .is_some_and(|cfg| pin["image_digest"] == cfg.image_digest()))
         {
-            return Ok(());
+            return Ok(false);
         }
         // A missing local grant is only authoritative in the selected pool.
         // Workers with a grant still enforce the corresponding run budget.
@@ -192,10 +193,12 @@ fn turn(
             if matches!(driver.runtime.send(&event_id()?, cmd)?, Receipt::Fresh(v) if v["accepted"] == true)
             {
                 eprintln!("{key} cancelled at {call_id}: {reason}");
+                return Ok(true);
             }
         }
+        return Ok(false);
     }
-    Ok(())
+    Ok(first != agent_driver::Step::Idle)
 }
 fn run() -> Result<()> {
     // Refuse old deployments before reading any retired config or opening the queue.
@@ -296,9 +299,10 @@ fn run() -> Result<()> {
     let mut reporter =
         heartbeat::Reporter::start(runtime.heartbeat_target()?, &dispatch, parallel)?;
     thread::scope(|scope| -> Result<()> {
-        let mut active = HashMap::<String, (String, thread::ScopedJoinHandle<'_, ()>)>::new();
+        let mut active = discovery::Active::new();
+        let mut discovery = discovery::Discovery::new();
         while !stop.load(Ordering::Acquire) {
-            active.retain(|_, (_, task)| !task.is_finished());
+            let periodic = discovery.begin(&mut active);
             let paused = pause
                 .as_ref()
                 .is_some_and(|p| p.try_exists().unwrap_or(true));
@@ -315,7 +319,7 @@ fn run() -> Result<()> {
                     .duration_since(UNIX_EPOCH)
                     .map_err(|e| e.to_string())?
                     .as_secs() as i64;
-                let ready = if active.len() == parallel {
+                let ready = if active.len() == parallel || !periodic {
                     runtime.observe_queue(now)
                 } else {
                     runtime.ready_agents(now)
@@ -326,6 +330,7 @@ fn run() -> Result<()> {
                         let queue = reporter.queue(&keys);
                         // A telemetry-only read must not alter scheduling order.
                         let batch = if active.len() < parallel {
+                            keys.retain(|key| discovery.eligible(key));
                             scheduler.dispatch(keys, parallel, &active)
                         } else {
                             Vec::new()
@@ -346,17 +351,15 @@ fn run() -> Result<()> {
                                 ..tools
                             };
                             let shutdown = stop.clone();
-                            active.insert(
-                                tenant,
-                                (
-                                    key.clone(),
-                                    scope.spawn(move || {
-                                        if let Err(e) = turn(runtime, &key, mode, tools, shutdown) {
-                                            eprintln!("worker turn {key}: {e}");
-                                        }
-                                    }),
-                                ),
-                            );
+                            let finish = discovery.track(&mut active, tenant, key.clone());
+                            scope.spawn(move || {
+                                let progress = turn(runtime, &key, mode, tools, shutdown)
+                                    .unwrap_or_else(|e| {
+                                        eprintln!("worker turn {key}: {e}");
+                                        false
+                                    });
+                                finish(progress);
+                            });
                         }
                         if reporter.due() {
                             reporter.observe(
@@ -370,7 +373,7 @@ fn run() -> Result<()> {
                     Err(e) => eprintln!("worker discovery: {e}"),
                 }
             }
-            thread::sleep(Duration::from_millis(500));
+            discovery.wait();
         }
         Ok(())
     })?;
