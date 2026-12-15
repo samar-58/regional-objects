@@ -59,6 +59,18 @@ class RoutingTest(unittest.TestCase):
         routes = json.loads((self.root / "routes.json").read_bytes())
         self.assertEqual({r["agent"]: r["pool"] for r in routes}, pools)
 
+    def test_only_opted_in_shells_use_the_single_preboot_slot(self):
+        for option in ["", "-1", "0", "10001", " 5", "1.2"]:
+            with self.subTest(option=option), self.assertRaises(SystemExit):
+                worker_plan(1, [self.owner], self.root, self.images, option)
+        for option in [None, "2000", "10000"]:
+            _, worker = worker_plan(1, [self.owner], self.root, self.images, option)
+            configs = self.bindings(worker)
+            shell = json.loads(configs["shell"].read_bytes())
+            self.assertEqual(shell.get("preboot_idle_ms"), int(option) if option else None)
+            self.assertTrue(shell["wasm_baseline_only"])
+            self.assertNotIn("preboot_idle_ms", json.loads(configs["build"].read_bytes()))
+
     def test_reject_overlaps_missing_images_and_unsupported_targets(self):
         for targets in [self.owner, [self.owner, self.owner], [None],
                         [dict(self.owner, agent="personal")], [dict(self.owner, agent="workspace_31")],

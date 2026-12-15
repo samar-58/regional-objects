@@ -20,6 +20,7 @@ Create or link a Railway project with an empty service named `runtime` in the `p
 
 - `REGIONAL_TOKEN` must be a secret containing 64 random lowercase hexadecimal characters. Generate it once with `openssl rand -hex 32` and store it in Railway's variables. Rotating it requires restarting the deployment.
 - Optionally set `REGIONAL_WORKSPACE_COUNT` to 0–32 (default 0) to prepare additional durable workspaces named `workspace_1` through `workspace_N`. The existing `personal` workspace remains available. The same trusted token controls all of them. Decreasing this value removes grants and preserves stored data.
+- Optionally set `REGIONAL_SHELL_PREBOOT_MS=2000` to prepare one [single-use BusyBox guest](../../crates/worker/README.md#single-use-busybox-preboot) after a shell command. The limit is 1–10,000 ms from completion, including boot. Leave it unset to keep zero idle guests. A prepared process uses memory and CPU even when no request arrives. Verification pools always start cold. Drain active shell attempts before changing this setting.
 - `RAILWAY_DOCKERFILE_PATH` selects `ops/railway/Dockerfile`.
 
 Run `ops/railway/deploy.sh` from the repository to upload only the committed source and lockfiles used in the Docker build. This does not push a branch to GitHub. The container listens on Railway's assigned port, checks the embedded guest before opening the listener, and stops if the API or worker exits. A deployment or restart interrupts service while the volume moves.
