@@ -589,7 +589,23 @@ impl Shell {
             match status.code() {
                 Some(0) => {}
                 Some(2 | 3) => return Err("guest rejected workspace or command".into()),
-                _ => return Err(GuestError::Interrupted),
+                _ => {
+                    // ExitStatus includes the terminating signal on Unix. Keep
+                    // commands, paths and guest output out of operator logs.
+                    eprintln!(
+                        "guest interrupted: {status}, elapsed_ms={}",
+                        start.elapsed().as_millis()
+                    );
+                    // An explicit CPU limit is a completed failure, like the
+                    // wall or RSS limit. Ambiguous crashes (including SIGKILL)
+                    // still leave the attempt open for worker-loss recovery.
+                    #[cfg(unix)]
+                    if std::os::unix::process::ExitStatusExt::signal(&status) == Some(libc::SIGXCPU)
+                    {
+                        return Err("guest CPU limit exceeded".into());
+                    }
+                    return Err(GuestError::Interrupted);
+                }
             }
             let (bytes, first_workspace) = reader
                 .join()
@@ -753,11 +769,12 @@ mod tests {
         let path = dir.path().join("runner");
         let files = json!({});
         let digest = regional_agent::workspace_digest(&BTreeMap::new());
-        for (script, interrupted) in [
-            ("kill -KILL $$", true),
-            ("exit 1", true),
-            ("exit 2", false),
-            ("exit 3", false),
+        for (script, reason) in [
+            ("kill -KILL $$", None),
+            ("kill -XCPU $$", Some("guest CPU limit exceeded")),
+            ("exit 1", None),
+            ("exit 2", Some("guest rejected workspace or command")),
+            ("exit 3", Some("guest rejected workspace or command")),
         ] {
             fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -765,12 +782,13 @@ mod tests {
                 serde_json::from_value(json!({"tenants":["t"],"embedded_v8":path})).unwrap();
             let mut shell = Shell::new(&config, "agent/t/a", Arc::new(AtomicBool::new(false)));
             let result = shell.execute("true", &files, &digest, &mut || false);
-            if interrupted {
-                assert_eq!(result.err().as_deref(), Some("offline runner unavailable"));
-            } else {
+            if let Some(reason) = reason {
                 let result = result.unwrap();
                 assert_eq!(result.exit_code, 125);
+                assert_eq!(result.text, reason);
                 assert!(result.changes.is_empty());
+            } else {
+                assert_eq!(result.err().as_deref(), Some("offline runner unavailable"));
             }
         }
     }
