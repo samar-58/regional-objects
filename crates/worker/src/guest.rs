@@ -15,7 +15,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        mpsc, Arc,
     },
     thread,
     time::{Duration, Instant},
@@ -408,12 +408,14 @@ impl Shell {
     fn supervise(
         &self,
         child: &mut std::process::Child,
+        pipe_closed: mpsc::Receiver<()>,
         rss_limit: Option<u64>,
         deadline: Instant,
         stop: &mut dyn FnMut() -> bool,
     ) -> std::result::Result<std::process::ExitStatus, GuestError> {
         let mut next_inspection = Instant::now();
         let interval = Duration::from_millis(if rss_limit.is_some() { 20 } else { 100 });
+        let mut recheck = Duration::ZERO;
         loop {
             if let Some(status) = child.try_wait().map_err(|_| GuestError::Interrupted)? {
                 return Ok(status);
@@ -439,7 +441,15 @@ impl Shell {
                 }
                 next_inspection = Instant::now() + Duration::from_millis(100);
             }
-            thread::sleep(interval);
+            // A result normally closes the pipe just before process exit. Wake
+            // promptly, but keep supervising a child that closes stdout early.
+            let wait = interval.min(deadline.saturating_duration_since(Instant::now()));
+            if !recheck.is_zero() {
+                thread::sleep(recheck.min(wait));
+                recheck = (recheck * 2).min(interval);
+            } else if pipe_closed.recv_timeout(wait) != Err(mpsc::RecvTimeoutError::Timeout) {
+                recheck = Duration::from_millis(1);
+            }
         }
     }
 
@@ -565,7 +575,10 @@ impl Shell {
         let mut stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         thread::scope(|scope| {
+            let (notify, pipe_closed) = mpsc::channel();
             let reader = scope.spawn(move || {
+                // Dropping the only sender wakes the supervisor on every return.
+                let _notify = notify;
                 if let Some(tree) = tree {
                     return crate::tree::serve(tree, stdin, stdout, &request, images);
                 }
@@ -576,7 +589,7 @@ impl Shell {
                 Ok::<_, std::io::Error>((bytes, None))
             });
             let status = self
-                .supervise(&mut child, rss_limit, deadline, stop)
+                .supervise(&mut child, pipe_closed, rss_limit, deadline, stop)
                 .inspect_err(|_| {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -769,6 +782,34 @@ impl WorkspaceShell for Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn closing_stdout_does_not_authorize_completion_or_disable_cancellation() {
+        let config = serde_json::from_value(json!({
+            "tenants":["t"],"embedded_v8":"/bin/sleep"
+        }))
+        .unwrap();
+        let shell = Shell::new(&config, "agent/t/a", Arc::new(AtomicBool::new(false)));
+        let mut child = Command::new("/bin/sleep").arg("10").spawn().unwrap();
+        let (notify, closed) = mpsc::channel();
+        drop(notify);
+        let mut checks = 0;
+        let status = shell.supervise(
+            &mut child,
+            closed,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &mut || {
+                checks += 1;
+                checks == 2
+            },
+        );
+        let _ = child.kill();
+        child.wait().unwrap();
+        assert!(matches!(status, Err(GuestError::Invalid(_))));
+        assert_eq!(checks, 2);
+    }
 
     #[cfg(unix)]
     #[test]
