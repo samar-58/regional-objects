@@ -1,7 +1,15 @@
 //! Wakeups are hints only. Every dispatch still starts at the owner's ready index.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod wal;
+
 use std::{
     collections::{HashMap, HashSet},
-    sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
+    path::Path,
+    sync::{
+        atomic::AtomicBool,
+        mpsc::{self, Receiver, SyncSender, TryRecvError},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -27,6 +35,12 @@ impl Discovery {
             wake,
             next_scan: Instant::now(),
             deferred: HashSet::new(),
+        }
+    }
+
+    pub fn watch(&self, runtime: &dyn crate::WorkerRuntime, db: &Path, stop: &Arc<AtomicBool>) {
+        if let Err(e) = runtime.watch(db, self.notify.clone(), stop.clone()) {
+            eprintln!("worker arrival hints unavailable, using periodic scans: {e}");
         }
     }
 

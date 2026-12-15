@@ -301,6 +301,7 @@ fn run() -> Result<()> {
     thread::scope(|scope| -> Result<()> {
         let mut active = discovery::Active::new();
         let mut discovery = discovery::Discovery::new();
+        discovery.watch(runtime.as_ref(), &db, &stop);
         while !stop.load(Ordering::Acquire) {
             let periodic = discovery.begin(&mut active);
             let paused = pause
