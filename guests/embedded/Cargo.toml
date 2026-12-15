@@ -7,6 +7,8 @@ publish = false
 [workspace]
 
 [features]
+default = ["startup-snapshot"]
+startup-snapshot = ["dep:deno_core", "dep:deno_web", "dep:deno_webidl"]
 require-linux-sandbox = []
 
 [dependencies]
@@ -19,6 +21,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["rt", "time"] }
+
+[build-dependencies]
+deno_core = { version = "=0.414.0", optional = true }
+deno_web = { version = "=0.292.0", optional = true }
+deno_webidl = { version = "=0.261.0", optional = true }
 
 [profile.dev]
 debug = 0

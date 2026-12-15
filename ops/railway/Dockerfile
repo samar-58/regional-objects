@@ -7,7 +7,7 @@ RUN npm ci --ignore-scripts --no-audit --no-fund
 FROM rust:1.100.0-bookworm AS build
 WORKDIR /src
 ENV CARGO_BUILD_JOBS=3 CARGO_PROFILE_RELEASE_STRIP=debuginfo
-COPY guests/embedded/Cargo.* guests/embedded/
+COPY guests/embedded/Cargo.* guests/embedded/build.rs guests/embedded/
 COPY guests/embedded/src/ guests/embedded/src/
 COPY crates/profiles/ crates/profiles/
 COPY profiles/ profiles/
@@ -23,15 +23,8 @@ COPY examples/ examples/
 RUN cargo build --locked --release --no-default-features -p regional-server -p regional-worker && \
     cp target/release/regional-server target/release/regional-worker /out/
 
-# Deno resolves its lazy web extensions by their absolute build paths at
-# JsRuntime initialization. Preserve just these locked JS sources.
-RUN mkdir /extensions && cp --parents \
-    "$CARGO_HOME"/registry/src/*/deno_web-*/*.js \
-    "$CARGO_HOME"/registry/src/*/deno_webidl-*/*.js /extensions/
-
 FROM python:3.13-slim-bookworm
-COPY --from=build /extensions/ /
-
+# The guest embeds its trusted V8 startup snapshot and needs no Cargo source tree.
 COPY --from=build /out/ /usr/local/bin/
 # Exercise the final filesystem without relying on a builder's Cargo cache.
 RUN echo '{"command":"echo ready","files":{}}' | regional-embedded-guest --wasm-baseline-only

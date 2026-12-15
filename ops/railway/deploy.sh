@@ -17,7 +17,7 @@ trap 'rm -rf -- "$context"' EXIT
 cd "$repo"
 git archive HEAD -- Cargo.toml Cargo.lock src crates examples profiles \
   guest-shell/package.json guest-shell/package-lock.json guest-shell/src \
-  guests/embedded/Cargo.toml guests/embedded/Cargo.lock \
+  guests/embedded/Cargo.toml guests/embedded/Cargo.lock guests/embedded/build.rs \
   guests/embedded/src ops/railway/Dockerfile ops/railway/start.py ops/railway/stage.py \
   ops/local_snapshot.py ops/workspace_inventory.py ops/workspace_snapshot.py ops/workspace_restore.py \
   | tar -xf - -C "$context"
