@@ -1,6 +1,10 @@
 //! Bulk workspace I/O stays outside the durable command ledger. Only a
 //! verified digest and its expected base cross the owner transaction boundary.
+pub(crate) mod jobs;
 mod verify;
+
+#[derive(Clone, Copy)]
+pub(super) struct Files;
 use super::*;
 use axum::{
     body::{to_bytes, Body, Bytes},
@@ -224,6 +228,7 @@ pub(super) async fn handle(
     Extension(leases): Extension<Leases>,
     Path(path): Path<HashMap<String, String>>,
     Query(q): Query<Params>,
+    files: Option<Extension<Files>>,
     req: Request,
 ) -> Api<Response> {
     if !a.external_tools {
@@ -234,7 +239,11 @@ pub(super) async fn handle(
         .clone()
         .ok_or_else(|| ApiError::not_found("workspace service disabled"))?;
     let key = key(&app, &a, "agent", &path["name"])?;
-    let op = path.get("op").cloned().unwrap_or_default();
+    let op = if files.is_some() {
+        "files".to_owned()
+    } else {
+        path.get("op").cloned().unwrap_or_default()
+    };
     let method = req.method().clone();
     if method != Method::GET && !valid(&q.id) {
         return Err(ApiError::bad_request("operation id required"));
@@ -327,7 +336,27 @@ pub(super) async fn handle(
                     json!({"base":base,"head":head,"changes":page,"total":total,"next":(end<total).then_some(end)}),
                 ))
             }
-            ("PUT", "files") => write(expected(&state, &q)?, &q.path, &bytes),
+            ("PUT", "files") => {
+                // A retry after a lost PUT response may name the previous root. Rebuild
+                // the exact command from a retained base and let the ledger compare
+                // its hash. Never grant a fresh write against a stale generation.
+                let base = match expected(&state, &q) {
+                    Ok(base) => base,
+                    Err(e) if files.is_some() && !q.base.is_empty() && q.generation.is_some() => {
+                        if rt
+                            .receipt(&key, &format!("ws:{}", q.id))
+                            .map_err(ApiError::from_runtime)?
+                            .is_none()
+                        {
+                            return Err(e);
+                        }
+                        pinned(&state, &q.base)?;
+                        json!({"digest":q.base,"generation":q.generation})
+                    }
+                    Err(e) => return Err(e),
+                };
+                write(base, &q.path, &bytes)
+            }
             ("POST", "uploads") => {
                 expected(&state, &q)?;
                 if rt

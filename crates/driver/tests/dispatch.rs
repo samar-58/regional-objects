@@ -177,6 +177,12 @@ impl Sandbox for Shell {
 fn only_the_pinned_image_can_enforce_a_retry_budget() {
     struct Offline(String);
     impl WorkspaceShell for Offline {
+        fn supports_tree(&self) -> bool {
+            true
+        }
+        fn execution_profile(&self) -> Option<&str> {
+            Some("python")
+        }
         fn image_digest(&self) -> &str {
             &self.0
         }
@@ -205,6 +211,18 @@ fn only_the_pinned_image_can_enforce_a_retry_budget() {
             reason: "sandbox call budget exhausted",
         }
     );
+    assert!(matching.runtime.ops().is_empty());
+
+    // A first attempt has a profile and possibly an operator pin, but no
+    // previous executor. An unrelated pool has no authority to deny it.
+    matching.runtime.state["workspace"] = json!({"digest":"b".repeat(64),"generation":0});
+    matching.runtime.call()["offline"] = Value::Null;
+    matching.runtime.call()["job"] = json!({"profile":"bun"});
+    assert_eq!(matching.step().unwrap(), Step::Idle);
+    matching.runtime.call()["job"] = json!({"profile":"python","image_digest":"c".repeat(64)});
+    assert_eq!(matching.step().unwrap(), Step::Idle);
+    matching.runtime.call()["job"]["image_digest"] = json!("a".repeat(64));
+    assert!(matches!(matching.step().unwrap(), Step::Blocked { .. }));
     assert!(matching.runtime.ops().is_empty());
 }
 

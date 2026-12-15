@@ -38,7 +38,8 @@ pub(super) fn parse(json: &str, entries: &[Entry], registry: &Registry) -> io::R
         for object in group.objects {
             if !valid(&object.kind)
                 || registry.get(&object.kind).is_none()
-                || !valid(&object.name)
+                || !(valid(&object.name)
+                    || object.kind == "agent" && regional_jobs::is_scratch(&object.name))
                 || !objects.insert(object)
             {
                 return Err(invalid());

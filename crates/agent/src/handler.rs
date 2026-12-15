@@ -96,7 +96,7 @@ pub fn agent_readiness(view: &Value, cleanup: bool) -> Option<Value> {
 
 impl Handler for AgentHandler {
     fn admit_external(&self, command: &Value) -> Result<(), String> {
-        if command["op"] == "offline_expire" {
+        if command["op"] == "offline_expire" || command["op"] == "expire_job" {
             return Err("only the scheduler can expire an offline attempt".into());
         }
         Ok(())

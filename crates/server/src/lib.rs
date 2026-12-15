@@ -1,5 +1,6 @@
 mod backend;
 mod grants;
+mod health;
 mod internal;
 mod recovery;
 mod workspace;
@@ -251,10 +252,12 @@ pub struct App {
     workspaces: Option<regional_workspace::ArtifactCache>,
     diffs: workspace::DiffCache,
     verifiers: workspace::Verifiers,
+    queues: workspace::jobs::Queues,
     limits: Limits,
     runtime: Runtime,
     credentials: Vec<Credential>,
     worker_digest: Option<[u8; 32]>,
+    health: health::Registry,
     slots: Arc<Semaphore>,
     draining: AtomicBool,
     wake_ok: AtomicBool,
@@ -355,7 +358,7 @@ impl App {
                     let granted_agents = objects.as_ref().map(|objs| {
                         let mut names: Vec<String> = objs
                             .iter()
-                            .filter(|o| o.kind == "agent")
+                            .filter(|o| o.kind == "agent" && !regional_jobs::is_scratch(&o.name))
                             .map(|o| o.name.clone())
                             .collect();
                         names.sort();
@@ -382,9 +385,11 @@ impl App {
             workspaces: None,
             diffs: workspace::DiffCache::default(),
             verifiers: workspace::Verifiers::default(),
+            queues: workspace::jobs::Queues::default(),
             runtime,
             credentials,
             worker_digest,
+            health: health::Registry::default(),
             slots: Arc::new(Semaphore::new(limits.global_slots)),
             limits,
             draining: false.into(),
@@ -542,7 +547,10 @@ where
     .map_err(|_| ApiError::internal("worker task failed"))?
 }
 fn object_key(app: &App, kind: &str, tenant: &str, name: &str) -> Api<String> {
-    if !valid(kind) || app.runtime.registry().get(kind).is_none() || !valid(tenant) || !valid(name)
+    if !valid(kind)
+        || app.runtime.registry().get(kind).is_none()
+        || !valid(tenant)
+        || !(valid(name) || kind == "agent" && regional_jobs::is_scratch(name))
     {
         return Err(ApiError::bad_request("invalid object kind, tenant or name"));
     }
@@ -550,6 +558,13 @@ fn object_key(app: &App, kind: &str, tenant: &str, name: &str) -> Api<String> {
 }
 
 pub(crate) fn key(app: &App, a: &Access, kind: &str, name: &str) -> Api<String> {
+    if kind == "agent" && regional_jobs::is_scratch(name) {
+        return Err(ApiError::forbidden("use the jobs API for this queue"));
+    }
+    granted_key(app, a, kind, name)
+}
+
+fn granted_key(app: &App, a: &Access, kind: &str, name: &str) -> Api<String> {
     let key = object_key(app, kind, &a.tenant.name, name)?;
     if a.tenant.objects.as_ref().is_some_and(|objects| {
         !objects.contains(&grants::Object {
@@ -832,6 +847,24 @@ async fn operator_action(
 /// Build the HTTP routes for this owner.
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
+        .route("/v1/jobs/{queue}", get(workspace::jobs::handle))
+        .route(
+            "/v1/jobs/{queue}/{id}",
+            get(workspace::jobs::handle)
+                .post(workspace::jobs::handle)
+                .delete(workspace::jobs::handle),
+        )
+        .route(
+            "/v1/jobs/{queue}/{id}/files",
+            get(workspace::jobs::handle).layer(Extension(workspace::Files)),
+        )
+        .route("/v1/workspaces/{name}", get(workspace::handle))
+        .route(
+            "/v1/workspaces/{name}/files",
+            get(workspace::handle)
+                .put(workspace::handle)
+                .layer(Extension(workspace::Files)),
+        )
         .route("/v1/agent/{name}/workspace", get(workspace::handle))
         .route(
             "/v1/agent/{name}/workspace/{*op}",
@@ -1020,6 +1053,11 @@ async fn run_env(registry: Registry, limits: Limits) -> Result<(), Box<dyn std::
         grants.as_deref(),
         worker_token.as_deref(),
     )?;
+    if let Some(token) = optional_setting("REGIONAL_HEARTBEAT_TOKEN")? {
+        Arc::get_mut(&mut app)
+            .unwrap()
+            .set_heartbeat_token(&token)?;
+    }
     let path = env::var_os("REGIONAL_WORKSPACE_DB").map(PathBuf::from);
     if path
         .as_ref()
@@ -1035,6 +1073,13 @@ async fn run_env(registry: Registry, limits: Limits) -> Result<(), Box<dyn std::
             return Err("REGIONAL_VERIFIERS requires workspace storage".into());
         }
         Arc::get_mut(&mut app).unwrap().verifiers = workspace::Verifiers::parse(&json)?;
+    }
+    if let Some(json) = optional_setting("REGIONAL_JOB_QUEUES")? {
+        if workspaces.is_none() {
+            return Err("REGIONAL_JOB_QUEUES requires workspace storage".into());
+        }
+        let queues = workspace::jobs::Queues::parse(&json)?;
+        Arc::get_mut(&mut app).unwrap().queues = queues;
     }
     Arc::get_mut(&mut app).unwrap().workspaces = workspaces;
     let listener = tokio::net::TcpListener::bind(addr).await?;

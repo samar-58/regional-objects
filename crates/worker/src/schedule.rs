@@ -1,8 +1,34 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use crate::{guest, routing::Dispatch};
+use agent_driver::Result;
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    env,
+    ffi::OsStr,
+};
 
 #[derive(Default)]
-pub struct Schedule {
+pub struct Schedule<'a> {
     tenants: VecDeque<Tenant>,
+    memory: Option<GuestMemory<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct GuestMemory<'a> {
+    dispatch: &'a Dispatch,
+    limit_mib: u32,
+}
+
+impl GuestMemory<'_> {
+    fn cost(&self, key: &str) -> u32 {
+        // Match the grant checked by turn(). A granted turn can observe
+        // different work by the time it claims, so reserve for its whole life.
+        let tenant = key.split('/').nth(1).unwrap_or_default();
+        self.dispatch
+            .select(key)
+            .and_then(|tools| tools.guest)
+            .filter(|config| config.tenants.contains(tenant))
+            .map_or(0, guest::Config::memory_mib)
+    }
 }
 
 struct Tenant {
@@ -10,14 +36,89 @@ struct Tenant {
     objects: VecDeque<String>,
 }
 
-impl Schedule {
-    // Preserve the position of every still-ready tenant and object. Sorting
-    // breaks ties only on first sight, so arrivals cannot jump the queue.
+impl<'a> Schedule<'a> {
+    pub fn load(dispatch: &'a Dispatch) -> Result<Self> {
+        Self::configured(
+            dispatch,
+            env::var_os("REGIONAL_GUEST_MEMORY_MIB").as_deref(),
+        )
+    }
+
+    fn configured(dispatch: &'a Dispatch, value: Option<&OsStr>) -> Result<Self> {
+        let Some(value) = value else {
+            return Ok(Self::default());
+        };
+        let limit_mib = value
+            .to_str()
+            .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|n| *n > 0)
+            .ok_or("REGIONAL_GUEST_MEMORY_MIB must be an integer from 1 to 4294967295")?;
+        let largest = match dispatch {
+            Dispatch::Unrouted(config) => config.as_deref(),
+            Dispatch::Routed { pools, .. } => {
+                pools.values().flatten().max_by_key(|c| c.memory_mib())
+            }
+        };
+        if let Some(config) = largest.filter(|config| config.memory_mib() > limit_mib) {
+            return Err(format!(
+                "REGIONAL_GUEST_MEMORY_MIB={limit_mib} cannot fit the {} guest, which requires at least {} MiB",
+                config.profile(), config.memory_mib()
+            ));
+        }
+        Ok(Self {
+            memory: Some(GuestMemory {
+                dispatch,
+                limit_mib,
+            }),
+            ..Self::default()
+        })
+    }
+
+    pub fn available_mib<T>(&self, active: &HashMap<String, (String, T)>) -> Option<u32> {
+        // Derive reservations from live turns, even when a key has vanished
+        // from discovery. Reaping the turn releases both resources together.
+        let memory = self.memory?;
+        Some(active.values().fold(memory.limit_mib, |free, (key, _)| {
+            free.saturating_sub(memory.cost(key))
+        }))
+    }
+
+    pub fn dispatch<T>(
+        &mut self,
+        keys: Vec<String>,
+        parallel: usize,
+        active: &HashMap<String, (String, T)>,
+    ) -> Vec<String> {
+        let memory = self.memory;
+        self.admit(
+            keys,
+            parallel.saturating_sub(active.len()),
+            |tenant| active.contains_key(tenant),
+            self.available_mib(active).unwrap_or(0),
+            |key| memory.map_or(0, |m| m.cost(key)),
+        )
+    }
+
+    #[cfg(test)]
     pub fn batch(
         &mut self,
         keys: Vec<String>,
         limit: usize,
         busy: impl Fn(&str) -> bool,
+    ) -> Vec<String> {
+        self.admit(keys, limit, busy, 0, |_| 0)
+    }
+
+    // Preserve the position of every still-ready tenant and object. Sorting
+    // breaks ties only on first sight, so arrivals cannot jump the queue.
+    fn admit(
+        &mut self,
+        keys: Vec<String>,
+        limit: usize,
+        busy: impl Fn(&str) -> bool,
+        mut available: u32,
+        cost: impl Fn(&str) -> u32,
     ) -> Vec<String> {
         let mut ready = BTreeMap::<String, BTreeSet<String>>::new();
         for key in keys {
@@ -58,6 +159,15 @@ impl Schedule {
                 waiting.push_back(tenant);
                 continue;
             }
+            let required = cost(tenant.objects.front().unwrap());
+            if required > available {
+                // Preserve this tenant's place and drain memory for it. A stream
+                // of smaller guests must not starve it. Host work may still fit.
+                available = 0;
+                waiting.push_back(tenant);
+                continue;
+            }
+            available -= required;
             let key = tenant.objects.pop_front().unwrap();
             tenant.objects.push_back(key.clone());
             batch.push(key);
@@ -75,6 +185,110 @@ impl Schedule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn guest_dispatch() -> Dispatch {
+        let config = serde_json::from_value(serde_json::json!({
+            "tenants": ["a", "b", "c", "d"],
+            "embedded_v8": "/guest",
+            "bun_toolchain": "/bun"
+        }))
+        .unwrap();
+        Dispatch::Unrouted(Some(Box::new(config)))
+    }
+
+    #[test]
+    fn rejects_invalid_or_unusable_limits_before_admission() {
+        let dispatch = guest_dispatch();
+        for value in ["", "0", "000", "-1", "1.2", " 4096", "+4096", "4294967296"] {
+            let result = Schedule::configured(&dispatch, Some(OsStr::new(value)));
+            assert!(matches!(result, Err(msg) if msg.contains("REGIONAL_GUEST_MEMORY_MIB")));
+        }
+        let too_small = Schedule::configured(&dispatch, Some(OsStr::new("191")));
+        assert!(matches!(too_small, Err(msg) if msg.contains("bun") && msg.contains("192 MiB")));
+        assert!(Schedule::configured(&dispatch, Some(OsStr::new("192"))).is_ok());
+    }
+
+    #[test]
+    fn counts_live_and_new_grants_and_releases_on_reap() {
+        let dispatch = guest_dispatch();
+        let mut schedule = Schedule::configured(&dispatch, Some(OsStr::new("384"))).unwrap();
+        let mut active = HashMap::from([
+            ("a".into(), ("agent/a/claimed".into(), ())),
+            ("host".into(), ("agent/host/model".into(), ())),
+        ]);
+        let keys = || {
+            [
+                "agent/b/one",
+                "agent/c/two",
+                "agent/d/three",
+                "agent/x/no-grant",
+            ]
+            .map(String::from)
+            .to_vec()
+        };
+        assert_eq!(schedule.available_mib(&active), Some(192));
+        // The claimed object is absent from discovery but still reserves 192.
+        // Neither the active host task nor the ungranted tenant uses guest RAM.
+        assert_eq!(
+            schedule.dispatch(keys(), 5, &active),
+            ["agent/b/one", "agent/x/no-grant"]
+        );
+        active.insert("b".into(), ("agent/b/one".into(), ()));
+        assert_eq!(schedule.available_mib(&active), Some(0));
+        assert_eq!(schedule.dispatch(keys(), 4, &active), ["agent/x/no-grant"]);
+        assert!(schedule.dispatch(keys(), 3, &active).is_empty());
+        active.clear();
+        assert_eq!(schedule.available_mib(&active), Some(384));
+        assert_eq!(
+            schedule.dispatch(keys(), 5, &active),
+            ["agent/c/two", "agent/d/three", "agent/x/no-grant"]
+        );
+        let mut unlimited = Schedule::configured(&dispatch, None).unwrap();
+        assert_eq!(unlimited.available_mib(&active), None);
+        assert_eq!(unlimited.dispatch(keys(), 4, &active).len(), 4);
+        let host = Dispatch::Unrouted(None);
+        let mut host_only = Schedule::configured(&host, Some(OsStr::new("1"))).unwrap();
+        assert_eq!(host_only.dispatch(keys(), 2, &active).len(), 2);
+    }
+
+    #[test]
+    fn small_guests_cannot_starve_a_large_waiter_and_host_work_continues() {
+        let mut schedule = Schedule::default();
+        let cost = |key: &str| match key {
+            "agent/b/browser" => 512,
+            "agent/z/model" => 0,
+            _ => 64,
+        };
+        let mut keys = [
+            "agent/a/shell",
+            "agent/b/browser",
+            "agent/b/shell",
+            "agent/z/model",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(
+            schedule.admit(keys.clone(), 4, |_| false, 512, cost),
+            ["agent/a/shell", "agent/z/model"]
+        );
+        for i in 0..8 {
+            keys.push(format!("agent/a{i}/shell"));
+            assert_eq!(
+                schedule.admit(keys.clone(), 4, |t| t == "a", 448, cost),
+                ["agent/z/model"]
+            );
+        }
+        assert_eq!(
+            schedule.admit(keys.clone(), 4, |_| false, 512, cost),
+            ["agent/b/browser", "agent/z/model"]
+        );
+        // Smaller guests now have a turn, and the second object for b is
+        // still behind tenants that have been waiting longer.
+        assert_eq!(
+            schedule.admit(keys, 2, |_| false, 512, cost),
+            ["agent/a/shell", "agent/a0/shell"]
+        );
+    }
 
     #[test]
     fn later_arrivals_cannot_overtake_waiting_tenants_or_objects() {

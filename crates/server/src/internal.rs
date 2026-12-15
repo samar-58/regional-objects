@@ -2,8 +2,15 @@
 use super::*;
 
 pub(super) fn routes(app: &Arc<App>) -> Router<Arc<App>> {
+    let mut health = Router::new();
+    if app.worker_digest.is_some() || app.health.digest.is_some() {
+        health = health
+            .route("/internal/v1/heartbeat", post(health::receive))
+            .route_layer(middleware::from_fn_with_state(app.clone(), admit_worker))
+            .layer(DefaultBodyLimit::max(256 * 1024));
+    }
     if app.worker_digest.is_none() {
-        return Router::new();
+        return health;
     }
     // The worker serializes compact JSON. Allow room for the envelope and ID
     // around a command at the runtime's atomic command limit.
@@ -18,14 +25,16 @@ pub(super) fn routes(app: &Arc<App>) -> Router<Arc<App>> {
         .route("/internal/v1/limits", get(limits))
         .route_layer(middleware::from_fn_with_state(app.clone(), admit_worker))
         .layer(DefaultBodyLimit::max(body_limit))
+        .merge(health)
 }
 
 async fn admit_worker(State(app): State<Arc<App>>, req: Request, next: Next) -> Api<Response> {
     let digest = bearer_digest(&app, &req)?;
-    if !app
-        .worker_digest
-        .is_some_and(|expected| bool::from(expected.ct_eq(&digest)))
-    {
+    // A local reporter must never acquire the owner's object RPC permissions.
+    let matches = |expected: [u8; 32]| bool::from(expected.ct_eq(&digest));
+    let reporter =
+        req.uri().path() == "/internal/v1/heartbeat" && app.health.digest.is_some_and(matches);
+    if !reporter && !app.worker_digest.is_some_and(matches) {
         return Err(ApiError::unauthorized());
     }
     dispatch(app, req, next, None).await
@@ -70,17 +79,41 @@ async fn send(
                 .duration_since(UNIX_EPOCH)
                 .map_err(|_| ApiError::internal("invalid owner clock"))?
                 .as_secs();
-            if body.command["now"]
-                .as_u64()
-                .is_none_or(|t| now.abs_diff(t) > 4)
+            let claimed_at = body.command["now"].as_u64();
+            let outside_margin = claimed_at.is_none_or(|t| now.abs_diff(t) > 4);
+            let check_deadline = regional_jobs::is_scratch(&name) && claimed_at != Some(now);
+            if (outside_margin || check_deadline)
                 && runtime
                     .receipt(&key, &body.event_id)
                     .map_err(ApiError::from_runtime)?
                     .is_none()
             {
-                return Err(ApiError::bad_request(
-                    "offline claim time outside owner clock tolerance",
-                ));
+                if outside_margin {
+                    return Err(ApiError::bad_request(
+                        "offline claim time outside owner clock tolerance",
+                    ));
+                }
+                // A skew inside the lease margin can still straddle a short
+                // queue deadline. Leave expiry to the owner in that case.
+                // Rewriting "now" would change the digest of an exact retry.
+                let view = runtime.inspect(&key).map_err(ApiError::from_runtime)?;
+                let deadline = view
+                    .as_ref()
+                    .and_then(|s| s["calls"].as_array())
+                    .and_then(|calls| {
+                        calls
+                            .iter()
+                            .find(|c| c["call_id"] == body.command["call_id"])
+                    })
+                    .and_then(|c| c["job"]["due"].as_u64());
+                if deadline.is_some_and(|due| (now >= due) != (claimed_at.unwrap() >= due)) {
+                    return Err(ApiError::new(
+                        StatusCode::CONFLICT,
+                        "deadline_skew",
+                        "worker clock crosses the owner queue deadline",
+                        true,
+                    ));
+                }
             }
         }
         let (fresh, receipt) = runtime
@@ -121,5 +154,5 @@ async fn ready_agents(
 }
 
 async fn limits(State(app): State<Arc<App>>) -> Json<Value> {
-    Json(json!({"max_command_bytes": app.runtime.limits().max_command_bytes}))
+    Json(json!({"max_command_bytes": app.runtime.limits().max_command_bytes,"heartbeat":true}))
 }

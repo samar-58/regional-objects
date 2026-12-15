@@ -1253,6 +1253,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "regional-jobs"
+version = "0.1.0"
+dependencies = [
+ "regional-profiles",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "regional-log"
 version = "0.1.0"
 dependencies = [
@@ -1317,6 +1327,7 @@ dependencies = [
  "axum",
  "futures-util",
  "png",
+ "regional-jobs",
  "regional-log",
  "regional-replica",
  "regional-runtime",
@@ -1372,6 +1383,7 @@ dependencies = [
  "libc",
  "regional-agent",
  "regional-github",
+ "regional-jobs",
  "regional-profiles",
  "regional-replica",
  "regional-runtime",

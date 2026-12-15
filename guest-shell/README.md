@@ -2,6 +2,8 @@
 
 An opt-in, offline shell for the agent worker. The default host uses one disposable Node process per invocation. The [experimental Rust/V8 host](../guests/embedded/README.md) embeds the same [runner](src/runner.mjs) and protocol. It boots an [unkernel](https://github.com/pithings/unkernel) Linux guest from the bundled kernel and initramfs, which provide busybox. Nothing is downloaded. The guest runs `sh -c <command>` in an in-memory `/work` holding the request's files. The runner prints the result and exits.
 
+The minimal BusyBox guest starts with only a root account. Before interpreting caller text, the runner creates an ephemeral UID and GID 1000 account, sets `no_new_privs`, switches to that user and uses `/tmp` for its home. Supervisor setup runs inside the disposable guest. Host isolation remains necessary.
+
 ## Invoke
 
 ```sh

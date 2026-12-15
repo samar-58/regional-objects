@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from stage import stage
-from start import VolumeMonitor, backup_legacy_pair, worker_plan
+from start import VolumeMonitor, backup_legacy_pair, local_heartbeat, worker_plan
 
 
 class RoutingTest(unittest.TestCase):
@@ -35,6 +35,17 @@ class RoutingTest(unittest.TestCase):
         bindings = {item["pool"]: Path(item["guest_config"]) for item in labels}
         self.assertEqual(len(bindings), len(labels))
         return bindings
+
+    def test_heartbeat_is_loopback_and_rotates_without_worker_access(self):
+        worker, server = {}, {}
+        local_heartbeat(worker, server, 9001)
+        token = worker["REGIONAL_HEARTBEAT_TOKEN"]
+        self.assertRegex(token, "^[a-f0-9]{64}$")
+        self.assertEqual(server, {"REGIONAL_HEARTBEAT_TOKEN": token})
+        self.assertEqual(worker["REGIONAL_HEARTBEAT_URL"], "http://127.0.0.1:9001")
+        self.assertNotIn("REGIONAL_WORKER_TOKEN", worker)
+        local_heartbeat(worker, server, 9001)
+        self.assertNotEqual(token, server["REGIONAL_HEARTBEAT_TOKEN"])
 
     def test_all_routed_profiles_share_one_worker_slot(self):
         pools, worker = worker_plan(1, [], self.root, self.images)

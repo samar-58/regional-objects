@@ -33,6 +33,12 @@ jobs:
           export REGIONAL_TEST_GUEST_BIN="$PWD/guests/embedded/target/release/regional-embedded-guest"
           npm test --prefix guest-shell
 
+      - name: Qualify jobs with the embedded guest and TypeScript client
+        run: |
+          cargo build --locked -p regional-worker -p regional-server -p regional-replica --features regional-worker/log,regional-server/log
+          python3 -B qualification/unkernel/jobs.py --bin-dir target/debug --backend sqlite --sdk
+          python3 -B qualification/unkernel/jobs.py --bin-dir target/debug --backend log --sdk
+
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -46,7 +52,7 @@ jobs:
           # Separate invocations prevent Cargo from unifying features across consumers.
           runtime=$(cargo tree --locked -p regional-runtime --edges normal --prefix none)
           worker=$(cargo tree --locked -p regional-worker --edges normal --prefix none --format '{p} {f}')
-          if grep -E '^(agent-driver|regional-(agent|approval|github|log|profiles|replica|sandbox|server|store|verification|worker|workspace)) ' <<< "$runtime"; then
+          if grep -E '^(agent-driver|regional-(agent|approval|github|jobs|log|profiles|replica|sandbox|server|store|verification|worker|workspace)) ' <<< "$runtime"; then
             echo "Unexpected application dependency in the default runtime"
             exit 1
           fi
@@ -65,6 +71,8 @@ jobs:
           python3 -B -m unittest discover -s ops/regional-backup
           python3 -B -m unittest discover -s ops/tenant-data
           python3 -B ops/test_workspace_snapshot.py
+          python3 -B -m unittest discover -s ops/portable
+          python3 -B ops/test_package_broker.py
           python3 -B ops/test_prepare_bun_cache.py
           python3 -B ops/test_prepare_chromium_profile.py
           python3 -B -m unittest qualification/unkernel/test_react_fixture.py
@@ -74,6 +82,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - run: node --test sdk/typescript/test/*.test.ts
       - name: Exercise an external MCP client against an offline guest
         run: |
           npm ci --ignore-scripts --prefix guest-shell

@@ -37,9 +37,13 @@ A lost or timed-out response may follow a committed write. Retry with the origin
 
 Configure [shared S3 artifact storage](../../docs/workspace-s3.md) or set `REGIONAL_WORKSPACE_DB` to the absolute path of the existing worker artifact database to enable `/v1/agent/{name}/workspace` for credentials with `external_tools` and the corresponding object grant. The [workspace API guide](../../docs/workspace-api.md) covers upgrade order, streaming imports, upload resume, range reads, pinned diffs, checkpoints, forks and publication receipts. To enable [native project verification](../../docs/project-verification.md), set `REGIONAL_VERIFIERS` to the list of dedicated scratch agents and optional verified Bun caches. The list defaults to empty.
 
+## Offline jobs
+
+[Provision a private job queue](../../docs/jobs.md) using `REGIONAL_JOB_QUEUES` and an empty workspace named `job.<queue>`. The public `/v1/jobs/{queue}` API accepts external-tool credentials with the physical queue grant. Each submission, inspection, cancellation and artifact read also checks the source workspace grant. The `job.` namespace remains unavailable through public agent, workspace and operator recovery routes, even after configuration changes. Job names and regular workspace names can coexist.
+
 ## Internal worker API
 
-Set `REGIONAL_WORKER_TOKEN` on the server to enable these routes. Use a distinct secret of at least 32 printable, non-space ASCII bytes and send it as `Authorization: Bearer <token>`. An unset token leaves the routes unregistered (404). The server rejects a token reused in `REGIONAL_CREDENTIALS`. Tenant and operator credentials receive 401 on worker routes. The worker credential receives 401 on tenant and operator routes.
+Set `REGIONAL_WORKER_TOKEN` on the server to enable these routes. Use a distinct secret of at least 32 printable, non-space ASCII bytes and send it as `Authorization: Bearer <token>`. An unset worker token leaves object RPCs unregistered (404). Setting a separate `REGIONAL_HEARTBEAT_TOKEN` enables just the [heartbeat endpoint](../worker/README.md#worker-health) for that credential. The server rejects a token reused in `REGIONAL_CREDENTIALS`. Tenant and operator credentials receive 401 on worker routes. The worker credential receives 401 on tenant and operator routes.
 
 The worker credential can operate on objects across tenants, independently of tenant object grants. Use the same literal object kinds, names, tenant identifiers and event ID grammar as tenant ingress.
 
@@ -50,7 +54,8 @@ The worker credential can operate on objects across tenants, independently of te
 | `POST /internal/v1/objects/{kind}/{tenant}/{name}/send` | Accepts `{"event_id":"id","command":{...}}`, including agent claims and effect results. Returns `{"fresh":true,"receipt":{...}}` for a fresh commit. An identical replay returns the stored receipt with `"fresh":false`. |
 | `GET /internal/v1/objects/{kind}/{tenant}/{name}` | The committed object inspection, or 404 for an unpublished object. |
 | `GET /internal/v1/ready-agents?now=<i64>` | A JSON array of ready agent keys at the supplied Unix time in seconds. |
-| `GET /internal/v1/limits` | A JSON object with the runtime's `max_command_bytes`. |
+| `GET /internal/v1/limits` | A JSON object with the runtime's `max_command_bytes` and `heartbeat` support flag. |
+| `POST /internal/v1/heartbeat` | Advisory worker observation. Returns HTTP 204. Permits the worker token or a dedicated reporting token. |
 
 Internal send preserves the event ID and uses the public send error mapping, including 409 `event_conflict`, 422 `rejected` with a receipt, and 503 `unconfirmed` with `retryable:true`. After a lost or unconfirmed response, resend the same event ID and command. Only a confirmed fresh claim authorizes dispatch. Internal requests share the daemon's global concurrency slots, drain behavior and 30-second request timeout. The send body limit is the runtime command limit plus 1 KiB for the JSON envelope.
 

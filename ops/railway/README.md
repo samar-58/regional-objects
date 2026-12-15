@@ -26,6 +26,8 @@ Run `ops/railway/deploy.sh` from the repository to upload only the committed sou
 
 Use `ops/railway/deploy.sh --prepare /unused/context` to create the same private Docker context from the current commit without contacting Railway. The parent directory must exist. Supply the same local image inputs described below. A successful run leaves the new directory in place for `docker build`. Protect the directory and its bundled toolchains.
 
+At boot the supervisor creates a fresh heartbeat credential for its local owner and worker. The worker sends [health reports](../../crates/worker/README.md#worker-health) to loopback. This credential cannot operate on objects. The personal launcher keeps generic job queues disabled and uses the existing verifier routes.
+
 The startup process prepares a private directory on the volume, drops root privileges, and runs [one worker across all pools](../../crates/worker/README.md#sharing-a-worker-across-guest-pools). The launcher sets `REGIONAL_WORKERS=1` to prevent concurrent guest launches on the 512 MB service. Shell and verification requests take turns. Queued work remains cancellable and consumes no guest lease. Allow for queue time in client deadlines. The Docker build forces the Linux seccomp filter before the guest reads any command. It does not require writable cgroups. Memory and CPU are shared at service level. There is no independent kernel memory budget per guest. Limit this setup to trusted personal testing.
 
 ## Native verification for Ferry

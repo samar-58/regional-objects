@@ -86,7 +86,8 @@ def relay(stack, owner, token, held, *, private_call=None, deny_call=None, timin
                 return
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             case = routes.get(self.path)
-            command = json.loads(body)["command"] if body else {}
+            # Worker heartbeats share the channel but have no command envelope.
+            command = json.loads(body)["command"] if body and self.path.endswith("/send") else {}
             op = command.get("op")
             targeted = command.get("call_id") == "line:2"
             if observe:

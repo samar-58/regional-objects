@@ -8,6 +8,10 @@ use regional_workspace::ArtifactCache;
 pub(crate) struct Verifiers(HashMap<String, Target>);
 
 impl Verifiers {
+    pub(super) fn contains(&self, key: &str) -> bool {
+        self.0.contains_key(key)
+    }
+
     pub(crate) fn parse(json: &str) -> io::Result<Self> {
         let targets: Vec<Target> = serde_json::from_str(json)
             .map_err(|_| io::Error::other("invalid REGIONAL_VERIFIERS JSON"))?;
@@ -79,6 +83,9 @@ pub(super) fn capabilities(
     let (target, mut tree) = pinned_input(app, artifacts, dest, source, q)?;
     let mut details = target.capabilities(&mut tree).map_err(policy_error)?;
     details["head"] = json!(q.head);
+    let profile = details["profile"].as_str().unwrap_or("busybox");
+    let health = app.health.status(dest, profile);
+    details["worker_available"] = health["worker_available"].clone();
     Ok(result(details))
 }
 

@@ -1,0 +1,14 @@
+{
+  "name": "@regional-objects/sdk",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Dependency-free TypeScript client for the Regional Objects owner HTTP API",
+  "type": "module",
+  "exports": "./src/index.ts",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc -p tsconfig.json",
+    "smoke": "node examples/smoke.ts"
+  }
+}

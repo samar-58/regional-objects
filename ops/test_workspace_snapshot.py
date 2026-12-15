@@ -66,8 +66,9 @@ class SnapshotTest(unittest.TestCase):
                 return roots(self.db)
 
             self.assertEqual(inspect(10)[A][1], set("abcde"))
+            self.assertEqual(inspect(11)[A][1], set("abcde"))
             with self.assertRaises(ValueError):
-                inspect(11)
+                inspect(12)
             state["runs"].append({"status": "active"})
             with self.assertRaises(ValueError):
                 inspect(10)

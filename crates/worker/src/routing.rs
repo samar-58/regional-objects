@@ -86,6 +86,47 @@ impl Dispatch {
         Ok(Self::Routed { routes, pools })
     }
 
+    /// Mirror selection, including exact routes to a *different* worker.
+    /// Only advertise a tree guest with both workspace storage and a grant.
+    pub fn advertised(&self) -> serde_json::Value {
+        use serde_json::{json, Value};
+        let mut result = serde_json::Map::new();
+        let image = |config: &guest::Config| {
+            json!({"profile":config.profile(),"image_digest":config.image_digest(),
+                "memory_mib":config.memory_mib()})
+        };
+        match self {
+            Self::Unrouted(Some(config)) if config.artifacts().is_ok() => {
+                for tenant in &config.tenants {
+                    result.insert(tenant.clone(), image(config));
+                }
+            }
+            Self::Unrouted(_) => {}
+            Self::Routed { routes, pools } => {
+                for (key, pool) in &routes.selected {
+                    let tenant = key.split('/').nth(1).unwrap_or(key);
+                    let granted = |pool: &str| {
+                        pools.get(pool)?.as_ref().filter(|config| {
+                            config.tenants.contains(tenant) && config.artifacts().is_ok()
+                        })
+                    };
+                    if let Some(config) = granted(pool) {
+                        result.insert(key.clone(), image(config));
+                    } else if key != tenant
+                        && routes
+                            .selected
+                            .get(tenant)
+                            .and_then(|p| granted(p))
+                            .is_some()
+                    {
+                        result.insert(key.clone(), Value::Null);
+                    }
+                }
+            }
+        }
+        Value::Object(result)
+    }
+
     pub fn select(&self, key: &str) -> Option<NativeTools<'_>> {
         let guest = match self {
             Self::Unrouted(config) => config.as_deref(),
@@ -127,7 +168,7 @@ impl Routes {
                 return Err("invalid or conflicting worker pool profile".into());
             }
             let key = if let Some(name) = &route.agent {
-                if !valid_tenant(name) {
+                if !valid_tenant(name) && !regional_jobs::is_scratch(name) {
                     return Err("invalid agent route".into());
                 }
                 format!("agent/{}/{name}", route.tenant)
@@ -187,6 +228,41 @@ mod tests {
         assert!(local.select("agent/a/demo").unwrap().assigned);
         assert!(local.select("agent/a/web").is_none());
         assert!(local.select("agent/b/demo").is_none());
+    }
+
+    #[test]
+    fn heartbeat_routes_preserve_exclusions_and_enforce_guest_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = dir.path().join("runner");
+        std::fs::write(&runner, "test").unwrap();
+        let config = dir.path().join("config.json");
+        let db = dir.path().join("workspace.sqlite");
+        let cfg = serde_json::json!({"embedded_v8":runner,"tenants":["a"],"workspace_db":db});
+        std::fs::write(&config, cfg.to_string()).unwrap();
+        let guest = guest::Config::from_file(&config, None).unwrap();
+        let image = serde_json::json!({"profile":"busybox","image_digest":guest.image_digest(),"memory_mib":64});
+        let rules = RULES.replace("python", "busybox").replace("bun", "busybox");
+        let local = |pool: &str| Dispatch::Routed {
+            routes: Routes::parse(rules.as_bytes()).unwrap(),
+            pools: HashMap::from([(pool.to_owned(), Some(guest.clone()))]),
+        };
+        assert_eq!(
+            local("west").advertised(),
+            serde_json::json!({
+                "a":image,"agent/a/web":null
+            })
+        );
+        assert_eq!(
+            local("east").advertised(),
+            serde_json::json!({
+                "agent/a/web":image
+            })
+        );
+        assert_eq!(
+            Dispatch::Unrouted(Some(Box::new(guest))).advertised(),
+            serde_json::json!({"a":image})
+        );
+        assert_eq!(Dispatch::Unrouted(None).advertised(), serde_json::json!({}));
     }
 
     #[test]

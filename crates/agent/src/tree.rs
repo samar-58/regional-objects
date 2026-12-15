@@ -186,7 +186,7 @@ impl State {
             return Ok(json!({"accepted":false}));
         }
         let versions = self.versions.get_or_insert_with(Versions::default);
-        self.format_floor = VERSIONS_STORAGE_VERSION;
+        self.format_floor = self.format_floor.max(VERSIONS_STORAGE_VERSION);
         let mut summary = None;
         let digest = match action {
             Action::Write {

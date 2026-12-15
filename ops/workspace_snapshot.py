@@ -29,7 +29,7 @@ def scan_heads(owner):
             meta = obj.execute("SELECT format,key,revision FROM rt_meta WHERE id=1").fetchone()
             check(meta == (1, key, rev), f"wrong snapshot metadata for {key}")
             row = obj.execute("SELECT version,body FROM regional_agent WHERE id=1").fetchone()
-            check(row and 1 <= row[0] <= 10, f"unsupported object version for {key}")
+            check(row and 1 <= row[0] <= 11, f"unsupported object version for {key}")
             version, raw = row
             state = json.loads(raw)
             if any(r["status"] == "active" for r in state["runs"]):
@@ -38,7 +38,7 @@ def scan_heads(owner):
                 check(not state.get("workspace"), "invalid inline workspace")
                 continue
             pins = {state["workspace"]["digest"]}
-            if version == 10:
+            if version >= 10:
                 history = state["versions"]
                 pins.update(history["recent"])
                 for record in [history, *history["checkpoints"].values()]:
@@ -110,13 +110,17 @@ def mark(db, agents):
                 todo.extend(("file", part) for part in json.loads(body))
 
 
-def compact(db, agents):
+def check_artifact_copy(db, agents):
     db.execute("PRAGMA foreign_keys=ON")
     db.execute("PRAGMA trusted_schema=OFF")
     db.execute("PRAGMA journal_mode=DELETE")
     check(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "damaged artifact database")
     check(not db.execute("PRAGMA foreign_key_check").fetchone(), "invalid upload metadata")
     mark(db, agents)
+
+
+def compact(db, agents):
+    check_artifact_copy(db, agents)
     db.execute("DELETE FROM workspace_uploads WHERE expires<=unixepoch()")
     db.execute("DELETE FROM workspace_links WHERE (scope,digest) NOT IN (SELECT * FROM links)")
     removed = db.execute("DELETE FROM workspace_artifacts WHERE (scope,digest) NOT IN (SELECT * FROM live)").rowcount
@@ -147,7 +151,7 @@ def publish_directory(work, destination):
     sync_directory(destination.parent)
 
 
-def export_pair(authority, artifacts, destination):
+def export_pair(authority, artifacts, destination, *, compact_copy=True):
     # Only the copies undergo compaction. Hold both writer locks during capture.
     # Publish a new private directory after all reachability checks succeed.
     check(not destination.exists(), "destination already exists")
@@ -169,7 +173,13 @@ def export_pair(authority, artifacts, destination):
         # cannot distort the before/after comparison.
         captured = data.stat().st_size
         with closing(sqlite3.connect(data)) as db:
-            removed = compact(db, agents)
+            if compact_copy:
+                removed = compact(db, agents)
+            else:
+                # Keep page positions for incremental transfer. A VACUUM can
+                # rewrite every subsequent block after one changed file.
+                check_artifact_copy(db, agents)
+                removed = 0
         data.chmod(0o600)
         manifest = {"agents": len(agents), "removedArtifacts": removed, "sha256": {},
                     "authorityBytes": head.stat().st_size, "capturedArtifactBytes": captured,

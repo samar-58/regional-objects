@@ -4,6 +4,12 @@ Regional Objects runs named, durable Rust objects. Each object owns a SQLite dat
 
 Read the [illustrated architecture guide](docs/field-guide.html) for the project’s goals, request flows, recovery model, and a map of the codebase.
 
+## Run offline work from an application
+
+The [platform guide](docs/platform.md) explains how the storage authority, workers and verification adapters fit together. Use the [jobs API](docs/jobs.md) or [TypeScript SDK](sdk/typescript/README.md) to run a command in a private fork, cancel it, reconnect by ID and download the exact output. The [end-to-end drill](qualification/unkernel/jobs.md) runs entirely on loopback.
+
+Operators can [prepare reviewed dependency layers](docs/package-broker.md), [limit guest reservations](docs/worker-budget.md), [monitor worker availability](crates/worker/README.md#worker-health) and [rehearse incremental backup and recovery](docs/portable-storage.md).
+
 ## Try it locally
 
 Install stable Rust and Python 3. Run the scripted demo from the repository root:

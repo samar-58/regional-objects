@@ -76,6 +76,13 @@ impl State {
             .iter_mut()
             .filter(|c| c.run_id == self.runs[r].run_id)
         {
+            if call.status == Pending && call.job.is_some() {
+                jobs::disarm(
+                    tx,
+                    &call.call_id,
+                    call.offline.as_ref().map_or(0, |pin| pin.attempt),
+                )?;
+            }
             match call.status {
                 Pending | Awaiting => call.status = Cancelled,
                 Started if call.offline.is_some() => {
@@ -137,6 +144,7 @@ impl State {
         previous: u8,
         image: Option<String>,
         now: i64,
+        profile: Option<&str>,
     ) -> Result<Value, String> {
         let (r, c) = self.call(&id)?;
         let call = &self.calls[c];
@@ -150,6 +158,19 @@ impl State {
             || call.offline.as_ref().map_or(0, |p| p.attempt) != previous
         {
             return Ok(json!({"claimed":false}));
+        }
+        if let Some(job) = &call.job {
+            if now >= job.due {
+                return self.expire_job(tx, &id, previous);
+            }
+            if profile != Some(job.profile.as_str())
+                || job
+                    .image_digest
+                    .as_ref()
+                    .is_some_and(|pin| image.as_ref() != Some(pin))
+            {
+                return Ok(json!({"claimed":false}));
+            }
         }
         let base_digest = self
             .workspace
@@ -180,6 +201,9 @@ impl State {
         }
         if !(0..=alarms::MAX_TIME - LEASE_SECONDS).contains(&now) || previous >= MAX_ATTEMPTS {
             return Err("invalid offline attempt or time".into());
+        }
+        if call.job.is_some() {
+            jobs::disarm(tx, &id, previous)?;
         }
         let attempt = previous + 1;
         let expires_at = now + LEASE_SECONDS;
@@ -218,6 +242,10 @@ impl State {
             return Ok(json!({"expired":false}));
         }
         if attempt < MAX_ATTEMPTS {
+            let expired_at = call.offline.as_ref().unwrap().expires_at;
+            if let Some(job) = &mut self.calls[c].job {
+                job.arm(tx, id, attempt, expired_at)?;
+            }
             self.calls[c].status = Pending;
         } else {
             self.fail_recovery(tx, r, c, "Offline worker lost twice. No changes committed.")?;

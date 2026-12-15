@@ -5,6 +5,7 @@ mod effects;
 #[cfg(feature = "github")]
 mod github;
 mod guest;
+mod heartbeat;
 #[cfg(target_os = "linux")]
 mod linux;
 mod routing;
@@ -284,6 +285,7 @@ fn run() -> Result<()> {
     let pause = env::var_os("REGIONAL_PAUSE_FILE").map(PathBuf::from);
     let mode = Mode::load()?;
     let dispatch = routing::Dispatch::load()?;
+    let mut scheduler = schedule::Schedule::load(&dispatch)?;
     #[cfg(feature = "github")]
     let github = github::load()?;
     #[cfg(not(feature = "github"))]
@@ -291,26 +293,44 @@ fn run() -> Result<()> {
         return Err("REGIONAL_GITHUB_CONFIG requires the github feature".into());
     }
     let runtime = runtime_config.open(&db)?;
-    let mut scheduler = schedule::Schedule::default();
+    let mut reporter =
+        heartbeat::Reporter::start(runtime.heartbeat_target()?, &dispatch, parallel)?;
     thread::scope(|scope| -> Result<()> {
-        let mut active = HashMap::<String, thread::ScopedJoinHandle<'_, ()>>::new();
+        let mut active = HashMap::<String, (String, thread::ScopedJoinHandle<'_, ()>)>::new();
         while !stop.load(Ordering::Acquire) {
-            active.retain(|_, task| !task.is_finished());
-            if active.len() < parallel
-                && !pause
-                    .as_ref()
-                    .is_some_and(|p| p.try_exists().unwrap_or(true))
-            {
+            active.retain(|_, (_, task)| !task.is_finished());
+            let paused = pause
+                .as_ref()
+                .is_some_and(|p| p.try_exists().unwrap_or(true));
+            let sample = reporter.due();
+            if paused {
+                reporter.observe(
+                    true,
+                    active.values().map(|(key, _)| key),
+                    None,
+                    scheduler.available_mib(&active),
+                );
+            } else if active.len() < parallel || sample {
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_err(|e| e.to_string())?
                     .as_secs() as i64;
-                match runtime.ready_agents(now) {
+                let ready = if active.len() == parallel {
+                    runtime.observe_queue(now)
+                } else {
+                    runtime.ready_agents(now)
+                };
+                match ready {
                     Ok(mut keys) => {
                         keys.retain(|key| dispatch.select(key).is_some());
-                        for key in scheduler
-                            .batch(keys, parallel - active.len(), |t| active.contains_key(t))
-                        {
+                        let queue = reporter.queue(&keys);
+                        // A telemetry-only read must not alter scheduling order.
+                        let batch = if active.len() < parallel {
+                            scheduler.dispatch(keys, parallel, &active)
+                        } else {
+                            Vec::new()
+                        };
+                        for key in batch {
                             if stop.load(Ordering::Acquire) {
                                 break;
                             }
@@ -328,11 +348,22 @@ fn run() -> Result<()> {
                             let shutdown = stop.clone();
                             active.insert(
                                 tenant,
-                                scope.spawn(move || {
-                                    if let Err(e) = turn(runtime, &key, mode, tools, shutdown) {
-                                        eprintln!("worker turn {key}: {e}");
-                                    }
-                                }),
+                                (
+                                    key.clone(),
+                                    scope.spawn(move || {
+                                        if let Err(e) = turn(runtime, &key, mode, tools, shutdown) {
+                                            eprintln!("worker turn {key}: {e}");
+                                        }
+                                    }),
+                                ),
+                            );
+                        }
+                        if reporter.due() {
+                            reporter.observe(
+                                false,
+                                active.values().map(|(key, _)| key),
+                                queue,
+                                scheduler.available_mib(&active),
                             );
                         }
                     }

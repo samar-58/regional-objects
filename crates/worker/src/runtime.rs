@@ -1,4 +1,5 @@
 //! The effect worker needs only these operations on the object owner.
+use crate::heartbeat::Endpoint;
 use agent_driver::Result;
 use regional_runtime::{ObjectKey, Runtime};
 use reqwest::{
@@ -12,14 +13,21 @@ use std::{env, path::Path, sync::Arc, time::Duration};
 
 pub(crate) trait WorkerRuntime: Send + Sync {
     fn max_command_bytes(&self) -> usize;
+    fn heartbeat_target(&self) -> Result<Option<Endpoint>>;
     fn inspect(&self, key: &str) -> Result<Option<Value>>;
     fn send_fresh(&self, key: &str, event_id: &str, command: Value) -> Result<(bool, Value)>;
     fn ready_agents(&self, now: i64) -> Result<Vec<String>>;
+    fn observe_queue(&self, now: i64) -> Result<Vec<String>> {
+        self.ready_agents(now)
+    }
 }
 
 pub(crate) struct Local(pub Runtime);
 
 impl WorkerRuntime for Local {
+    fn heartbeat_target(&self) -> Result<Option<Endpoint>> {
+        Endpoint::local()
+    }
     fn max_command_bytes(&self) -> usize {
         self.0.limits().max_command_bytes
     }
@@ -42,6 +50,10 @@ impl WorkerRuntime for Local {
                 }
             }
         }
+        self.observe_queue(now)
+    }
+    fn observe_queue(&self, now: i64) -> Result<Vec<String>> {
+        // A telemetry-only read must not trigger alarms.
         self.0.ready_agents(now).map_err(|e| e.to_string())
     }
 }
@@ -56,6 +68,8 @@ pub(crate) struct Remote {
 #[derive(Deserialize)]
 struct Limits {
     max_command_bytes: usize,
+    #[serde(default)]
+    heartbeat: bool,
 }
 
 #[derive(Deserialize)]
@@ -152,6 +166,13 @@ impl Remote {
 }
 
 impl WorkerRuntime for Remote {
+    fn heartbeat_target(&self) -> Result<Option<Endpoint>> {
+        Ok(self.limits.heartbeat.then(|| Endpoint {
+            client: self.client.clone(),
+            url: format!("{}/heartbeat", self.base),
+            token: self.token.clone(),
+        }))
+    }
     fn max_command_bytes(&self) -> usize {
         self.limits.max_command_bytes
     }
@@ -260,6 +281,58 @@ mod tests {
     }
 
     #[test]
+    fn heartbeat_sender_negotiates_with_the_owner_and_reports_the_loaded_image() {
+        use crate::{guest, heartbeat::Reporter, routing::Dispatch};
+
+        let dir = tempfile::tempdir().unwrap();
+        let runner = dir.path().join("runner");
+        let config = dir.path().join("config.json");
+        let db = dir.path().join("workspace.sqlite");
+        std::fs::write(&runner, b"guest").unwrap();
+        let cfg = json!({"embedded_v8":runner,"tenants":["a"],"workspace_db":db});
+        std::fs::write(&config, cfg.to_string()).unwrap();
+        let guest = guest::Config::from_file(&config, None).unwrap();
+        let digest = guest.image_digest().to_string();
+        let dispatch = Dispatch::Unrouted(Some(Box::new(guest)));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fixture = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            assert!(read_request(&stream)
+                .0
+                .starts_with("GET /internal/v1/limits "));
+            reply(stream, r#"{"max_command_bytes":65536,"heartbeat":true}"#);
+            let (stream, _) = listener.accept().unwrap();
+            let (line, body) = read_request(&stream);
+            reply(stream, "{}");
+            assert!(line.starts_with("POST /internal/v1/heartbeat "));
+            tx.send(serde_json::from_slice::<Value>(&body).unwrap())
+                .unwrap();
+        });
+        let remote = Remote::connect(&url, "w".repeat(32)).unwrap();
+        let mut reporter =
+            Reporter::start(remote.heartbeat_target().unwrap(), &dispatch, 3).unwrap();
+        reporter.observe(
+            false,
+            std::iter::empty(),
+            Some(vec!["agent/a/build".into()]),
+            None,
+        );
+        let data = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        fixture.join().unwrap();
+        assert_eq!(
+            data["routes"],
+            json!({"a":{"profile":"busybox","image_digest":digest,"memory_mib":64}})
+        );
+        assert!(data["available_mib"].is_null());
+        assert_eq!(data["slots"], 3);
+        assert_eq!(data["queued"], json!(["agent/a/build"]));
+        assert_eq!(data["occupied"], 0);
+        assert!(!data.to_string().contains(dir.path().to_str().unwrap()));
+    }
+
+    #[test]
     fn lost_claim_reply_retries_the_identical_event_and_reports_replayed() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -293,9 +366,11 @@ mod tests {
                 r#"{"fresh":false,"receipt":{"reply":{"claimed":true}}}"#,
             );
         });
+        let remote = Remote::connect(&url, "w".repeat(32)).unwrap();
+        assert!(remote.heartbeat_target().unwrap().is_none(), "older owner");
         let mut object = Object {
             key: "agent/a/job".into(),
-            runtime: Arc::new(Remote::connect(&url, "w".repeat(32)).unwrap()),
+            runtime: Arc::new(remote),
         };
         assert!(matches!(
             object

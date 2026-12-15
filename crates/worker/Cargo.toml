@@ -5,6 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+regional-jobs = { path = "../jobs" }
 regional-profiles = { path = "../profiles" }
 regional-workspace = { path = "../workspace" }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }

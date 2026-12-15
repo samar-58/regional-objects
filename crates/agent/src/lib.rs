@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 pub mod handler;
+mod jobs;
 mod offline;
 mod tree;
 pub use tree::Root;
@@ -49,6 +50,13 @@ pub enum Command {
     Claim {
         call_id: String,
     },
+    SubmitJob {
+        job: jobs::Admission,
+    },
+    ExpireJob {
+        call_id: String,
+        previous_attempt: u8,
+    },
     VerifyWorkspace {
         base: Root,
         source: String,
@@ -74,6 +82,7 @@ pub enum Command {
         result: Value,
     },
     OfflineClaim {
+        profile: Option<String>,
         base: Option<Root>,
         call_id: String,
         previous_attempt: u8,
@@ -520,6 +529,8 @@ fn provider_id(value: &str) -> bool {
 #[derive(Serialize, Deserialize)]
 struct Call {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    job: Option<jobs::Grant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     offline: Option<offline::Attempt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     github_target: Option<String>,
@@ -580,6 +591,7 @@ impl State {
             self.format_floor = self.format_floor.max(GITHUB_STORAGE_VERSION);
         }
         self.calls.push(Call {
+            job: None,
             offline: None,
             call_id: format!("{id}:{ordinal}"),
             run_id: id.clone(),
@@ -611,6 +623,38 @@ impl State {
             .position(|c| c.call_id == id)
             .ok_or("unknown call")?;
         Ok((self.run(&self.calls[call].run_id)?, call))
+    }
+
+    // Install the fork and its only command in one turn. An existing run ID
+    // must never certify a different input, even after its receipt expires.
+    fn fork_command(
+        &mut self,
+        tx: &Transaction,
+        base: Root,
+        source: &str,
+        digest: String,
+        run_id: &str,
+        command: String,
+    ) -> Result<Value, String> {
+        if self.run(run_id).is_ok() || self.archived_run(tx, run_id)?.is_some() {
+            return Ok(json!({"accepted":false}));
+        }
+        let reply = self.publish_workspace(
+            base,
+            tree::Action::Fork {
+                source: source.into(),
+                digest,
+            },
+        )?;
+        if reply["accepted"] == true {
+            self.start(
+                tx,
+                run_id.into(),
+                String::new(),
+                Some(vec![Tool::Exec { command }]),
+            )?;
+        }
+        Ok(reply)
     }
 
     fn start(
@@ -982,6 +1026,11 @@ impl State {
                 previous_attempt,
             } => self.cancel_pending(tx, &call_id, previous_attempt),
             Command::Claim { call_id } => self.claim(call_id),
+            Command::SubmitJob { job } => self.submit_job(tx, job),
+            Command::ExpireJob {
+                call_id,
+                previous_attempt,
+            } => self.expire_job(tx, &call_id, previous_attempt),
             Command::VerifyWorkspace {
                 base,
                 source,
@@ -991,26 +1040,9 @@ impl State {
                 command,
                 evidence,
             } => {
-                // Fork and enqueue in one owner turn. A prior run (even with the
-                // same command) can never certify another source revision.
-                if self.run(&run_id).is_ok() || self.archived_run(tx, &run_id)?.is_some() {
-                    return Ok(json!({"accepted":false}));
-                }
                 tree::check_digest(&head)?;
-                let mut reply = self.publish_workspace(
-                    base,
-                    tree::Action::Fork {
-                        source: source.clone(),
-                        digest,
-                    },
-                )?;
+                let mut reply = self.fork_command(tx, base, &source, digest, &run_id, command)?;
                 if reply["accepted"] == true {
-                    self.start(
-                        tx,
-                        run_id.clone(),
-                        String::new(),
-                        Some(vec![Tool::Exec { command }]),
-                    )?;
                     reply["verification"] = json!({"run_id":run_id,"source":source,"head":head});
                     if let Some(input) = evidence {
                         tree::check_digest(&input.head)?;
@@ -1038,6 +1070,7 @@ impl State {
                 result,
             } => self.finish_tree(tx, &call_id, base, attempt, digest, result),
             Command::OfflineClaim {
+                profile,
                 base,
                 call_id,
                 previous_attempt,
@@ -1047,7 +1080,14 @@ impl State {
                 if base != self.workspace {
                     return Ok(json!({"claimed":false}));
                 }
-                self.claim_offline(tx, call_id, previous_attempt, image_digest, now)
+                self.claim_offline(
+                    tx,
+                    call_id,
+                    previous_attempt,
+                    image_digest,
+                    now,
+                    profile.as_deref(),
+                )
             }
             Command::OfflineExpire { call_id, attempt } => {
                 self.expire_offline(tx, &call_id, attempt)
@@ -1315,6 +1355,8 @@ const WORKSPACE_TOOLS_STORAGE_VERSION: i64 = 7;
 const OFFLINE_STORAGE_VERSION: i64 = 8;
 const TREE_STORAGE_VERSION: i64 = 9;
 const VERSIONS_STORAGE_VERSION: i64 = 10;
+// Older owners cannot enforce typed claims or job deadlines.
+const JOB_STORAGE_VERSION: i64 = 11;
 const INSPECT_VERSION: i64 = 1;
 
 fn load(tx: &Transaction) -> Result<State, String> {
@@ -1341,13 +1383,15 @@ fn load(tx: &Transaction) -> Result<State, String> {
             | WORKSPACE_TOOLS_STORAGE_VERSION
             | OFFLINE_STORAGE_VERSION
             | TREE_STORAGE_VERSION
-            | VERSIONS_STORAGE_VERSION),
+            | VERSIONS_STORAGE_VERSION
+            | JOB_STORAGE_VERSION),
             body,
         )) => {
             let mut state: State = serde_json::from_str(&body).map_err(error)?;
             if (version >= TREE_STORAGE_VERSION) != state.workspace.is_some()
-                || (version == VERSIONS_STORAGE_VERSION) != state.versions.is_some()
+                || (version >= VERSIONS_STORAGE_VERSION) != state.versions.is_some()
                 || state.workspace.is_some() && !state.files.is_empty()
+                || version < JOB_STORAGE_VERSION && state.calls.iter().any(|c| c.job.is_some())
             {
                 return Err("invalid workspace format".into());
             }

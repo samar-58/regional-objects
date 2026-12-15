@@ -4,11 +4,18 @@ import { LimitedFs } from "./limited-fs.mjs";
 
 const GUEST_ROOT = "/work";
 const GUEST_ENV = Object.freeze({
-  HOME: "/root",
+  HOME: "/tmp",
   PATH: "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
   TERM: "dumb",
   LANG: "C.UTF-8",
 });
+// The minimal initrd ships with only root. Add the workspace owner in the
+// disposable guest and drop privileges before interpreting any caller text.
+// The command stays a positional argument across both shells.
+const BUSYBOX_EXEC = `exec 2>&1 </dev/null
+echo 'user:x:1000:1000:user:/tmp:/bin/sh' >> /etc/passwd || exit 125
+echo 'user:x:1000:' >> /etc/group || exit 125
+exec setpriv --no-new-privs su -s /bin/sh user -c 'eval "$1"' sh "$1"`;
 const DEFAULTS = { timeoutMs: 20_000, memoryMiB: 64, jit: true };
 /** Captured stdout+stderr beyond this kills the command and fails the run. */
 const MAX_CAPTURE_BYTES = 1024 * 1024;
@@ -92,7 +99,7 @@ export async function run(opts, request, log, mounted = null, toolchain = null) 
     const start = toolchain && performance.now();
     // `exec 2>&1` interleaves stderr into stdout in order; the command is passed as $1 so
     // its text reaches the shell unchanged.
-    res = await vm.exec("sh", ["-c", 'exec 2>&1 </dev/null; eval "$1"', "sh", request.command], {
+    res = await vm.exec("sh", ["-c", toolchain ? 'exec 2>&1 </dev/null; eval "$1"' : BUSYBOX_EXEC, "sh", request.command], {
       cwd: GUEST_ROOT,
       user: toolchain ? "user" : undefined,
       env: toolchain ? { ...GUEST_ENV, HOME: "/home/user", PATH: "/opt/tool/bin:/usr/bin:/bin" } : GUEST_ENV,

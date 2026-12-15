@@ -2709,3 +2709,4 @@ async fn verification_preview_requires_a_successful_pinned_build_and_complete_ev
     assert_eq!(stale["source_current"], false);
     assert_eq!(stale["ok"], false);
 }
+mod jobs;

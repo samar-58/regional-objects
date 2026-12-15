@@ -51,6 +51,17 @@ test("output text is truncated to 4096 bytes", async () => {
   assert.equal(r.result.text, "é".repeat(2048));
 });
 
+test("BusyBox drops guest privileges before evaluating caller text", async () => {
+  const r = await invoke({
+    command: `id -u; id -g; test ! -w /etc/passwd && echo protected; grep NoNewPrivs /proc/self/status; printf '%s' "a 'quote' and $HOME" > result`,
+    files: {},
+  });
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.result.exit_code, 0, r.result.text);
+  assert.match(r.result.text, /^1000\n1000\nprotected\nNoNewPrivs:\s+1\n$/);
+  assert.equal(r.result.files.result, "a 'quote' and /tmp");
+});
+
 test("the guest is offline and sees no host environment, commands or files", async () => {
   const r = await invoke(
     {

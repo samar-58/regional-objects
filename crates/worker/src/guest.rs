@@ -88,6 +88,12 @@ impl Config {
         }
     }
 
+    pub fn memory_mib(&self) -> u32 {
+        // Inline and BusyBox use the default in guest-shell/src/runner.mjs.
+        self.toolchain()
+            .map_or(64, |tool| tool.deployment.memory_mib)
+    }
+
     fn toolchain(&self) -> Option<&Installed> {
         match &self.engine {
             Engine::Embedded { selection, .. } => selection.0.as_deref(),
@@ -703,6 +709,10 @@ impl WorkspaceShell for Shell {
 
     fn image_digest(&self) -> &str {
         self.config.image_digest()
+    }
+
+    fn execution_profile(&self) -> Option<&str> {
+        Some(self.config.profile())
     }
 
     fn execute(

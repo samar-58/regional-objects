@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import signal
 import sqlite3
 import subprocess
@@ -132,6 +133,13 @@ def backup_legacy_pair(authority, artifacts):
     print("Verified pre-upgrade authority and artifact backups", flush=True)
 
 
+def local_heartbeat(worker, server, port):
+    # Only these two children receive this per-boot credential. No worker API
+    # token is needed for a worker accessing the local authority directly.
+    worker["REGIONAL_HEARTBEAT_TOKEN"] = server["REGIONAL_HEARTBEAT_TOKEN"] = secrets.token_hex(32)
+    worker["REGIONAL_HEARTBEAT_URL"] = f"http://127.0.0.1:{port}"
+
+
 def prepare(monitor):
     os.umask(0o077)
     port = int(os.environ.get("PORT", "8080"))
@@ -176,6 +184,7 @@ def prepare(monitor):
                   REGIONAL_VERIFIERS=json.dumps(targets),
                   REGIONAL_CREDENTIALS=json.dumps([dict(tenant=TENANT, token=token, external_tools=True)]),
                   REGIONAL_OBJECT_GRANTS=json.dumps([dict(tenant=TENANT, objects=grants)]))
+    local_heartbeat(worker, server, port)
     return worker, server
 
 

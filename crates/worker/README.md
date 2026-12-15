@@ -17,6 +17,22 @@ REGIONAL_RUNTIME_URL=http://127.0.0.1:8080 REGIONAL_MODEL=scripted \
 
 Set both `REGIONAL_RUNTIME_URL` and `REGIONAL_WORKER_TOKEN` for remote mode, or leave both unset for local mode. Supplying only one fails startup. Remote mode fetches the owner's command limit at startup and sends discovery, inspection and all turns to the owner, including enabled recovery subcommands. The worker opens no database, cache or replica connections and needs no storage features or replica credentials. HTTP calls use a 3-second connection timeout and a 35-second total timeout per attempt. A send retries once on a transport failure, an unconfirmed publication, or a server request timeout, with the original event ID and command. A replayed claim never dispatches an effect.
 
+## Worker health
+
+A workspace worker reports its execution profiles, deployment fingerprints and scheduler occupancy every five seconds. Remote workers negotiate heartbeat support with the owner's existing authenticated limits endpoint. An older owner or worker can continue executing jobs without sending these observations.
+
+For a standalone worker that opens the database directly, health reporting is optional. Generate a separate random `REGIONAL_HEARTBEAT_TOKEN` (32–256 printable ASCII characters without spaces) and supply it to both processes. Set `REGIONAL_HEARTBEAT_URL=http://127.0.0.1:8080` on the worker, using the local owner port. The local client disables proxies and redirects. The dedicated token only authorizes `POST /internal/v1/heartbeat`. It cannot list objects, read files or issue commands. Omit both settings to keep standalone operation independent of HTTP.
+
+The owner matches the requested object and profile against the worker's grants and routing policy. An exact assignment to a different pool takes precedence over a tenant default. Only workers with a mounted workspace store advertise a guest. The status is advisory. Scheduling and execution still require an authorized, fenced claim.
+
+- `unknown` means no matching worker has reported since the owner started. `worker_available` is null.
+- `unavailable` means all workers observed for this destination and profile are paused, last reported at least 15 seconds ago, or lack the pinned image. `worker_available` is false.
+- `busy` means matching workers are alive but have no free slot, are occupied for this tenant, or lack sufficient remaining guest memory. `available` means at least one worker has a free slot for this tenant and can fit the guest within its configured memory budget. Both set `worker_available` to true. Admission remains subject to scheduling and changes since the sample.
+
+`slots` counts shared capacity across matching live processes. Do not add slot counts across profiles. `running` counts active turns for this destination alone. `queued` is 1 when a sample showed this destination ready and no worker reported it running, 0 otherwise, or null if queue data is unavailable. The queue sample is omitted above 512 ready keys. `image_digest` is null unless all matching live workers agree. These samples cannot certify a particular execution.
+
+The owner keeps up to 128 process identities in memory and evicts expired records when full. After eviction or an owner restart, a route returns to `unknown` until the next report. A worker with more than 512 advertised routes logs a warning and omits telemetry. A heartbeat failure leaves the work queue intact.
+
 ## Shared queue routing
 
 For mixed deployments, give **every worker on the queue** the same deployment-owned JSON file. Set `REGIONAL_WORKER_ROUTES` to its path and `REGIONAL_WORKER_POOL` to this worker's pool. For example, the following policy sends `agent/acme/web` to Bun, other Acme agents to Python and Demo agents to BusyBox.

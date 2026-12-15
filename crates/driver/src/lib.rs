@@ -129,6 +129,11 @@ pub struct TreeResult {
 }
 
 pub trait WorkspaceShell {
+    /// Only runners that identify their deployed profile can claim a typed job.
+    fn execution_profile(&self) -> Option<&str> {
+        None
+    }
+
     fn supports_tree(&self) -> bool {
         false
     }
@@ -329,6 +334,9 @@ impl<R: Runtime, M: Model> Driver<R, M> {
         let root = &state["workspace"];
         let mut request = json!({"op":"offline_claim",
             "call_id":id, "previous_attempt":previous,"image_digest":image,"now":now});
+        if let Some(job) = call.get("job") {
+            request["profile"] = job["profile"].clone();
+        }
         if !root.is_null() {
             request["base"] = root.clone();
         }
@@ -434,6 +442,21 @@ impl<R: Runtime, M: Model> Driver<R, M> {
             }
             // Check the pinned executor before applying this worker's budgets.
             // A different image is a placement miss, even with a zero budget.
+            if let Some(job) = c.get("job") {
+                let Some(Executor::Workspace(shell)) = &self.sandbox else {
+                    return false;
+                };
+                if tree_blocked
+                    || shell
+                        .execution_profile()
+                        .is_none_or(|p| job["profile"] != p)
+                    || job["image_digest"]
+                        .as_str()
+                        .is_some_and(|pin| pin != shell.image_digest())
+                {
+                    return false;
+                }
+            }
             let offline = c["offline"].is_object();
             if offline
                 && matches!(&self.sandbox, Some(Executor::Workspace(s))

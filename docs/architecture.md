@@ -1,5 +1,7 @@
 # Regional object runtime
 
+The [platform guide](platform.md) maps the deployed components to their contracts, local evidence and remaining qualification work.
+
 ## Implemented contract
 
 An installation serves one home region. The deployed key is `<kind>/<tenant>/<name>`. HTTP authentication supplies the tenant. Each accepted command executes one bounded SQLite transaction and returns its receipt after the authority publishes the new head. Retrying the same event ID returns its original receipt within the retention window of 4,096 events per object by default. Clients can resume reading history from a revision cursor.
