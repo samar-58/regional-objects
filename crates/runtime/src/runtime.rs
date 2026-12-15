@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::Transaction;
+use rusqlite::{Connection, Transaction};
 use serde_json::{json, Value};
 
 use crate::backend::{Backend, BackendError, Head, HeadCheck, SqliteAuthority};
@@ -387,6 +387,43 @@ struct Admit<'a>(&'a AtomicUsize);
 impl Drop for Admit<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+// Every inspection gets its own writable database. Handlers can make
+// temporary changes in their transaction without touching the owner's file.
+enum ReadCopy {
+    Memory(Connection),
+    File(Scratch),
+}
+
+impl ReadCopy {
+    // Cap the extra image per in-flight read. Larger snapshots keep the
+    // file-backed path, which can use a filesystem copy-on-write clone.
+    const MEMORY_LIMIT: usize = 2 * 1024 * 1024;
+
+    fn in_memory(reader: impl std::io::Read, len: usize) -> Result<Self> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.deserialize_read_exact(rusqlite::MAIN_DB, reader, len, false)?;
+        Ok(Self::Memory(conn))
+    }
+
+    fn from_file(worker: &Worker, path: &Path, len: u64) -> Result<Self> {
+        if (1..=Self::MEMORY_LIMIT as u64).contains(&len) {
+            return Self::in_memory(fs::File::open(path)?, len as usize);
+        }
+        let scratch = Scratch(worker.scratch_path());
+        fs::copy(path, &scratch.0)?;
+        Ok(Self::File(scratch))
+    }
+
+    fn from_bytes(worker: &Worker, bytes: &[u8]) -> Result<Self> {
+        if (1..=Self::MEMORY_LIMIT).contains(&bytes.len()) {
+            return Self::in_memory(bytes, bytes.len());
+        }
+        let scratch = Scratch(worker.scratch_path());
+        store::restore(&scratch.0, Some(bytes))?;
+        Ok(Self::File(scratch))
     }
 }
 
@@ -811,7 +848,6 @@ impl Runtime {
             return self.hot_read(hot, k, f);
         }
         let key = k.as_str();
-        let scratch = Scratch(self.worker.scratch_path());
         let slot = lock(&self.worker.slots).get(key).cloned();
         let mut verified = None;
         if let Some(slot) = &slot {
@@ -820,31 +856,36 @@ impl Runtime {
                 Ordering::Relaxed,
             );
             if let Ok(mut state) = slot.state.try_lock() {
-                if let Some(rev) = state.rev.filter(|&rev| rev > 0 && slot.path.is_file()) {
-                    match self.call(|b| b.load_changed(key, rev))? {
-                        HeadCheck::Unchanged => (),
+                let cached = state.rev.filter(|&rev| rev > 0).and_then(|rev| {
+                    let meta = slot.path.metadata().ok()?;
+                    meta.is_file().then_some((rev, meta.len()))
+                });
+                if let Some((rev, len)) = cached {
+                    // Capture a private view under the slot lock, then release
+                    // it before running application code.
+                    let copy = match self.call(|b| b.load_changed(key, rev))? {
+                        HeadCheck::Unchanged => ReadCopy::from_file(&self.worker, &slot.path, len)?,
                         HeadCheck::Changed(None) => {
                             restore_head(&mut state, &slot.path, None)?;
                             return Ok(None);
                         }
-                        HeadCheck::Changed(head) => {
-                            restore_head(&mut state, &slot.path, head)?;
+                        HeadCheck::Changed(Some(head)) => {
+                            let copy = ReadCopy::from_bytes(&self.worker, &head.1)?;
+                            restore_head(&mut state, &slot.path, Some(head))?;
+                            copy
                         }
-                    }
-                    // Release the slot before invoking application code. The reader's
-                    // private copy cannot block or mutate a later turn.
-                    fs::copy(&slot.path, &scratch.0)?;
-                    verified = state.rev.map(|revision| (revision, state.due));
+                    };
+                    verified = state.rev.map(|revision| (copy, revision, state.due));
                 }
             }
         }
-        let (rev, due) = match verified {
+        let (copy, rev, due) = match verified {
             Some(meta) => meta,
             None => {
                 let Some((rev, bytes, due)) = self.call(|b| b.load(key))? else {
                     return Ok(None);
                 };
-                store::restore(&scratch.0, Some(&bytes))?;
+                let copy = ReadCopy::from_bytes(&self.worker, &bytes)?;
                 // A read-only worker may never own a turn. Seed an idle slot on
                 // its first published read, without displacing a concurrent writer.
                 if let Ok(slot) = self.worker.slot(key, &self.limits) {
@@ -856,10 +897,13 @@ impl Runtime {
                         }
                     }
                 }
-                (rev, due)
+                (copy, rev, due)
             }
         };
-        let mut conn = store::open_local(&scratch.0)?;
+        let mut conn = match copy {
+            ReadCopy::Memory(conn) => conn,
+            ReadCopy::File(ref scratch) => store::open_local(&scratch.0)?,
+        };
         let tx = conn.transaction()?;
         store::check_published(&tx, key, rev)?;
         f(&tx, rev, due).map(Some)

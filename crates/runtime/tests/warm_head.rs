@@ -493,3 +493,140 @@ fn claim_owner_model_poll_checks_revision_and_sees_cross_owner_cancel() {
     );
     assert_eq!(after, ((0, POLLS), 1), "new head is warm again");
 }
+
+#[test]
+fn inspection_keeps_a_private_revision_while_a_turn_publishes() {
+    use regional_runtime::Handler;
+    use rusqlite::Transaction;
+    use serde_json::Value;
+    use std::sync::mpsc;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    struct PausedInspector {
+        started: mpsc::Sender<bool>,
+        resume: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl Handler for PausedInspector {
+        fn apply(&self, tx: &Transaction<'_>, cmd: &Value) -> Result<Value, String> {
+            common::Counter.apply(tx, cmd)
+        }
+
+        fn inspect(&self, tx: &Transaction<'_>) -> Result<Value, String> {
+            self.started
+                .send(tx.path().unwrap_or_default().is_empty())
+                .unwrap();
+            self.resume
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            // A temporary write must be possible, but never reach a later turn.
+            common::Counter.apply(tx, &json!({"add": 100}))
+        }
+    }
+
+    for blob in [0, 3 * 1024 * 1024] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("authority.sqlite");
+        let mut cfg = config();
+        let (started, ready) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        cfg.registry
+            .register(
+                "counter",
+                PausedInspector {
+                    started,
+                    resume: Mutex::new(wait),
+                },
+            )
+            .unwrap();
+        let rt = Runtime::open_worker(&path, cfg).unwrap();
+        rt.send(KEY, "first", json!({"add": 1, "blob": blob}))
+            .unwrap();
+        std::thread::scope(|scope| {
+            let inspection = scope.spawn(|| rt.inspect_evidence(KEY).unwrap().unwrap());
+            let in_memory = ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            rt.send(KEY, "second", json!({"add": 1})).unwrap();
+            resume.send(()).unwrap();
+            let head = inspection.join().unwrap();
+            assert_eq!(in_memory, blob == 0);
+            assert_eq!(head.revision, 1);
+            assert_eq!(head.receipt.unwrap()["event_id"], "first");
+            assert_eq!(head.state["n"], 101);
+        });
+        assert_eq!(
+            rt.send(KEY, "third", json!({"add": 1})).unwrap()["reply"]["n"],
+            3
+        );
+        let reader = Runtime::open_worker(&path, config()).unwrap();
+        assert_eq!(reader.inspect(KEY).unwrap().unwrap()["n"], 3);
+        assert_eq!(
+            reader.receipt(KEY, "third").unwrap().unwrap()["revision"],
+            3
+        );
+    }
+}
+
+/// Run with cargo test --release -p regional-runtime --features agent --test warm_head bench_snapshot_reads -- --ignored --nocapture
+#[test]
+#[ignore = "local SQLite latency benchmark"]
+fn bench_snapshot_reads() {
+    use std::time::Instant;
+
+    fn measure(label: &str, mut read: impl FnMut() -> serde_json::Value) {
+        let expected = read();
+        let mut samples = Vec::with_capacity(1000);
+        for _ in 0..1000 {
+            let start = Instant::now();
+            let value = read();
+            samples.push(start.elapsed().as_nanos());
+            assert_eq!(value, expected);
+        }
+        samples.sort_unstable();
+        eprintln!(
+            "{label}: p50 {:.2} us, p95 {:.2} us",
+            samples[499] as f64 / 1000.0,
+            samples[949] as f64 / 1000.0,
+        );
+    }
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("authority.sqlite");
+    let writer = Runtime::open_worker(&path, config()).unwrap();
+    let reader = Runtime::open_worker(&path, config()).unwrap();
+    for size in [0, 1024 * 1024] {
+        writer
+            .send(KEY, &format!("e{size}"), json!({"add": 1, "blob": size}))
+            .unwrap();
+        measure(&format!("inspect (blob={size})"), || {
+            reader.inspect(KEY).unwrap().unwrap()
+        });
+        measure(&format!("receipt (blob={size})"), || {
+            reader.receipt(KEY, "e0").unwrap().unwrap()
+        });
+    }
+    #[cfg(feature = "agent")]
+    {
+        let key = "agent/acme/poll";
+        writer
+            .send(
+                key,
+                "s1",
+                json!({"op":"start","run_id":"r","prompt":"review"}),
+            )
+            .unwrap();
+        writer
+            .send(key, "c1", json!({"op":"claim","call_id":"r:1"}))
+            .unwrap();
+        measure("agent poll", || reader.inspect(key).unwrap().unwrap());
+        writer
+            .send(key, "x1", json!({"op":"cancel","run_id":"r"}))
+            .unwrap();
+        assert_eq!(
+            reader.inspect(key).unwrap().unwrap()["runs"][0]["status"],
+            "cancelled"
+        );
+    }
+}

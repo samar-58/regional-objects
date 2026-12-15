@@ -23,7 +23,7 @@ regional-agent = { path = "../agent", optional = true }
 regional-store = { path = "../regional-store", optional = true }
 regional-log = { path = "../log", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled", "serialize"] }
 serde_json = "1"
 sha2 = "0.10"
 

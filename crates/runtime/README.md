@@ -127,8 +127,30 @@ Because of this encoding, `due_keys(-1)` returns exactly the objects awaiting a 
 - **Approval:** `Expire` is accepted only from its alarm; `send` refuses it. An `Approve` that commits before the alarm fires wins.
 - **Alarm delivery failures:** If the handler accepts an alarm but a runtime limit prevents committing its result, the alarm stays due and `tick_report` lists the failure. After correcting the limit or freeing capacity, the scheduler can deliver it on a later tick. An explicit handler rejection consumes the alarm and records a rejected receipt.
 - **Scans:** `tick` scans `due_keys` up to four times. The regional backend lists populated shards out of 4,096 possible shards. Each process verifies shard metadata on cold start and reuses wake hints when listing validators match the previous read. A changed or unverifiable shard needs another read.
-- **Reads:** Inspection, receipt, history, evidence and wake-state reads validate a cached revision against the authority. The worker copies the confirmed SQLite file for each read so the handler sees a stable view. Cold or busy slots can require a full download.
+- **Reads:** Inspection, receipt, history, evidence and wake-state reads validate a cached revision against the authority. On snapshot backends each read gets a private SQLite database. Images up to 2 MiB are copied into memory for the duration of the read. Larger images use a temporary file. Cold or busy slots can require a full download.
 - **Snapshots:** the whole object file is the snapshot, bounded by `max_state_bytes` (default 8 MiB). There are no delta checkpoints yet.
+
+## Snapshot read benchmark
+
+Run the [warm read benchmark](tests/warm_head.rs) from the repository root.
+
+```sh
+cargo test --locked --release -p regional-runtime --features agent --test warm_head bench_snapshot_reads -- --ignored --nocapture
+```
+
+On an Apple M2 with 8 GiB RAM, macOS 26.0.1 and Rust 1.92.0, the benchmark compared the file-only implementation at `2861e06` with the in-memory read path. Both builds used the same benchmark. Two workers shared a local SQLite authority. Each row measures 1,000 sequential reads of an unchanged revision after one warm-up read. Each result was checked outside the timer. The agent had one claimed model call. The benchmark also checked that the next poll saw a cancellation from the other worker.
+
+The table shows the median of each latency percentile across five runs per build, alternating which build ran first in each pair. Times are in microseconds.
+
+| Warm read | File p50 | File p95 | In-memory p50 | In-memory p95 | p50 speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Counter inspection | 592.17 | 723.83 | 58.25 | 65.75 | 10.17× |
+| Counter receipt | 597.42 | 713.88 | 61.67 | 69.71 | 9.69× |
+| Counter inspection with a 1 MiB blob | 608.71 | 726.38 | 82.46 | 97.75 | 7.38× |
+| Counter receipt with a 1 MiB blob | 613.88 | 729.46 | 87.17 | 106.17 | 7.04× |
+| Agent inspection | 601.17 | 776.08 | 62.67 | 72.54 | 9.59× |
+
+These measurements cover the local Rust read API. They exclude writes, HTTP, guest execution, remote storage latency and the replicated log. The in-memory path still copies the full image on each read, so larger objects cost more.
 
 ## Commit-path metrics
 
