@@ -12,7 +12,7 @@ use std::{
     io::{Read, Write},
     num::NonZeroU32,
     path::PathBuf,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc,
@@ -396,6 +396,157 @@ struct NodeTimings {
     workspace_rpc_us: u64,
 }
 
+// The isolation reservation must outlive the child, including on early returns.
+struct Process {
+    child: Child,
+    rss_limit: Option<u64>,
+    #[cfg(target_os = "linux")]
+    group: Option<crate::linux::Group>,
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct Launch {
+    process: Process,
+    images: Option<crate::toolchain_image::Images>,
+    measure: bool,
+    start: Instant,
+    spawn: Duration,
+}
+
+impl Config {
+    fn launch(
+        &self,
+        tree: bool,
+        expired: &dyn Fn() -> bool,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> std::result::Result<Launch, GuestError> {
+        #[cfg(target_os = "linux")]
+        let mut group = None;
+        let mut rss_limit = None;
+        let mut images = None;
+        let mut cmd = match &self.engine {
+            Engine::Embedded {
+                embedded_v8,
+                eager_node_images,
+                wasm_baseline_only,
+                macos_isolation,
+                #[cfg(target_os = "linux")]
+                linux_isolation,
+                ..
+            } => {
+                let mut cmd = Command::new(embedded_v8);
+                if let Some(tool) = self.toolchain() {
+                    if !tree {
+                        return Err("offline toolchain requires a mounted workspace".into());
+                    }
+                    if *eager_node_images {
+                        cmd.arg(format!("--node-toolchain={}", tool.directory.display()));
+                    } else {
+                        let opened = self.images.open(tool, &expired);
+                        if expired() || stop() {
+                            return Err("guest stopped or timed out".into());
+                        }
+                        images = Some(opened.map_err(|_| "guest rejected workspace or command")?);
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(policy) = linux_isolation {
+                    group = Some(crate::linux::Group::reserve(policy, &mut cmd).map_err(|e| {
+                        eprintln!("guest isolation setup failed: {e}");
+                        GuestError::Invalid("Linux guest isolation unavailable")
+                    })?);
+                }
+                if let Some(policy) = macos_isolation {
+                    cmd.arg("--macos-sandbox");
+                    rss_limit = Some(u64::from(policy.rss_limit_mib.get()) << 20);
+                }
+                if *wasm_baseline_only {
+                    cmd.arg("--wasm-baseline-only");
+                }
+                cmd
+            }
+            Engine::Node { node, package_dir } => {
+                let mut cmd = Command::new(node);
+                cmd.args([
+                    "--experimental-wasm-jspi",
+                    "--disable-warning=ExperimentalWarning",
+                    "--permission",
+                    "--max-old-space-size=128",
+                    "--max-semi-space-size=16",
+                ])
+                .arg(format!("--allow-fs-read={}", package_dir.display()))
+                .arg(package_dir.join("src/main.mjs"));
+                cmd
+            }
+        };
+        cmd.env_clear()
+            .current_dir("/")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if tree {
+            cmd.arg("--tree");
+        }
+        // Keep --tree first so an older runner reads just one request before
+        // rejecting the unknown flag, even while the reply pipe is open.
+        if let (Some(_), Some(tool)) = (&images, self.toolchain()) {
+            cmd.arg(tool.deployment.block_flag());
+            let seconds = tool.deployment.mount.profile.command_seconds();
+            if seconds != 20 {
+                cmd.arg(format!("--timeout-ms={}", seconds * 1000));
+            }
+        }
+        if self.disable_jit {
+            cmd.arg("--no-jit");
+        }
+        let measure =
+            self.toolchain().is_some() && env::var_os("REGIONAL_WORKSPACE_METRICS").is_some();
+        if measure {
+            cmd.arg("--node-metrics");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // Also bound a CPU-bound guest orphaned by abrupt worker death.
+            unsafe {
+                cmd.pre_exec(|| {
+                    let limit = libc::rlimit {
+                        rlim_cur: 30,
+                        rlim_max: 30,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_CPU, &limit) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        if expired() {
+            return Err("guest stopped or timed out".into());
+        }
+        let start = Instant::now();
+        let child = cmd.spawn().map_err(|_| GuestError::Interrupted)?;
+        Ok(Launch {
+            process: Process {
+                child,
+                rss_limit,
+                #[cfg(target_os = "linux")]
+                group,
+            },
+            images,
+            measure,
+            start,
+            spawn: start.elapsed(),
+        })
+    }
+}
+
 impl Shell {
     pub fn new(config: &Config, key: &str, shutdown: Arc<AtomicBool>) -> Self {
         Self {
@@ -461,117 +612,18 @@ impl Shell {
     ) -> std::result::Result<Output, GuestError> {
         // A maximum-size UTF-8 workspace may expand sixfold under JSON escaping.
         const MAX_WIRE: u64 = 2 * 1024 * 1024;
-        #[cfg(target_os = "linux")]
-        let mut group = None;
-        let mut rss_limit = None;
-        let mut images = None;
         let preparation = Instant::now();
         let deadline = preparation + Duration::from_secs(30);
         let expired = || self.shutdown.load(Ordering::Acquire) || Instant::now() >= deadline;
-        let mut cmd = match &self.config.engine {
-            Engine::Embedded {
-                embedded_v8,
-                eager_node_images,
-                wasm_baseline_only,
-                macos_isolation,
-                #[cfg(target_os = "linux")]
-                linux_isolation,
-                ..
-            } => {
-                let mut cmd = Command::new(embedded_v8);
-                if let Some(tool) = self.config.toolchain() {
-                    if tree.is_none() {
-                        return Err("offline toolchain requires a mounted workspace".into());
-                    }
-                    if *eager_node_images {
-                        cmd.arg(format!("--node-toolchain={}", tool.directory.display()));
-                    } else {
-                        let opened = self.config.images.open(tool, &expired);
-                        if expired() || stop() {
-                            return Err("guest stopped or timed out".into());
-                        }
-                        images = Some(opened.map_err(|_| "guest rejected workspace or command")?);
-                    }
-                }
-                #[cfg(target_os = "linux")]
-                if let Some(policy) = linux_isolation {
-                    group = Some(crate::linux::Group::reserve(policy, &mut cmd).map_err(|e| {
-                        eprintln!("guest isolation setup failed: {e}");
-                        GuestError::Invalid("Linux guest isolation unavailable")
-                    })?);
-                }
-                if let Some(policy) = macos_isolation {
-                    cmd.arg("--macos-sandbox");
-                    rss_limit = Some(u64::from(policy.rss_limit_mib.get()) << 20);
-                }
-                if *wasm_baseline_only {
-                    cmd.arg("--wasm-baseline-only");
-                }
-                cmd
-            }
-            Engine::Node { node, package_dir } => {
-                let mut cmd = Command::new(node);
-                cmd.args([
-                    "--experimental-wasm-jspi",
-                    "--disable-warning=ExperimentalWarning",
-                    "--permission",
-                    "--max-old-space-size=128",
-                    "--max-semi-space-size=16",
-                ])
-                .arg(format!("--allow-fs-read={}", package_dir.display()))
-                .arg(package_dir.join("src/main.mjs"));
-                cmd
-            }
-        };
-        cmd.env_clear()
-            .current_dir("/")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        if tree.is_some() {
-            cmd.arg("--tree");
-        }
-        // Keep --tree first so an older runner reads just one request before
-        // rejecting the unknown flag, even while the reply pipe is open.
-        if let (Some(_), Some(tool)) = (&images, self.config.toolchain()) {
-            cmd.arg(tool.deployment.block_flag());
-            let seconds = tool.deployment.mount.profile.command_seconds();
-            if seconds != 20 {
-                cmd.arg(format!("--timeout-ms={}", seconds * 1000));
-            }
-        }
-        if self.config.disable_jit {
-            cmd.arg("--no-jit");
-        }
-        let measure = self.config.toolchain().is_some()
-            && env::var_os("REGIONAL_WORKSPACE_METRICS").is_some();
-        if measure {
-            cmd.arg("--node-metrics");
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            // Also bound a CPU-bound guest orphaned by abrupt worker death.
-            unsafe {
-                cmd.pre_exec(|| {
-                    let limit = libc::rlimit {
-                        rlim_cur: 30,
-                        rlim_max: 30,
-                    };
-                    if libc::setrlimit(libc::RLIMIT_CPU, &limit) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-        }
-        if expired() {
-            return Err("guest stopped or timed out".into());
-        }
+        let Launch {
+            mut process,
+            images,
+            measure,
+            start,
+            spawn,
+        } = self.config.launch(tree.is_some(), &expired, stop)?;
         let indexed = images.as_ref().map_or(0, |i| i.indexed_bytes());
-        let start = Instant::now();
-        let mut child = cmd.spawn().map_err(|_| GuestError::Interrupted)?;
-        let spawn = start.elapsed();
+        let child = &mut process.child;
         let mut stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         thread::scope(|scope| {
@@ -589,13 +641,13 @@ impl Shell {
                 Ok::<_, std::io::Error>((bytes, None))
             });
             let status = self
-                .supervise(&mut child, pipe_closed, rss_limit, deadline, stop)
+                .supervise(child, pipe_closed, process.rss_limit, deadline, stop)
                 .inspect_err(|_| {
                     let _ = child.kill();
                     let _ = child.wait();
                 })?;
             #[cfg(target_os = "linux")]
-            if let Some(group) = group {
+            if let Some(group) = &process.group {
                 if let Some(reason) = group
                     .check()
                     .map_err(|_| "guest cgroup accounting unavailable")?
