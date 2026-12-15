@@ -357,8 +357,13 @@ fn http_model_configuration_is_tenant_scoped_and_validated_at_startup() {
     assert!(!out.status.success());
 }
 
-#[test]
-fn host_batches_yield_to_a_peer_and_resume_after_process_loss() {
+#[tokio::test]
+async fn host_batches_yield_to_a_peer_and_resume_after_process_loss() {
+    use axum::{
+        extract::Request,
+        middleware::{self, Next},
+    };
+    use regional_server::{router, App, Entry, Limits};
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("regional.sqlite");
     let rt = Runtime::open(&db).unwrap();
@@ -376,18 +381,41 @@ fn host_batches_yield_to_a_peer_and_resume_after_process_loss() {
         json!({"op":"run_tools","run_id":"r","tools":[{"op":"list_files"}]}),
     )
     .unwrap();
+    // Pause at the peer's actual claim. An event-driven worker can finish
+    // another batch before the test's next observation of the peer.
+    let owner = App::new(
+        Runtime::open(&db).unwrap(),
+        vec![Entry::tenant("a", TENANT_TOKEN)],
+        Limits::default(),
+        None,
+        Some(WORKER_TOKEN),
+    )
+    .unwrap();
+    let pause = dir.path().join("pause");
+    let marker = pause.clone();
+    let api = router(owner).layer(middleware::from_fn(move |req: Request, next: Next| {
+        if req.uri().path() == "/internal/v1/objects/agent/b/peer/send" {
+            std::fs::write(&marker, []).unwrap();
+        }
+        next.run(req)
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
     let spawn = || {
         Worker(
             Command::new(env!("CARGO_BIN_EXE_regional-worker"))
                 .env_clear()
-                .env("REGIONAL_DB", &db)
+                .env("REGIONAL_RUNTIME_URL", &url)
+                .env("REGIONAL_WORKER_TOKEN", WORKER_TOKEN)
+                .env("REGIONAL_PAUSE_FILE", &pause)
                 .env("REGIONAL_MODEL", "external")
                 .env("REGIONAL_WORKERS", "1")
                 .spawn()
                 .unwrap(),
         )
     };
-    let wait_for = |key: &str| {
+    async fn wait_for(rt: &Runtime, key: &str) -> serde_json::Value {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let state = rt.inspect(key).unwrap().unwrap();
@@ -395,11 +423,11 @@ fn host_batches_yield_to_a_peer_and_resume_after_process_loss() {
                 return state;
             }
             assert!(Instant::now() < deadline, "run stalled");
-            thread::sleep(Duration::from_millis(10));
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    };
+    }
     let first = spawn();
-    wait_for(peer);
+    wait_for(&rt, peer).await;
     drop(first); // Kill the worker between admissions of the longer batch.
     let partial = rt.inspect(large).unwrap().unwrap();
     let done = partial["calls"]
@@ -410,8 +438,9 @@ fn host_batches_yield_to_a_peer_and_resume_after_process_loss() {
         .count();
     assert!((1..=4).contains(&done));
     assert_eq!(partial["files"]["note"], (done - 1).to_string());
+    std::fs::remove_file(&pause).unwrap();
     let _replacement = spawn();
-    let finished = wait_for(large);
+    let finished = wait_for(&rt, large).await;
     assert_eq!(finished["files"]["note"], "7");
     assert_eq!(finished["calls"].as_array().unwrap().len(), 8);
     assert!(finished["calls"]
@@ -420,6 +449,7 @@ fn host_batches_yield_to_a_peer_and_resume_after_process_loss() {
         .iter()
         .all(|c| c["result"]["ok"] == true));
     assert_eq!(rt.send(large, "batch", command).unwrap(), receipt);
+    server.abort();
 }
 
 const WORKER_TOKEN: &str = "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww";
