@@ -39,7 +39,7 @@ test('rejects plaintext to non-loopback hosts', () => {
 
 test('snapshot, verified read and chained write', async () => {
   const { client, calls } = mock(
-    json({ workspace: { digest: D1, generation: 3 }, versions: [], empty: false }),
+    json({ workspace: { digest: D1, generation: 3 }, versions: null, empty: false }),
     file('hi', D1),
     json({ accepted: true, workspace: { digest: D2, generation: 4 } }),
   );

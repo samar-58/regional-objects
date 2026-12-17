@@ -11,6 +11,7 @@ Build the [embedded guest](../guests/embedded/README.md) first. From the reposit
 ```sh
 cargo build --locked --release -p regional-worker -p regional-server -p regional-replica \
   --features regional-server/log,regional-worker/log
+npm ci --ignore-scripts --prefix sdk/typescript
 python3 -B qualification/unkernel/jobs.py --backend sqlite --sdk
 python3 -B qualification/unkernel/jobs.py --backend log --sdk
 ```
@@ -35,6 +36,8 @@ The [local drill](../qualification/unkernel/jobs.md) creates a source tree, an o
 A queue accepts one outstanding job. Another ID gets retryable HTTP 409 `queue_busy`. Apply backoff or use another provisioned queue. Use a single active ingress owner per queue. The local submission lock serializes competing submissions there. The durable root comparison fences stale admissions across owners. Owner failover requires fencing the previous ingress. A queue is bounded and has no multi-item waiting list.
 
 ## Submit and inspect
+
+After installing the SDK dependencies above, use the Promise client from the repository or see the [Effect example](../sdk/typescript/README.md) for service injection and fiber cancellation.
 
 ```ts
 import { Client } from './sdk/typescript/src/index.ts';
