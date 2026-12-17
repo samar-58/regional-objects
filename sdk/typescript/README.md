@@ -1,6 +1,43 @@
 # Regional Objects TypeScript SDK
 
-Dependency-free client for the Regional Objects owner HTTP API. Requires Node 24+ with built-in type stripping, `fetch`, `AbortSignal` and `crypto.randomUUID`. See the [owner setup and live drill](../../docs/jobs.md).
+Use the [owner API](../../docs/jobs.md) to pin a workspace, write files, run offline jobs and read their artifacts. The SDK requires Node 24 or later and uses Effect 4. From this directory, run `npm ci --ignore-scripts` before running the examples.
+
+## Effect
+
+The [smoke example](examples/smoke.ts) uses a `RegionalObjects` service. Supply the owner URL and bearer token once at the application boundary. For a standalone client, use `yield* Client.make(options)` from the same module.
+
+```ts
+import { Effect } from 'effect';
+import { RegionalObjects } from './src/effect.ts';
+
+const report = Effect.gen(function* () {
+  const ro = yield* RegionalObjects;
+  const workspace = yield* ro.workspace('demo');
+  const base = yield* workspace.snapshot();
+  const input = yield* base.write('input.txt', 'beta\nalpha\n');
+  const queue = yield* ro.queue('default');
+  const { profile } = yield* queue.info();
+  const job = yield* queue.prepare({
+    workspace: input, profile, command: 'sort input.txt > report.txt',
+  });
+  // In a durable application, persist job.id and job.request here.
+  yield* job.submit();
+  const done = yield* job.wait({ timeoutMs: 120_000, cancelOnExit: true });
+  if (done.status === 'succeeded' && done.output) return yield* job.text('report.txt');
+  return done.result?.text ?? done.status;
+});
+
+const owner = RegionalObjects.layer({ baseUrl: process.env.RO_URL!, token: process.env.RO_TOKEN! });
+console.log(await Effect.runPromise(Effect.provide(report, owner)));
+```
+
+Operations are lazy. Each execution of `queue.submit(input)` or a write without an explicit ID creates a fresh operation. For application-level retries, prepare a handle once and rerun `job.submit()`, or supply a stable write ID and the original bytes, base and generation. After a restart, use `const job = yield* queue.job(id)` and `yield* job.wait()`.
+
+Expected failures have type `RegionalObjectsError`. Use `Effect.catchTag('RegionalObjectsError', handler)` to recover. Interrupting a fiber aborts its fetch and stops retries and polling. A caller-supplied `AbortSignal` fails the operation with `kind === 'aborted'`. Remote work continues unless you call `job.cancel()` or set `cancelOnExit` on the wait. A nonzero command exit returns a failed job whose diagnostic files may still be available.
+
+## Promise client
+
+The original API runs the same Effect operations. Use `ro.effect` to share a configured client with Effect code.
 
 ```ts
 import { Client } from './src/index.ts';
@@ -19,9 +56,11 @@ if (done.output) {
 }
 ```
 
-## Resuming a job
+### Resuming a job with Promises
 
 Use `queue.job(id).wait()` to resume an admitted job after a restart. If submission was interrupted and the owner has no job under that ID, submit the exact saved request with `queue.prepare({ ...request, id }).submit()`. You can omit `profile` when preparing a job. The handle then resolves the queue profile on first submission, so persist it explicitly as shown above if you need the full request before sending.
+
+## Errors and deadlines
 
 HTTP errors expose `kind`, `code`, `status`, `retryable` and any rejection `receipt`. A job or write error also carries the operation `id` when known. A wait deadline covers polling, active requests and retry delays. On timeout the error includes the last observed `job` and any outstanding poll failure as `cause`. With `cancelOnExit`, the SDK starts a best-effort cancellation without waiting for the cancellation request to complete.
 
@@ -33,8 +72,14 @@ HTTP errors expose `kind`, `code`, `status`, `retryable` and any rejection `rece
 - Requests use bearer authentication and reject redirects. Plain HTTP requires loopback or an explicit `allowInsecureHttp` override.
 - Transport interruptions, including failures while reading a response, are retried twice by default. The owner's `retryable` flag takes precedence. Without a flag, HTTP 429 and 5xx responses are retried. Writes and submissions reuse their operation ID and body.
 
+## Build and test
+
 ```sh
-npm test            # node:test with mocked fetch
-npm run typecheck   # needs a tsc on PATH
+npm ci --ignore-scripts
+npm run typecheck
+npm test
+npm run build
 RO_URL=... RO_TOKEN=... RO_WORKSPACE=demo RO_QUEUE=default npm run smoke
 ```
+
+Run `npm pack` to build a private tarball containing JavaScript and declarations. Install that tarball in a consuming project and import `@regional-objects/sdk/effect` for Effect or `@regional-objects/sdk` for Promises. The [loopback drill](../../qualification/unkernel/jobs.md) exercises the Effect example against real owners and workers.

@@ -1,9 +1,6 @@
-// Native smoke test against a running owner. No dependencies.
-//   RO_URL=http://127.0.0.1:8080 RO_TOKEN=... RO_WORKSPACE=demo RO_QUEUE=default node examples/smoke.ts
-// Optional: RO_COMMAND (default `cat hello.txt`), RO_JOB_ID to resume an earlier job.
-import { Client, RegionalObjectsError } from '../src/index.ts';
-
-declare const process: { env: Record<string, string | undefined>; exitCode?: number };
+// Run with RO_URL, RO_TOKEN, RO_WORKSPACE and optionally RO_QUEUE, RO_COMMAND or RO_JOB_ID.
+import { Effect } from 'effect';
+import { RegionalObjects } from '../src/effect.ts';
 
 const env = (k: string, d?: string): string => {
   const v = process.env[k] ?? d;
@@ -11,33 +8,46 @@ const env = (k: string, d?: string): string => {
   return v;
 };
 
-const client = new Client({ baseUrl: env('RO_URL'), token: env('RO_TOKEN') });
-const queue = client.queue(env('RO_QUEUE', 'default'));
-
-try {
-  const info = await queue.info();
+const smoke = Effect.gen(function* () {
+  const client = yield* RegionalObjects;
+  const queue = yield* client.queue(env('RO_QUEUE', 'default'));
+  const info = yield* queue.info();
   console.log('queue', info.profile, info.health);
 
   let job;
+  let expected: string | undefined;
   const resume = process.env.RO_JOB_ID;
   if (resume) {
-    job = queue.job(resume);
+    job = yield* queue.job(resume);
   } else {
-    let snap = await client.workspace(env('RO_WORKSPACE')).snapshot();
-    console.log('snapshot', snap.digest, snap.generation);
-    snap = await snap.write('hello.txt', `hello from sdk ${new Date().toISOString()}\n`);
-    console.log('wrote', snap.digest, snap.generation, JSON.stringify(await snap.text('hello.txt')));
-    job = queue.prepare({ workspace: snap, command: env('RO_COMMAND', 'cat hello.txt') });
+    const workspace = yield* client.workspace(env('RO_WORKSPACE'));
+    const base = yield* workspace.snapshot();
+    console.log('snapshot', base.digest, base.generation);
+    const greeting = `hello from sdk ${new Date().toISOString()}\n`;
+    const snap = yield* base.write('hello.txt', greeting);
+    if ((yield* snap.text('hello.txt')) !== greeting) throw new Error('workspace read did not match the write');
+    console.log('wrote', snap.digest, snap.generation, JSON.stringify(greeting));
+    if (!process.env.RO_COMMAND) expected = greeting;
+    job = yield* queue.prepare({ workspace: snap, profile: info.profile, command: env('RO_COMMAND', 'cat hello.txt') });
     console.log('job id', job.id, '(rerun with RO_JOB_ID to resume)');
-    await job.submit();
+    yield* job.submit();
   }
-  const done = await job.wait({ timeoutMs: 10 * 60_000, cancelOnExit: true });
+  const done = yield* job.wait({ timeoutMs: 10 * 60_000, cancelOnExit: true });
   console.log('job', done.status, 'attempt', done.attempt, 'source_current', done.source_current);
   console.log(done.result?.text ?? '(no result)');
   if (done.output) console.log('output', done.output.digest, done.output.generation);
-  if (done.status !== 'succeeded' || !done.result?.ok) process.exitCode = 1;
-} catch (e) {
-  if (e instanceof RegionalObjectsError) console.error(`${e.kind}/${e.code} status=${e.status} retryable=${e.retryable} id=${e.id ?? '-'}: ${e.message}`);
-  else console.error(e);
-  process.exitCode = 1;
-}
+  if (done.status !== 'succeeded' || !done.result?.ok) {
+    process.exitCode = 1;
+  } else if (expected !== undefined) {
+    const resumed = yield* queue.job(job.id);
+    if ((yield* resumed.text('hello.txt')) !== expected) throw new Error('unexpected job output');
+  }
+});
+
+await Effect.runPromise(smoke.pipe(
+  Effect.provide(RegionalObjects.layer({ baseUrl: env('RO_URL'), token: env('RO_TOKEN') })),
+  Effect.catchTag('RegionalObjectsError', e => Effect.sync(() => {
+    console.error(`${e.kind}/${e.code} status=${e.status} retryable=${e.retryable} id=${e.id ?? '-'}: ${e.message}`);
+    process.exitCode = 1;
+  })),
+));

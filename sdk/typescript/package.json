@@ -2,13 +2,36 @@
   "name": "@regional-objects/sdk",
   "version": "0.1.0",
   "private": true,
-  "description": "Dependency-free TypeScript client for the Regional Objects owner HTTP API",
+  "description": "Effect and Promise clients for the Regional Objects owner HTTP API",
   "type": "module",
-  "exports": "./src/index.ts",
-  "engines": { "node": ">=24" },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./effect": {
+      "types": "./dist/effect.d.ts",
+      "import": "./dist/effect.js"
+    }
+  },
+  "engines": {
+    "node": ">=24"
+  },
   "scripts": {
     "test": "node --test test/*.test.ts",
     "typecheck": "tsc -p tsconfig.json",
-    "smoke": "node examples/smoke.ts"
-  }
+    "smoke": "node examples/smoke.ts",
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "npm run build"
+  },
+  "dependencies": {
+    "effect": "^4.2.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "typescript": "~5.9.3"
+  },
+  "files": [
+    "dist"
+  ]
 }

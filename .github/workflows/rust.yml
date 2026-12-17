@@ -33,6 +33,7 @@ jobs:
           export REGIONAL_TEST_GUEST_BIN="$PWD/guests/embedded/target/release/regional-embedded-guest"
           npm test --prefix guest-shell
 
+      - run: npm ci --ignore-scripts --prefix sdk/typescript
       - name: Qualify jobs with the embedded guest and TypeScript client
         run: |
           cargo build --locked -p regional-worker -p regional-server -p regional-replica --features regional-worker/log,regional-server/log
@@ -82,7 +83,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: node --test sdk/typescript/test/*.test.ts
+      - name: Check the TypeScript SDK
+        working-directory: sdk/typescript
+        run: |
+          npm ci --ignore-scripts
+          npm run typecheck
+          npm test
+          npm run build
+          node --input-type=module -e "import '@regional-objects/sdk'; import '@regional-objects/sdk/effect'"
       - name: Exercise an external MCP client against an offline guest
         run: |
           npm ci --ignore-scripts --prefix guest-shell

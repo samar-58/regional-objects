@@ -7,6 +7,7 @@
 Build the release binaries as described in the [API guide](../../docs/jobs.md). Use Node 24 for the optional TypeScript step.
 
 ```sh
+npm ci --ignore-scripts --prefix sdk/typescript
 python3 -B qualification/unkernel/jobs.py --backend sqlite --sdk
 python3 -B qualification/unkernel/jobs.py --backend log --sdk
 ```
@@ -21,7 +22,7 @@ The default `--bin-dir` is `target/release`. It must contain `regional-server` a
 4. The first execution checks `/work`, UID 1000, a non-writable password database and loopback as the only interface. It edits its input and writes an artifact. The source retains its original bytes. A separate job exits 7 and supplies failure logs.
 5. The next job gets a clean fork. Its artifact differs from the first job's file at the same path. Both remain readable by ID and their root headers match. The worker heartbeat advertises the image that executed the jobs.
 6. Both processes stop. The SQLite drill captures a verified [portable backup](../../docs/portable-storage.md) and opens a fresh database pair restored from its pin. The log drill reopens the existing replicas and artifact store. In each case a fresh owner cache must recover the reports, receipts and artifacts.
-7. A source edit marks earlier reports stale. The next job sees the updated input, while an earlier artifact remains pinned. With `--sdk` the [TypeScript example](../../sdk/typescript/examples/smoke.ts) writes and reads a file, submits another real job and waits for its terminal report.
+7. A source edit marks earlier reports stale. The next job sees the updated input, while an earlier artifact remains pinned. With `--sdk` the [TypeScript example](../../sdk/typescript/examples/smoke.ts) writes and reads a file, submits another real job, waits for its terminal report and reads the file from the job output after reconnecting by ID.
 
 ## Direct SQLite worker with multiple profiles
 
