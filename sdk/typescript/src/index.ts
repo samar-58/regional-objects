@@ -23,7 +23,7 @@ export class Workspace {
   readonly effect: Native.Workspace;
   constructor(client: Client, name: string) {
     this.client = client;
-    this.effect = new Native.Workspace(client.effect, name);
+    this.effect = client.effect.workspace(name).validated();
   }
 
   get name(): string { return this.effect.name; }
@@ -74,7 +74,7 @@ export class Queue {
   readonly effect: Native.Queue;
   constructor(client: Client, name: string) {
     this.client = client;
-    this.effect = new Native.Queue(client.effect, name);
+    this.effect = client.effect.queue(name).validated();
   }
 
   get name(): string { return this.effect.name; }
