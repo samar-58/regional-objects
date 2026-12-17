@@ -152,12 +152,9 @@ pub fn last_turn_due(entries: &[Stored]) -> Option<i64> {
 }
 
 /// Due time of the last turn in `entries`, falling back to `base_due` when
-/// `entries` contains no `Payload::Turn`.
+/// `entries` contains no turn entries.
 pub fn last_turn_due_with_base(entries: &[Stored], base_due: Option<i64>) -> Option<i64> {
-    match entries.iter().rev().find_map(|s| match &s.entry.payload {
-        Payload::Turn { due, .. } => Some(*due),
-        Payload::EpochStart => None,
-    }) {
+    match entries.iter().rev().find_map(|s| s.entry.payload.due_opt()) {
         Some(due) => due,
         None => base_due,
     }
@@ -165,10 +162,11 @@ pub fn last_turn_due_with_base(entries: &[Stored], base_due: Option<i64>) -> Opt
 
 /// Page delta content bytes carried by one stored entry (`0` for `EpochStart`).
 pub fn stored_delta_bytes(stored: &Stored) -> usize {
-    match &stored.entry.payload {
-        Payload::Turn { delta, .. } => delta.content_bytes(),
-        Payload::EpochStart => 0,
-    }
+    stored
+        .entry
+        .payload
+        .delta()
+        .map_or(0, |d| d.content_bytes())
 }
 
 /// What a replica must know about one key to plan a request: its promise,
@@ -293,7 +291,15 @@ pub fn plan_append(meta: &KeyMeta, req: &AppendRequest) -> Result<AppendPlan, Re
         if Some(e.seq) != expected {
             return invalid(format!("entry {i} has seq {}, not contiguous", e.seq));
         }
-        if let Payload::Turn { delta, .. } = &e.payload {
+        if let Payload::TurnBatch { turns, .. } = &e.payload {
+            if *turns < 2 {
+                return invalid(format!(
+                    "entry seq {} has turn batch count {turns} < 2",
+                    e.seq
+                ));
+            }
+        }
+        if let Some(delta) = e.payload.delta() {
             delta
                 .validate()
                 .map_err(|err| ReplicaError::Invalid(format!("entry seq {}: {err}", e.seq)))?;

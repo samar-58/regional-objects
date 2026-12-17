@@ -746,15 +746,23 @@ fn concurrent_turns_under_eviction_pressure() {
     assert!(local_copies(&path) <= 16);
 }
 
+fn worker_dirs(authority: &std::path::Path) -> usize {
+    let root = std::path::PathBuf::from(format!("{}.objects", authority.display()));
+    let Ok(dirs) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    dirs.flatten().filter(|d| d.path().is_dir()).count()
+}
+
 #[test]
 fn shared_worker_is_released_and_reopen_reads_new_authority() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("server.sqlite");
     let rt = Runtime::open_with(&path, config()).unwrap();
     rt.send("counter/t/x", "e1", json!({"add": 5})).unwrap();
-    assert_eq!(local_copies(&path), 1);
+    assert_eq!(worker_dirs(&path), 1);
     drop(rt);
-    assert_eq!(local_copies(&path), 0, "last handle releases local copies");
+    assert_eq!(worker_dirs(&path), 0, "last handle releases worker dir");
 
     // Replace the authority file while no handle is open.
     for s in ["", "-wal", "-shm"] {

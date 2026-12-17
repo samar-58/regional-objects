@@ -297,7 +297,8 @@ pub fn decode_seal_reply(bytes: &[u8]) -> Result<SealReply, WireError> {
 }
 
 pub fn encode_append_req(key: &str, req: &AppendRequest) -> Result<Vec<u8>, WireError> {
-    let mut out = Vec::with_capacity(4 + 4 + key.len() + 8 + 8 + 32 + 8 + 4);
+    let entries_bytes: usize = req.entries.iter().map(|e| 4 + e.encoded_len()).sum();
+    let mut out = Vec::with_capacity(4 + 4 + key.len() + 8 + 8 + 32 + 8 + 4 + entries_bytes);
     out.extend_from_slice(WIRE_MAGIC);
     push_str(&mut out, key, "key")?;
     out.extend_from_slice(&req.leader_epoch.to_be_bytes());
@@ -306,9 +307,8 @@ pub fn encode_append_req(key: &str, req: &AppendRequest) -> Result<Vec<u8>, Wire
     out.extend_from_slice(&req.commit.to_be_bytes());
     push_len(&mut out, req.entries.len(), "entry count")?;
     for entry in &req.entries {
-        let encoded = entry.encode();
-        push_len(&mut out, encoded.len(), "entry")?;
-        out.extend_from_slice(&encoded);
+        push_len(&mut out, entry.encoded_len(), "entry")?;
+        entry.encode_into(&mut out);
     }
     Ok(out)
 }

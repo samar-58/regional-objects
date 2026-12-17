@@ -132,10 +132,7 @@ fn run_append(owner: &mut Leader, tags: &[i64], clock: &AtomicU64) -> Attempt {
 
 fn turn_tags(log: &[Stored]) -> Vec<i64> {
     log.iter()
-        .filter_map(|s| match &s.entry.payload {
-            Payload::Turn { due, .. } => *due,
-            Payload::EpochStart => None,
-        })
+        .filter_map(|s| s.entry.payload.due_opt().flatten())
         .collect()
 }
 

@@ -424,17 +424,30 @@ fn validate_github_result(result: &Value) -> Result<(), String> {
     Ok(())
 }
 
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    encode_hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
+}
+
 /// A deterministic revision of the logical workspace contents, independent of JSON encoding.
 pub fn workspace_digest(files: &BTreeMap<String, String>) -> String {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
+    let mut h = ring::digest::Context::new(&ring::digest::SHA256);
     for (path, content) in files {
         for value in [path, content] {
-            h.update((value.len() as u64).to_be_bytes());
+            h.update(&(value.len() as u64).to_be_bytes());
             h.update(value.as_bytes());
         }
     }
-    format!("{:x}", h.finalize())
+    encode_hex(h.finish().as_ref())
 }
 
 fn validate_path(path: &str) -> Result<(), String> {
@@ -1360,16 +1373,20 @@ const JOB_STORAGE_VERSION: i64 = 11;
 const INSPECT_VERSION: i64 = 1;
 
 fn load(tx: &Transaction) -> Result<State, String> {
-    let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='regional_agent')",[],|row|row.get(0)).map_err(error)?;
+    let exists: bool = tx
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='regional_agent')",
+        )
+        .map_err(error)?
+        .query_row([], |row| row.get(0))
+        .map_err(error)?;
     if !exists {
         return Ok(State::default());
     }
     let data: Option<(i64, String)> = tx
-        .query_row(
-            "SELECT version, body FROM regional_agent WHERE id=1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
+        .prepare_cached("SELECT version, body FROM regional_agent WHERE id=1")
+        .map_err(error)?
+        .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()
         .map_err(error)?;
     match data {
@@ -1406,10 +1423,12 @@ fn load(tx: &Transaction) -> Result<State, String> {
 }
 
 fn input_digest(input: &Value) -> Result<Vec<u8>, String> {
-    use sha2::{Digest, Sha256};
     let mut canonical = input.clone();
     canonical.sort_all_objects();
-    Ok(Sha256::digest(serde_json::to_vec(&canonical).map_err(error)?).to_vec())
+    let bytes = serde_json::to_vec(&canonical).map_err(error)?;
+    Ok(ring::digest::digest(&ring::digest::SHA256, &bytes)
+        .as_ref()
+        .to_vec())
 }
 
 fn storage_version(state: &State) -> i64 {
@@ -1433,38 +1452,132 @@ pub fn apply(tx: &Transaction, cmd: &Value) -> Result<Value, String> {
     let body = serde_json::to_string(&state).map_err(error)?;
     tx.execute_batch("CREATE TABLE IF NOT EXISTS regional_agent(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, body TEXT NOT NULL) STRICT").map_err(error)?;
     // Publish the format fence with the body, including for declined claims.
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO regional_agent VALUES(1,?1,?2)
          ON CONFLICT(id) DO UPDATE SET version=excluded.version, body=excluded.body",
-        rusqlite::params![storage_version(&state), body],
     )
+    .map_err(error)?
+    .execute(rusqlite::params![storage_version(&state), body])
     .map_err(error)?;
     tx.execute_batch("CREATE TABLE IF NOT EXISTS regional_agent_cleanup_ready(id INTEGER PRIMARY KEY CHECK(id=1)) STRICT").map_err(error)?;
     if state.calls.iter().any(Call::cleanup_ready) {
-        tx.execute(
-            "INSERT OR IGNORE INTO regional_agent_cleanup_ready VALUES(1)",
-            [],
-        )
-        .map_err(error)?;
+        tx.prepare_cached("INSERT OR IGNORE INTO regional_agent_cleanup_ready VALUES(1)")
+            .map_err(error)?
+            .execute([])
+            .map_err(error)?;
     } else {
-        tx.execute("DELETE FROM regional_agent_cleanup_ready WHERE id=1", [])
+        tx.prepare_cached("DELETE FROM regional_agent_cleanup_ready WHERE id=1")
+            .map_err(error)?
+            .execute([])
             .map_err(error)?;
     }
     Ok(result)
 }
 
+/// Fast readiness probe for [`handler::AgentHandler::pending`]: parses only
+/// run/call statuses directly from the stored state without materializing full
+/// transcripts, files, tool payloads, or `serde_json::Value` trees.
+pub fn readiness(tx: &Transaction, cleanup: bool) -> Result<Option<Value>, String> {
+    #[derive(Deserialize)]
+    struct RunBrief {
+        run_id: String,
+        status: Status,
+    }
+    #[derive(Deserialize)]
+    struct CallBrief {
+        call_id: String,
+        run_id: String,
+        status: Status,
+    }
+    #[derive(Deserialize)]
+    struct StateBrief {
+        #[serde(default)]
+        runs: Vec<RunBrief>,
+        #[serde(default)]
+        calls: Vec<CallBrief>,
+    }
+
+    let exists: bool = tx
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='regional_agent')",
+        )
+        .map_err(error)?
+        .query_row([], |row| row.get(0))
+        .map_err(error)?;
+    if !exists {
+        return Ok(cleanup
+            .then(|| json!({"claimable": [], "cleanup": true, "started": [], "unknown": []})));
+    }
+    let data: Option<(i64, String)> = tx
+        .prepare_cached("SELECT version, body FROM regional_agent WHERE id=1")
+        .map_err(error)?
+        .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()
+        .map_err(error)?;
+    let body = match data {
+        Some((
+            1
+            | STORAGE_VERSION
+            | APPROVAL_STORAGE_VERSION
+            | EXTERNAL_STORAGE_VERSION
+            | ARCHIVE_STORAGE_VERSION
+            | GITHUB_STORAGE_VERSION
+            | WORKSPACE_TOOLS_STORAGE_VERSION
+            | OFFLINE_STORAGE_VERSION
+            | TREE_STORAGE_VERSION
+            | VERSIONS_STORAGE_VERSION
+            | JOB_STORAGE_VERSION,
+            body,
+        )) => body,
+        Some(_) => return Err("unsupported regional agent version".into()),
+        None => return Err("missing regional agent record".into()),
+    };
+    let brief: StateBrief = serde_json::from_str(&body).map_err(error)?;
+    let mut active: std::collections::BTreeSet<&str> = brief
+        .runs
+        .iter()
+        .filter(|r| r.status == Active)
+        .map(|r| r.run_id.as_str())
+        .collect();
+    let mut claimable = Vec::new();
+    let mut started = Vec::new();
+    let mut unknown = Vec::new();
+    for c in &brief.calls {
+        if c.status == Completed {
+            continue;
+        }
+        let first = active.remove(c.run_id.as_str());
+        match c.status {
+            Pending if first => claimable.push(Value::String(c.call_id.clone())),
+            Started => started.push(Value::String(c.call_id.clone())),
+            Unknown => unknown.push(Value::String(c.call_id.clone())),
+            _ => {}
+        }
+    }
+    if claimable.is_empty() && !cleanup {
+        return Ok(None);
+    }
+    Ok(Some(
+        json!({"claimable": claimable, "cleanup": cleanup, "started": started, "unknown": unknown}),
+    ))
+}
+
 /// Indexed readiness probe for the host scheduler. Legacy objects have no obligations.
 pub fn has_pending_cleanup(tx: &Transaction) -> Result<bool, String> {
-    let exists:bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='regional_agent_cleanup_ready' AND type='table')",[],|r|r.get(0)).map_err(error)?;
+    let exists: bool = tx
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='regional_agent_cleanup_ready' AND type='table')",
+        )
+        .map_err(error)?
+        .query_row([], |r| r.get(0))
+        .map_err(error)?;
     if !exists {
         return Ok(false);
     }
-    tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM regional_agent_cleanup_ready WHERE id=1)",
-        [],
-        |r| r.get(0),
-    )
-    .map_err(error)
+    tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM regional_agent_cleanup_ready WHERE id=1)")
+        .map_err(error)?
+        .query_row([], |r| r.get(0))
+        .map_err(error)
 }
 
 fn cleanup_audits(tx: &Transaction, run_id: &str) -> Result<BTreeMap<String, Value>, String> {

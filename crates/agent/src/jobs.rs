@@ -2,7 +2,6 @@
 //! and cancellation state machine as every other offline workspace execution.
 use super::*;
 use regional_handler::alarms;
-use sha2::{Digest, Sha256};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,7 +31,7 @@ pub(super) struct Grant {
 // Queue waits and execution leases are disjoint. A retry gets a new alarm ID,
 // so an earlier firing can never cancel an active attempt.
 fn name(id: &str, previous: u8) -> String {
-    format!("{:x}", Sha256::digest(format!("queued:{id}:{previous}")))
+    crate::sha256_hex(format!("queued:{id}:{previous}").as_bytes())
 }
 
 pub(super) fn disarm(tx: &Transaction, id: &str, previous: u8) -> Result<(), String> {

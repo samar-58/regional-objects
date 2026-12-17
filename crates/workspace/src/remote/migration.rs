@@ -128,7 +128,7 @@ impl Remote {
                 .0
                 .read(&key, MAX_FILE, None)?
                 .ok_or("missing S3 pack")?;
-            let actual: Hash = Sha256::digest(&data).into();
+            let actual: Hash = store::sha256_bytes(&data);
             if actual != pack {
                 return Err("corrupt S3 pack");
             }

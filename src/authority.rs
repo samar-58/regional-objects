@@ -48,25 +48,52 @@ impl Authority {
         conn.busy_timeout(Duration::from_secs(5))?;
         // journal_mode returns a row, so it cannot go through execute_batch.
         let _: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
-        conn.execute_batch("PRAGMA synchronous = FULL;")?;
+        conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA cache_size = -16384;")?;
         conn.execute_batch(SCHEMA)?;
         Ok(Self { conn })
+    }
+
+    /// Start an immediate write transaction for executing multiple authority
+    /// mutations atomically in one group commit.
+    pub fn begin_immediate(&mut self) -> rusqlite::Result<Transaction<'_>> {
+        self.conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+    }
+
+    /// Execute [`Authority::acquire`] inside an existing immediate transaction.
+    pub fn acquire_in_tx(tx: &Transaction<'_>, key: &str) -> rusqlite::Result<i64> {
+        tx.prepare_cached(
+            "INSERT INTO heads (key, epoch, rev, snapshot, due) VALUES (?1, 1, 0, NULL, NULL)
+             ON CONFLICT(key) DO UPDATE SET epoch = epoch + 1
+             RETURNING epoch",
+        )?
+        .query_row(params![key], |r| r.get(0))
+    }
+
+    /// Execute [`Authority::publish`] inside an existing immediate transaction.
+    pub fn publish_in_tx(
+        tx: &Transaction<'_>,
+        key: &str,
+        epoch: i64,
+        previous: i64,
+        snapshot: &[u8],
+        due: Option<i64>,
+    ) -> rusqlite::Result<bool> {
+        let changed = tx
+            .prepare_cached(
+                "UPDATE heads SET rev = rev + 1, snapshot = ?4, due = ?5
+                 WHERE key = ?1 AND epoch = ?2 AND rev = ?3",
+            )?
+            .execute(params![key, epoch, previous, snapshot, due])?;
+        Ok(changed == 1)
     }
 
     /// Take ownership of `key` by incrementing its epoch. The committed head
     /// (revision, snapshot, alarm) is preserved. A missing key is created with
     /// epoch 1 and revision 0 (no committed head).
     pub fn acquire(&mut self, key: &str) -> rusqlite::Result<i64> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let epoch: i64 = tx
-            .prepare_cached(
-                "INSERT INTO heads (key, epoch, rev, snapshot, due) VALUES (?1, 1, 0, NULL, NULL)
-             ON CONFLICT(key) DO UPDATE SET epoch = epoch + 1
-             RETURNING epoch",
-            )?
-            .query_row(params![key], |r| r.get(0))?;
+        let tx = self.begin_immediate()?;
+        let epoch = Self::acquire_in_tx(&tx, key)?;
         tx.commit()?;
         Ok(epoch)
     }
@@ -83,17 +110,10 @@ impl Authority {
         snapshot: &[u8],
         due: Option<i64>,
     ) -> rusqlite::Result<bool> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed = tx
-            .prepare_cached(
-                "UPDATE heads SET rev = rev + 1, snapshot = ?4, due = ?5
-                 WHERE key = ?1 AND epoch = ?2 AND rev = ?3",
-            )?
-            .execute(params![key, epoch, previous, snapshot, due])?;
+        let tx = self.begin_immediate()?;
+        let ok = Self::publish_in_tx(&tx, key, epoch, previous, snapshot, due)?;
         tx.commit()?;
-        Ok(changed == 1)
+        Ok(ok)
     }
 
     /// Run `op` inside the same write transaction as a fence check. `op` runs

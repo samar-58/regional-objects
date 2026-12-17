@@ -155,7 +155,8 @@ fn stale_copy_after_takeover_is_replaced_by_the_new_head() {
 #[test]
 fn missing_local_copy_forces_a_full_load() {
     let (dir, backend, rt) = setup();
-    rt.send(KEY, "e1", json!({"add": 1})).unwrap();
+    // Exceed ReadCopy::MEMORY_LIMIT (2 MiB) so the local copy is file-backed.
+    rt.send(KEY, "e1", json!({"blob": 2_200_000})).unwrap();
     backend.take();
     let mut removed = 0;
     for w in std::fs::read_dir(dir.path().join("local"))
@@ -163,15 +164,17 @@ fn missing_local_copy_forces_a_full_load() {
         .flatten()
     {
         for f in std::fs::read_dir(w.path()).unwrap().flatten() {
-            std::fs::remove_file(f.path()).unwrap();
-            removed += 1;
+            if f.file_name().to_string_lossy().ends_with(".sqlite") {
+                std::fs::remove_file(f.path()).unwrap();
+                removed += 1;
+            }
         }
     }
     assert!(removed > 0);
     let r = rt.send(KEY, "e2", json!({"add": 1})).unwrap();
     assert_eq!(
         (r["revision"].as_i64(), r["reply"]["n"].as_i64()),
-        (Some(2), Some(2))
+        (Some(2), Some(1))
     );
     assert_eq!(backend.take(), (1, 0));
 }

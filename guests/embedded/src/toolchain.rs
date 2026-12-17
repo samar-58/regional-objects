@@ -7,6 +7,8 @@ use std::{fs::File, io::Read, path::Path};
 pub const KERNEL: &[u8] =
     include_bytes!("../../../guest-shell/node_modules/unkernel/dist/unkernel.wasm");
 
+include!(concat!(env!("OUT_DIR"), "/embedded_digests.rs"));
+
 pub struct Toolchain {
     pub source: Source,
     pub mount: Mount,
@@ -46,8 +48,9 @@ pub fn load(flag: &str) -> Result<Toolchain, &'static str> {
     } else {
         Deployment::from_block_flag(flag)?
     };
-    verify(KERNEL, &deployment.kernel_sha256)?;
-    verify(crate::startup::CORE.as_bytes(), &deployment.core_sha256)?;
+    if KERNEL_SHA256 != deployment.kernel_sha256 || CORE_SHA256 != deployment.core_sha256 {
+        return Err("toolchain digest mismatch");
+    }
     let images = deployment.images;
     let source = if let Some(path) = eager {
         let directory = Path::new(path);

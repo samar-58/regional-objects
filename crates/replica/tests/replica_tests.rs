@@ -263,10 +263,7 @@ fn turn_payload_due(tag: u8, due: Option<i64>) -> Payload {
 
 fn turn_tags(log: &[Stored]) -> Vec<u8> {
     log.iter()
-        .filter_map(|s| match &s.entry.payload {
-            Payload::Turn { delta, .. } => Some(delta.pages[0].1[0]),
-            Payload::EpochStart => None,
-        })
+        .filter_map(|s| s.entry.payload.delta().map(|d| d.pages[0].1[0]))
         .collect()
 }
 

@@ -3,7 +3,7 @@
 use std::fs::File;
 use std::io;
 
-use crate::entry::{Base, CodecError, Entry, PageDelta, Payload, Stored};
+use crate::entry::{Base, CodecError, Entry, PageDelta, Stored};
 
 /// Apply `delta` to an in-memory database image.
 pub fn apply_delta(db: &mut Vec<u8>, delta: &PageDelta) -> Result<(), CodecError> {
@@ -56,7 +56,7 @@ pub fn materialize<'a>(
     let mut db = Vec::new();
     let mut page_size = None;
     for e in entries {
-        if let Payload::Turn { delta, .. } = &e.payload {
+        if let Some(delta) = e.payload.delta() {
             if *page_size.get_or_insert(delta.page_size) != delta.page_size {
                 return Err(CodecError(format!(
                     "seq {} changes the page size to {}",
@@ -95,10 +95,12 @@ pub fn fold_base(base: Option<&Base>, entries: &[Stored]) -> Result<Base, CodecE
                 stored.entry.seq
             )));
         }
-        if let Payload::Turn { due: d, delta } = &stored.entry.payload {
+        if let Some(delta) = stored.entry.payload.delta() {
             apply_delta(&mut image, delta)?;
-            turns += 1;
-            due = *d;
+            turns += stored.entry.payload.turn_count();
+            if let Some(d) = stored.entry.payload.due_opt() {
+                due = d;
+            }
         }
     }
     let pos = entries.last().unwrap().pos();

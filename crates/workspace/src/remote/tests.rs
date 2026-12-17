@@ -123,7 +123,7 @@ fn upload_is_scoped_and_resumable_with_conflict_detection() {
     let spec = Upload {
         path: "x".into(),
         size: data.len(),
-        sha256: format!("{:x}", Sha256::digest(&data)),
+        sha256: store::sha256_hex(&data),
         digest: "a".repeat(64),
         generation: 0,
     };

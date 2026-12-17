@@ -4,9 +4,9 @@ use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
+use ring::digest::{digest as sha256, SHA256};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use crate::alarms;
 use crate::commit_metrics::{CommitMetrics, Stage};
@@ -45,13 +45,23 @@ CREATE TABLE IF NOT EXISTS rt_alarms (
 CREATE INDEX IF NOT EXISTS rt_alarms_due ON rt_alarms(due, name);
 ";
 
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 pub(crate) fn digest(command: &Value) -> String {
     // serde_json's default map is ordered, so this is canonical.
-    format!("{:x}", Sha256::digest(command.to_string().as_bytes()))
+    hex(command.to_string().as_bytes())
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    encode_hex(sha256(&SHA256, bytes).as_ref())
 }
 
 /// Run one of the runtime's fixed statements through the connection's
@@ -73,6 +83,37 @@ fn row<T, P: rusqlite::Params>(
     conn.prepare_cached(sql)?.query_row(params, f)
 }
 
+/// SQLite page cache per open cached object, in KiB. Keeps each connection's
+/// cache within SQLite's initial allocation block (~86 KiB at 4 KiB pages).
+const CACHE_KIB: i64 = 80;
+/// Lookaside allocator per open cached object: 12 x 1,200-byte slots (~14 KiB).
+const LOOKASIDE_SLOT: i32 = 1200;
+const LOOKASIDE_SLOTS: i32 = 12;
+
+/// Per-connection memory settings for an open cached object. Neither affects
+/// what a turn writes or publishes.
+pub(crate) fn tune_memory(conn: &Connection) -> Result<()> {
+    conn.pragma_update(None, "cache_size", -CACHE_KIB)?;
+    // SAFETY: the connection is open and owned here. SQLITE_DBCONFIG_LOOKASIDE
+    // takes (void *buffer, int slot_size, int slot_count); a null buffer has
+    // SQLite allocate it. SQLite refuses (SQLITE_BUSY) while lookaside memory
+    // is in use, in which case the default stays, which is only larger.
+    let rc = unsafe {
+        rusqlite::ffi::sqlite3_db_config(
+            conn.handle(),
+            rusqlite::ffi::SQLITE_DBCONFIG_LOOKASIDE,
+            std::ptr::null_mut::<std::ffi::c_void>(),
+            LOOKASIDE_SLOT as std::ffi::c_int,
+            LOOKASIDE_SLOTS as std::ffi::c_int,
+        )
+    };
+    debug_assert!(
+        rc == rusqlite::ffi::SQLITE_OK || rc == rusqlite::ffi::SQLITE_BUSY,
+        "lookaside config: {rc}"
+    );
+    Ok(())
+}
+
 pub(crate) fn open_local(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
     // Rollback journal so a closed file is a complete snapshot. The local
@@ -80,6 +121,34 @@ pub(crate) fn open_local(path: &Path) -> Result<Connection> {
     conn.pragma_update(None, "auto_vacuum", "FULL")?;
     conn.pragma_update(None, "journal_mode", "DELETE")?;
     conn.pragma_update(None, "synchronous", "OFF")?;
+    Ok(conn)
+}
+
+/// Open a fresh empty in-memory object database with the same logical settings
+/// as [`open_local`], keeping cached statements and pages entirely in RAM.
+pub(crate) fn open_local_memory() -> Result<Connection> {
+    let conn = Connection::open_in_memory()?;
+    conn.pragma_update(None, "auto_vacuum", "FULL")?;
+    conn.pragma_update(None, "synchronous", "OFF")?;
+    tune_memory(&conn)?;
+    Ok(conn)
+}
+
+/// Load a non-empty published snapshot into a writable in-memory database.
+pub(crate) fn open_local_memory_from(bytes: &[u8]) -> Result<Connection> {
+    let mut conn = Connection::open_in_memory()?;
+    // If a snapshot came from a WAL-mode database (header bytes 18/19 == 2),
+    // normalize to rollback format 1 so SQLite's memdb VFS can write to it.
+    if bytes.len() >= 100 && (bytes[18] == 2 || bytes[19] == 2) {
+        let mut copy = bytes.to_vec();
+        copy[18] = 1;
+        copy[19] = 1;
+        conn.deserialize_read_exact(rusqlite::MAIN_DB, copy.as_slice(), copy.len(), false)?;
+    } else {
+        conn.deserialize_read_exact(rusqlite::MAIN_DB, bytes, bytes.len(), false)?;
+    }
+    conn.pragma_update(None, "synchronous", "OFF")?;
+    tune_memory(&conn)?;
     Ok(conn)
 }
 

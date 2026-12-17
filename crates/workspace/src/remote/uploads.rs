@@ -105,7 +105,7 @@ impl Session {
             {
                 return Err("EINVAL");
             }
-            let digest = format!("{:x}", Sha256::digest(data));
+            let digest = store::sha256_hex(data);
             if let Some(old) = s.parts.get(&offset) {
                 return if *old == digest {
                     Ok(false)
@@ -144,13 +144,13 @@ impl Session {
                 .read(&self.part_path(&s, digest)?, CHUNK, None)?
                 .ok_or("EIO")?;
             if part.len() != (s.spec.size - offset).min(CHUNK)
-                || format!("{:x}", Sha256::digest(&part)) != *digest
+                || store::sha256_hex(&part) != *digest
             {
                 return Err("EIO");
             }
             bytes.extend(part);
         }
-        if format!("{:x}", Sha256::digest(&bytes)) != s.spec.sha256 {
+        if store::sha256_hex(&bytes) != s.spec.sha256 {
             return Err("checksum_mismatch");
         }
         Ok((s.spec, bytes))

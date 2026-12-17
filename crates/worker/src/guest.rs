@@ -4,9 +4,9 @@ use crate::toolchain_image::{Installed, Selection};
 use agent_driver::{Result, ShellResult, TreeResult, WorkspaceShell};
 use regional_profiles::Profile;
 use regional_workspace::{ArtifactCache, Tree};
+use ring::digest::{Context as Sha256Context, SHA256};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
     env, fs,
@@ -274,22 +274,46 @@ impl Config {
     // Hash the installed bytes once per immutable deployment. Exclude absolute
     // paths and tenant lists so replacement workers can mount the same image.
     fn fingerprint(&self) -> std::io::Result<String> {
-        fn hash_file(hash: &mut Sha256, name: &str, path: &std::path::Path) -> std::io::Result<()> {
+        fn encode_hex(bytes: &[u8]) -> String {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut out = String::with_capacity(bytes.len() * 2);
+            for &b in bytes {
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+            out
+        }
+        fn hash_file(
+            hash: &mut Sha256Context,
+            name: &str,
+            path: &std::path::Path,
+        ) -> std::io::Result<()> {
+            use std::io::Read;
             let mut file = fs::File::open(path)?;
             let size = file.metadata()?.len();
-            hash.update((name.len() as u64).to_be_bytes());
+            hash.update(&(name.len() as u64).to_be_bytes());
             hash.update(name.as_bytes());
-            hash.update(size.to_be_bytes());
-            if std::io::copy(&mut file, hash)? != size {
+            hash.update(&size.to_be_bytes());
+            let mut buf = [0u8; 64 * 1024];
+            let mut read_total = 0u64;
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hash.update(&buf[..n]);
+                read_total += n as u64;
+            }
+            if read_total != size {
                 return Err(std::io::Error::other(
                     "guest deployment changed during startup",
                 ));
             }
             Ok(())
         }
-        let mut hash = Sha256::new();
+        let mut hash = Sha256Context::new(&SHA256);
         hash.update(b"regional-guest-shell-v1");
-        hash.update([self.disable_jit as u8]);
+        hash.update(&[self.disable_jit as u8]);
         let (node, package_dir) = match &self.engine {
             Engine::Embedded {
                 embedded_v8,
@@ -306,10 +330,10 @@ impl Config {
                         // The worker and child must agree on the exact manifest.
                         hash.update(tool.deployment.mount.profile.name().as_bytes());
                         hash.update(b"-verified-blocks-v1");
-                        hash.update(tool.deployment.digest);
+                        hash.update(&tool.deployment.digest);
                         let seconds = tool.deployment.mount.profile.command_seconds();
                         if seconds != 20 {
-                            hash.update(seconds.to_be_bytes());
+                            hash.update(&seconds.to_be_bytes());
                         }
                     }
                 }
@@ -321,18 +345,18 @@ impl Config {
                 }
                 if let Some(policy) = macos_isolation {
                     hash.update(b"macos-pure-computation-v1");
-                    hash.update(policy.rss_limit_mib.get().to_le_bytes());
+                    hash.update(&policy.rss_limit_mib.get().to_le_bytes());
                 }
                 #[cfg(target_os = "linux")]
                 if let Some(policy) = linux_isolation {
                     hash.update(b"linux-seccomp-cgroup-v1");
-                    hash.update(policy.memory_mib.get().to_le_bytes());
-                    hash.update(policy.pids_max.get().to_le_bytes());
-                    hash.update(policy.cpu_percent.get().to_le_bytes());
+                    hash.update(&policy.memory_mib.get().to_le_bytes());
+                    hash.update(&policy.pids_max.get().to_le_bytes());
+                    hash.update(&policy.cpu_percent.get().to_le_bytes());
                 }
                 // This executable embeds the SDK, Wasm and shared runner modules.
                 hash_file(&mut hash, "embedded_v8", embedded_v8)?;
-                return Ok(format!("{:x}", hash.finalize()));
+                return Ok(encode_hex(hash.finish().as_ref()));
             }
             Engine::Node { node, package_dir } => (node, package_dir),
         };
@@ -368,7 +392,7 @@ impl Config {
             }
             hash_file(&mut hash, &name, &path)?;
         }
-        Ok(format!("{:x}", hash.finalize()))
+        Ok(encode_hex(hash.finish().as_ref()))
     }
 }
 

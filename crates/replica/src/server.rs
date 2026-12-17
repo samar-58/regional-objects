@@ -18,7 +18,7 @@ use axum::{
     Router,
 };
 use regional_log::{Replica, ReplicaError};
-use sha2::{Digest, Sha256};
+use ring::digest::{digest as sha256, SHA256};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 
@@ -54,7 +54,10 @@ fn router_with_drain(
     if token.is_empty() {
         return Err("REPLICA_TOKEN must not be empty".into());
     }
-    let token_digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+    let token_digest: [u8; 32] = sha256(&SHA256, token.as_bytes())
+        .as_ref()
+        .try_into()
+        .unwrap();
     let state = Arc::new(ServerState {
         replica,
         token_digest,
@@ -138,7 +141,10 @@ async fn auth_and_admit(
     if headers.next().is_some() {
         return (StatusCode::UNAUTHORIZED, "duplicate authorization header").into_response();
     }
-    let provided: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+    let provided: [u8; 32] = sha256(&SHA256, token.as_bytes())
+        .as_ref()
+        .try_into()
+        .unwrap();
     if !bool::from(state.token_digest.ct_eq(&provided)) {
         return (StatusCode::UNAUTHORIZED, "missing or invalid bearer token").into_response();
     }

@@ -134,10 +134,10 @@ impl Transport {
 
     pub(super) fn immutable(&self, key: &str, body: Vec<u8>) -> Result<()> {
         let len = body.len();
-        let expected = Sha256::digest(&body);
+        let expected = store::sha256_bytes(&body);
         if !self.put(key, body, PutMode::Create)? {
             let (existing, _) = self.read(key, len, None)?.ok_or("EIO")?;
-            if Sha256::digest(&existing) != expected {
+            if store::sha256_bytes(&existing) != expected {
                 return Err("EIO");
             }
         }

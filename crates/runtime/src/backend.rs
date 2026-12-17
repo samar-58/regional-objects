@@ -5,7 +5,9 @@
 use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use regional_objects::authority::Authority;
 
@@ -112,6 +114,11 @@ pub trait Backend: Send + Sync + 'static {
         due: Option<i64>,
         op_id: &str,
     ) -> BackendResult<bool>;
+    /// Whether `publish` inspects its `op_id` argument. Backends that ignore
+    /// `op_id` let the runtime skip hashing every published snapshot.
+    fn needs_op_id(&self) -> bool {
+        true
+    }
     fn due_keys(&self, now: i64) -> BackendResult<Vec<String>>;
     /// Page-delta publication, when the backend supports it. The runtime
     /// then keeps owned objects open and publishes only the pages each turn
@@ -153,39 +160,262 @@ pub trait DeltaBackend: Send + Sync {
     ) -> BackendResult<bool>;
 }
 
+const AUTH_MAX_BATCH: usize = 128;
+const AUTH_BATCH_WINDOW: Duration = Duration::from_micros(600);
+const AUTH_IDLE_LINGER: Duration = Duration::from_micros(150);
+const AUTH_QUEUE_CAP: usize = 4096;
+
+enum AuthCmd {
+    Acquire {
+        key: String,
+        reply: mpsc::SyncSender<BackendResult<i64>>,
+    },
+    Publish {
+        key: String,
+        epoch: i64,
+        previous: i64,
+        snapshot: Vec<u8>,
+        due: Option<i64>,
+        reply: mpsc::SyncSender<BackendResult<bool>>,
+    },
+}
+
+enum AuthPendingReply {
+    Acquire(mpsc::SyncSender<BackendResult<i64>>, i64),
+    Publish(mpsc::SyncSender<BackendResult<bool>>, bool),
+}
+
+impl AuthPendingReply {
+    fn send(self) {
+        match self {
+            AuthPendingReply::Acquire(tx, v) => {
+                let _ = tx.send(Ok(v));
+            }
+            AuthPendingReply::Publish(tx, v) => {
+                let _ = tx.send(Ok(v));
+            }
+        }
+    }
+
+    fn send_err(self, e: BackendError) {
+        match self {
+            AuthPendingReply::Acquire(tx, _) => {
+                let _ = tx.send(Err(e));
+            }
+            AuthPendingReply::Publish(tx, _) => {
+                let _ = tx.send(Err(e));
+            }
+        }
+    }
+}
+
+impl AuthCmd {
+    fn fail(self, e: BackendError) {
+        match self {
+            AuthCmd::Acquire { reply, .. } => {
+                let _ = reply.send(Err(e));
+            }
+            AuthCmd::Publish { reply, .. } => {
+                let _ = reply.send(Err(e));
+            }
+        }
+    }
+}
+
+struct InFlightGuard<'a>(&'a AtomicUsize);
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn authority_writer_loop(
+    mut auth: Authority,
+    rx: mpsc::Receiver<AuthCmd>,
+    in_flight: Arc<AtomicUsize>,
+) {
+    let mut batch: Vec<AuthCmd> = Vec::with_capacity(AUTH_MAX_BATCH);
+    let mut prev_batch_len = 1usize;
+    loop {
+        batch.clear();
+        let Ok(first) = rx.recv() else {
+            break;
+        };
+        batch.push(first);
+        while batch.len() < AUTH_MAX_BATCH {
+            match rx.try_recv() {
+                Ok(cmd) => batch.push(cmd),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+        // Adaptive group commit: commit immediately when only one caller is
+        // active (zero added latency for single-caller traffic), and coalesce
+        // concurrent writers into a single fsynced transaction.
+        if batch.len() < AUTH_MAX_BATCH
+            && (prev_batch_len > 1 || in_flight.load(Ordering::Acquire) > batch.len())
+        {
+            let deadline = Instant::now() + AUTH_BATCH_WINDOW;
+            while batch.len() < AUTH_MAX_BATCH {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let wait = (deadline - now).min(AUTH_IDLE_LINGER);
+                match rx.recv_timeout(wait) {
+                    Ok(cmd) => {
+                        batch.push(cmd);
+                        while batch.len() < AUTH_MAX_BATCH {
+                            match rx.try_recv() {
+                                Ok(cmd) => batch.push(cmd),
+                                Err(mpsc::TryRecvError::Empty) => break,
+                                Err(mpsc::TryRecvError::Disconnected) => break,
+                            }
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        }
+        prev_batch_len = batch.len();
+
+        let tx = match auth.begin_immediate() {
+            Ok(tx) => tx,
+            Err(e) => {
+                let err = sql(e);
+                for cmd in batch.drain(..) {
+                    cmd.fail(err.clone());
+                }
+                continue;
+            }
+        };
+
+        let mut replies = Vec::with_capacity(batch.len());
+        let mut abort_err: Option<BackendError> = None;
+        let mut iter = batch.drain(..);
+        for cmd in iter.by_ref() {
+            match cmd {
+                AuthCmd::Acquire { key, reply } => match Authority::acquire_in_tx(&tx, &key) {
+                    Ok(epoch) => replies.push(AuthPendingReply::Acquire(reply, epoch)),
+                    Err(e) => {
+                        let err = sql(e);
+                        let _ = reply.send(Err(err.clone()));
+                        abort_err = Some(err);
+                        break;
+                    }
+                },
+                AuthCmd::Publish {
+                    key,
+                    epoch,
+                    previous,
+                    snapshot,
+                    due,
+                    reply,
+                } => match Authority::publish_in_tx(&tx, &key, epoch, previous, &snapshot, due) {
+                    Ok(ok) => replies.push(AuthPendingReply::Publish(reply, ok)),
+                    Err(e) => {
+                        let err = sql(e);
+                        let _ = reply.send(Err(err.clone()));
+                        abort_err = Some(err);
+                        break;
+                    }
+                },
+            }
+        }
+
+        if let Some(err) = abort_err {
+            drop(tx);
+            for r in replies {
+                r.send_err(err.clone());
+            }
+            for cmd in iter {
+                cmd.fail(err.clone());
+            }
+            continue;
+        }
+
+        match tx.commit() {
+            Ok(()) => {
+                for r in replies {
+                    r.send();
+                }
+            }
+            Err(e) => {
+                let err = sql(e);
+                for r in replies {
+                    r.send_err(err.clone());
+                }
+            }
+        }
+    }
+}
+
 /// The root crate's single-file SQLite authority.
 ///
-/// All mutations from this process go through one writer connection behind a
-/// mutex, so in-process writers queue on a fair-ish lock instead of colliding
-/// inside SQLite and sleeping in its busy-handler backoff. Reads use a small
-/// pool of separate WAL reader connections, which never block on the writer.
-/// Cross-process fencing is unchanged: every mutation is still a
+/// All mutations from this process flow through a single-writer group-commit
+/// thread, so concurrent in-process writers share one `BEGIN IMMEDIATE`
+/// transaction (`synchronous = FULL`) instead of serializing one fsync per
+/// turn. Reads use a small pool of separate WAL reader connections, which never
+/// block on the writer. Cross-process fencing is unchanged: every batch is a
 /// `BEGIN IMMEDIATE` transaction on the shared file with `synchronous = FULL`,
 /// and other processes' writers are serialized by SQLite's file lock.
 pub struct SqliteAuthority {
-    writer: Mutex<Authority>,
+    tx: Option<mpsc::SyncSender<AuthCmd>>,
+    writer: Option<JoinHandle<()>>,
+    in_flight_writes: Arc<AtomicUsize>,
     readers: Vec<Mutex<Authority>>,
     next_reader: AtomicUsize,
 }
 
+impl Drop for SqliteAuthority {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.writer.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 impl SqliteAuthority {
     /// `connections` is the number of reader connections (at least one); one
-    /// additional connection is opened for writes.
+    /// additional connection is opened for the group-commit writer.
     pub fn open(path: &Path, connections: usize) -> BackendResult<Self> {
-        let writer = Mutex::new(Authority::open(path).map_err(sql)?);
+        let writer_auth = Authority::open(path).map_err(sql)?;
         let readers = (0..connections.max(1))
             .map(|_| Authority::open(path).map(Mutex::new).map_err(sql))
             .collect::<BackendResult<Vec<_>>>()?;
+        let (tx, rx) = mpsc::sync_channel(AUTH_QUEUE_CAP);
+        let in_flight_writes = Arc::new(AtomicUsize::new(0));
+        let in_flight_bg = Arc::clone(&in_flight_writes);
+        let writer = thread::Builder::new()
+            .name("authority-writer".into())
+            .spawn(move || authority_writer_loop(writer_auth, rx, in_flight_bg))
+            .map_err(|e| BackendError::Unavailable(format!("spawn authority writer: {e}")))?;
         Ok(Self {
-            writer,
+            tx: Some(tx),
+            writer: Some(writer),
+            in_flight_writes,
             readers,
             next_reader: AtomicUsize::new(0),
         })
     }
 
-    fn write<T>(&self, f: impl FnOnce(&mut Authority) -> rusqlite::Result<T>) -> BackendResult<T> {
-        let mut a = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        f(&mut a).map_err(sql)
+    fn send_write<T>(
+        &self,
+        make: impl FnOnce(mpsc::SyncSender<BackendResult<T>>) -> AuthCmd,
+    ) -> BackendResult<T> {
+        let Some(tx) = &self.tx else {
+            return Err(BackendError::Unavailable("authority writer closed".into()));
+        };
+        self.in_flight_writes.fetch_add(1, Ordering::AcqRel);
+        let _guard = InFlightGuard(&self.in_flight_writes);
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send(make(reply_tx))
+            .map_err(|_| BackendError::Unavailable("authority writer stopped".into()))?;
+        reply_rx
+            .recv()
+            .map_err(|_| BackendError::Unavailable("authority writer stopped".into()))?
     }
 
     fn read<T>(&self, f: impl FnOnce(&Authority) -> rusqlite::Result<T>) -> BackendResult<T> {
@@ -215,7 +445,10 @@ fn sql(e: rusqlite::Error) -> BackendError {
 
 impl Backend for SqliteAuthority {
     fn acquire(&self, key: &str) -> BackendResult<i64> {
-        self.write(|a| a.acquire(key))
+        self.send_write(|reply| AuthCmd::Acquire {
+            key: key.to_owned(),
+            reply,
+        })
     }
     fn load(&self, key: &str) -> BackendResult<Option<Head>> {
         self.read(|a| a.load(key))
@@ -236,7 +469,17 @@ impl Backend for SqliteAuthority {
         // A local commit either returns or errors; an error before COMMIT
         // returned leaves the head unchanged or advanced, and the caller's
         // receipt lookup resolves which.
-        self.write(|a| a.publish(key, epoch, previous, snapshot, due))
+        self.send_write(|reply| AuthCmd::Publish {
+            key: key.to_owned(),
+            epoch,
+            previous,
+            snapshot: snapshot.to_vec(),
+            due,
+            reply,
+        })
+    }
+    fn needs_op_id(&self) -> bool {
+        false
     }
     fn due_keys(&self, now: i64) -> BackendResult<Vec<String>> {
         self.read(|a| a.due_keys(now))

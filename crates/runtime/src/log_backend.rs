@@ -197,8 +197,8 @@ impl LogBackend {
             .map_err(|_| BackendError::Invalid(format!("{key}: turn count overflows")))?;
         let mut due = leader.base().and_then(|(_, _, d)| d);
         for stored in leader.log() {
-            if let Payload::Turn { due: d, .. } = &stored.entry.payload {
-                due = *d;
+            if let Some(d) = stored.entry.payload.due_opt() {
+                due = d;
             }
         }
         *guard = Some(Owned {
@@ -454,14 +454,23 @@ impl LogBackend {
             };
         }
         let next = owned.next_revision(turns.len())?;
-        let payloads = turns
-            .iter()
-            .map(|t| Payload::Turn {
-                due: t.due,
-                delta: t.delta.clone(),
-            })
-            .collect();
-        match owned.leader.append_batch(payloads) {
+        let payload = if turns.len() == 1 {
+            Payload::Turn {
+                due: turns[0].due,
+                delta: turns[0].delta.clone(),
+            }
+        } else {
+            let delta = PageDelta::coalesce(turns.iter().map(|t| &t.delta))
+                .map_err(|e| BackendError::Invalid(format!("coalesce turns: {e}")))?;
+            let count = u32::try_from(turns.len())
+                .map_err(|_| BackendError::Invalid("turn batch overflows u32".into()))?;
+            Payload::TurnBatch {
+                turns: count,
+                due: turns.last().and_then(|t| t.due),
+                delta,
+            }
+        };
+        match owned.leader.append(payload) {
             Ok(_) => {
                 // The runtime holds the open database; keep no copy here.
                 owned.image = None;
@@ -641,6 +650,10 @@ impl Backend for LogBackend {
             owned.release_base_image();
         }
         result
+    }
+
+    fn needs_op_id(&self) -> bool {
+        false
     }
 
     fn deltas(&self) -> Option<&dyn DeltaBackend> {

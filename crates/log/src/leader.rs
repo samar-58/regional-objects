@@ -412,7 +412,12 @@ impl Leader {
 
     /// Number of turns in `base()` plus `log()`: the revision at `last()`.
     pub fn turns(&self) -> u64 {
-        self.base.map_or(0, |b| b.turns) + self.log.iter().filter(|s| is_turn(s)).count() as u64
+        self.base.map_or(0, |b| b.turns)
+            + self
+                .log
+                .iter()
+                .map(|s| s.entry.payload.turn_count())
+                .sum::<u64>()
     }
 
     /// Database image at `last()`, without taking a new epoch.
@@ -433,7 +438,7 @@ impl Leader {
         if self.base.is_none() || self.base_image.is_some() {
             let mut image = self.base_image.take().unwrap_or_default();
             for s in &self.log {
-                if let Payload::Turn { delta, .. } = &s.entry.payload {
+                if let Some(delta) = s.entry.payload.delta() {
                     apply_delta(&mut image, delta).map_err(corrupt)?;
                 }
             }
@@ -743,8 +748,8 @@ impl Leader {
         let mut turns = self.base.map_or(0, |b| b.turns);
         let mut due = self.base.and_then(|b| b.due);
         for stored in &self.log[..drop_count] {
-            if let Payload::Turn { due: d, .. } = stored.entry.payload {
-                turns += 1;
+            turns += stored.entry.payload.turn_count();
+            if let Some(d) = stored.entry.payload.due_opt() {
                 due = d;
             }
         }
@@ -1100,9 +1105,9 @@ fn rebuild(
     let mut fetched_turns = base.as_ref().map_or(0, |b| b.turns);
     let mut image = base.map(|b| b.image).unwrap_or_default();
     for s in &log {
-        if let Payload::Turn { delta, .. } = &s.entry.payload {
+        if let Some(delta) = s.entry.payload.delta() {
             apply_delta(&mut image, delta).map_err(|e| e.to_string())?;
-            fetched_turns += 1;
+            fetched_turns += s.entry.payload.turn_count();
         }
     }
     if fetched_turns != turns {
@@ -1126,17 +1131,9 @@ fn record_ack(
     reply
 }
 
-fn is_turn(s: &Stored) -> bool {
-    matches!(s.entry.payload, Payload::Turn { .. })
-}
-
 /// Memory charged for one retained entry.
 fn stored_bytes(s: &Stored) -> usize {
-    ENTRY_OVERHEAD
-        + match &s.entry.payload {
-            Payload::EpochStart => 0,
-            Payload::Turn { delta, .. } => delta.content_bytes(),
-        }
+    ENTRY_OVERHEAD + s.entry.payload.delta().map_or(0, |d| d.content_bytes())
 }
 
 fn recv_until<T>(rx: &mpsc::Receiver<T>, deadline: Instant) -> Option<T> {
@@ -1393,17 +1390,14 @@ mod tests {
 
     fn turn_tags(log: &[Stored]) -> Vec<u8> {
         log.iter()
-            .filter_map(|s| match &s.entry.payload {
-                Payload::Turn { delta, .. } => Some(delta.pages[0].1[0]),
-                Payload::EpochStart => None,
-            })
+            .filter_map(|s| s.entry.payload.delta().map(|d| d.pages[0].1[0]))
             .collect()
     }
 
     fn materialize_leader(leader: &mut Leader) -> Vec<u8> {
         let mut img = leader.take_base_image().unwrap_or_default();
         for s in leader.log() {
-            if let Payload::Turn { delta, .. } = &s.entry.payload {
+            if let Some(delta) = s.entry.payload.delta() {
                 apply_delta(&mut img, delta).unwrap();
             }
         }

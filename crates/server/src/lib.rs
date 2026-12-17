@@ -13,8 +13,10 @@ use axum::{
     Json, Router,
 };
 use regional_runtime::{Registry, Runtime, COMMIT_STAGE_BOUNDS_NS};
+use ring::digest::{digest as ring_sha256, SHA256};
 use serde::Deserialize;
 use serde_json::{json, Value};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
@@ -334,7 +336,7 @@ impl App {
                 if !valid_token(token) {
                     return Err(io::Error::other("invalid REGIONAL_WORKER_TOKEN"));
                 }
-                Ok(<[u8; 32]>::from(Sha256::digest(token.as_bytes())))
+                Ok(sha256_bytes(token.as_bytes()))
             })
             .transpose()?;
         let mut seen: HashSet<_> = worker_digest.into_iter().collect();
@@ -349,7 +351,7 @@ impl App {
             {
                 return Err(invalid());
             }
-            let digest: [u8; 32] = Sha256::digest(e.token.as_bytes()).into();
+            let digest: [u8; 32] = sha256_bytes(e.token.as_bytes());
             if !seen.insert(digest) {
                 return Err(invalid());
             }
@@ -433,6 +435,10 @@ pub(crate) struct Access {
     external_tools: bool,
 }
 
+pub(crate) fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    ring_sha256(&SHA256, bytes).as_ref().try_into().unwrap()
+}
+
 fn bearer_digest(app: &App, req: &Request) -> Api<[u8; 32]> {
     if app.draining.load(Ordering::Acquire) {
         return Err(ApiError::new(
@@ -457,7 +463,7 @@ fn bearer_digest(app: &App, req: &Request) -> Api<[u8; 32]> {
     if headers.next().is_some() {
         return Err(ApiError::unauthorized());
     }
-    Ok(Sha256::digest(token.as_bytes()).into())
+    Ok(sha256_bytes(token.as_bytes()))
 }
 
 async fn admit(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Api<Response> {

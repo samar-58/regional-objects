@@ -17,14 +17,15 @@ regional-replica = { path = "../replica", optional = true }
 url = { version = "2", optional = true }
 axum = "0.8"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
 subtle = "2"
 regional-runtime = { path = "../runtime", features = ["agent", "approval"] }
 regional-store = { path = "../regional-store", optional = true, features = ["s3"] }
 
 [dev-dependencies]
+sha2 = "0.10"
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
 regional-log = { path = "../log" }

@@ -1,8 +1,8 @@
 //! Conditional regional authority. See README.md for retry and capacity semantics.
 use futures::{StreamExt, TryStreamExt};
 use object_store::{path::Path, ObjectStore, PutMode, UpdateVersion};
+use ring::digest::{digest as sha256, SHA256};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -57,7 +57,14 @@ pub struct RegionalStore {
 }
 
 fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let d = sha256(&SHA256, bytes);
+    let mut out = String::with_capacity(64);
+    for &b in d.as_ref() {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 fn conflict(e: &object_store::Error) -> bool {
@@ -185,8 +192,9 @@ impl RegionalStore {
         if key.is_empty() || key.len() > 256 {
             return Err(Error::Invalid("invalid key length"));
         }
-        let hash = Sha256::digest(key.as_bytes());
-        Ok(u16::from_be_bytes([hash[0], hash[1]]) >> 4)
+        let hash = sha256(&SHA256, key.as_bytes());
+        let h = hash.as_ref();
+        Ok(u16::from_be_bytes([h[0], h[1]]) >> 4)
     }
     fn shard_path(&self, id: u16) -> Path {
         self.prefix.child(FORMAT).child(format!("{id:03x}"))

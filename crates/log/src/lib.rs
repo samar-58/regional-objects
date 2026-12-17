@@ -12,6 +12,8 @@
 mod dispatch;
 mod entry;
 mod leader;
+#[cfg(feature = "sqlite")]
+mod mem_vfs;
 mod pages;
 mod replica;
 #[cfg(feature = "sqlite")]
@@ -22,13 +24,15 @@ pub use dispatch::{
     DEFAULT_MAX_INFLIGHT_PER_REPLICA, DEFAULT_MAX_THREADS,
 };
 pub use entry::{
-    base_digest, chain, Base, CodecError, Entry, Epoch, Hash, LogPos, PageDelta, Payload, Seq,
-    Stored,
+    base_digest, chain, chain_encoded, Base, CodecError, Entry, Epoch, Hash, LogPos, PageDelta,
+    Payload, Seq, Stored,
 };
 pub use leader::{
     committed_empty, committed_empty_with_dispatcher, quorum, Leader, LeaderError,
     DEFAULT_RETAIN_FLOOR_BYTES, DEFAULT_RETAIN_WINDOW,
 };
+#[cfg(feature = "sqlite")]
+pub use mem_vfs::{open_mem_object_db, MemCapture};
 pub use pages::{apply_delta, apply_to_file, fold_base, materialize};
 pub use replica::{
     last_turn_due, last_turn_due_with_base, plan_append, plan_install, plan_seal,
