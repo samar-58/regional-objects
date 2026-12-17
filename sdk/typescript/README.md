@@ -12,16 +12,11 @@ import { RegionalObjects } from './src/effect.ts';
 
 const report = Effect.gen(function* () {
   const ro = yield* RegionalObjects;
-  const workspace = yield* ro.workspace('demo');
-  const base = yield* workspace.snapshot();
+  const base = yield* ro.workspace('demo').snapshot();
   const input = yield* base.write('input.txt', 'beta\nalpha\n');
-  const queue = yield* ro.queue('default');
-  const { profile } = yield* queue.info();
-  const job = yield* queue.prepare({
-    workspace: input, profile, command: 'sort input.txt > report.txt',
+  const job = yield* ro.queue('default').submit({
+    workspace: input, command: 'sort input.txt > report.txt',
   });
-  // In a durable application, persist job.id and job.request here.
-  yield* job.submit();
   const done = yield* job.wait({ timeoutMs: 120_000, cancelOnExit: true });
   if (done.status === 'succeeded' && done.output) return yield* job.text('report.txt');
   return done.result?.text ?? done.status;
@@ -31,7 +26,9 @@ const owner = RegionalObjects.layer({ baseUrl: process.env.RO_URL!, token: proce
 console.log(await Effect.runPromise(Effect.provide(report, owner)));
 ```
 
-Operations are lazy. Each execution of `queue.submit(input)` or a write without an explicit ID creates a fresh operation. For application-level retries, prepare a handle once and rerun `job.submit()`, or supply a stable write ID and the original bytes, base and generation. After a restart, use `const job = yield* queue.job(id)` and `yield* job.wait()`.
+Select a workspace or queue directly. The first operation checks its name and returns a typed failure before any HTTP request if the name is invalid.
+
+Operations are lazy. Each execution of `queue.submit(input)` or a write without an explicit ID creates a fresh operation. For durable submissions, use `const job = yield* queue.prepare(input)` with an explicit profile, save `job.id` and `job.request`, then run `yield* job.submit()`. Retry the same handle or supply a stable write ID and the original bytes, base and generation. After a restart, use `const job = yield* queue.job(id)` and `yield* job.wait()`.
 
 Expected failures have type `RegionalObjectsError`. Use `Effect.catchTag('RegionalObjectsError', handler)` to recover. Interrupting a fiber aborts its fetch and stops retries and polling. A caller-supplied `AbortSignal` fails the operation with `kind === 'aborted'`. Remote work continues unless you call `job.cancel()` or set `cancelOnExit` on the wait. A nonzero command exit returns a failed job whose diagnostic files may still be available.
 

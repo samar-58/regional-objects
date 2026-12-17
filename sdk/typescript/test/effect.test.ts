@@ -30,9 +30,8 @@ test('a provided client prepares lazily, resumes by ID and verifies the pinned a
   });
   const program = Effect.gen(function* () {
     const client = yield* RegionalObjects;
-    const workspace = yield* client.workspace('project');
-    const queue = yield* client.queue('compute');
-    const snap = yield* workspace.snapshot();
+    const queue = client.queue('compute');
+    const snap = yield* client.workspace('project').snapshot();
     const prepared = yield* queue.prepare({ id: 'job1', workspace: snap, profile: 'busybox', command: 'echo -n ok > report' });
     const submit = prepared.submit();
     assert.equal(prepared.request?.head, head);
@@ -48,6 +47,48 @@ test('a provided client prepares lazily, resumes by ID and verifies the pinned a
   ]);
 });
 
+test('workspace and queue selectors chain directly into lazy operations', async () => {
+  const calls: string[] = [];
+  const client = Effect.runSync(Client.make({
+    ...owner,
+    fetch: async (url, init) => {
+      calls.push(`${init.method} ${new URL(url).pathname}`);
+      if (init.method === 'GET') {
+        return Response.json({ workspace: { digest: head, generation: 1 }, empty: false, versions: null });
+      }
+      return Response.json(queued);
+    },
+  }));
+  const snapshot = client.workspace('project').snapshot();
+  assert.deepEqual(calls, []);
+  const workspace = await Effect.runPromise(snapshot);
+  const submit = client.queue('compute').submit({ workspace, id: 'job1', profile: 'busybox', command: 'true' });
+  assert.deepEqual(calls, ['GET /v1/workspaces/project']);
+  assert.equal((await Effect.runPromise(submit)).last?.status, 'queued');
+  assert.deepEqual(calls, ['GET /v1/workspaces/project', 'POST /v1/jobs/compute/job1']);
+});
+
+test('invalid selectors fail in the typed channel before dispatch, including local job operations', async () => {
+  let calls = 0;
+  const client = Effect.runSync(Client.make({
+    ...owner,
+    fetch: async () => { calls++; return Response.json({}); },
+  }));
+  const workspace = client.workspace('../other');
+  const queue = client.queue('q'.repeat(61));
+  const input = { workspace: 'project', head, profile: 'busybox', command: 'true' };
+  const operations: Effect.Effect<unknown, RegionalObjectsError>[] = [
+    workspace.snapshot(), workspace.read('a', head), workspace.write('a', 'ok', { base: head, generation: 1 }),
+    queue.info(), queue.prepare(input), queue.submit(input), queue.job('job1'),
+  ];
+  for (const operation of operations) {
+    const error = await Effect.runPromise(Effect.flip(operation));
+    assert.ok(error instanceof RegionalObjectsError);
+    assert.equal(error.code, 'invalid_argument');
+  }
+  assert.equal(calls, 0);
+});
+
 test('configuration, local validation and malformed responses use the typed error channel', async () => {
   const invalid = Effect.runSync(Effect.flip(Client.make({ ...owner, token: '' })));
   assert.ok(invalid instanceof RegionalObjectsError);
@@ -60,7 +101,7 @@ test('configuration, local validation and malformed responses use the typed erro
       return Response.json({ workspace: output, empty: false, versions: { recent: ['bad'], checkpoints: {}, origin: null } });
     },
   }));
-  const ws = Effect.runSync(client.workspace('project'));
+  const ws = client.workspace('project');
   const bad = ws.read('../escape', head).pipe(Effect.catchTag('RegionalObjectsError', e => Effect.succeed(e.code)));
   assert.equal(await Effect.runPromise(bad), 'invalid_argument');
   assert.equal(calls, 0);
@@ -79,7 +120,7 @@ test('request timeouts interrupt fetch and retry the same write on the Effect cl
         return Response.json({ accepted: true, workspace: output });
       },
     });
-    const ws = yield* client.workspace('project');
+    const ws = client.workspace('project');
     const fiber = yield* Effect.forkChild(ws.write('report', 'ok', { base: head, generation: 1 }));
     yield* TestClock.adjust(1000);
     assert.equal(calls[0]?.init.signal?.aborted, true);
@@ -111,7 +152,7 @@ test('interrupting a wait aborts the active poll and only cancels remotely when 
         return new Promise<Response>(() => {});
       },
     }));
-    const queue = Effect.runSync(client.queue('compute'));
+    const queue = client.queue('compute');
     const handle = Effect.runSync(queue.job('job1'));
     const fiber = Effect.runFork(handle.wait({ cancelOnExit }));
     const signal = await started.promise;

@@ -117,8 +117,10 @@ export class Client {
     return validate(() => new Client(options));
   }
 
-  workspace(name: string): Operation<Workspace> { return validate(() => new Workspace(this, name)); }
-  queue(name: string): Operation<Queue> { return validate(() => new Queue(this, name)); }
+  /** Select a workspace. Operations validate the name before sending a request. */
+  workspace(name: string): Workspace { return new Workspace(this, name); }
+  /** Select a queue. Operations validate the name before preparing or accessing a job. */
+  queue(name: string): Queue { return new Queue(this, name); }
 
   // Reading the body is part of the attempt. A socket may fail after headers arrive.
   #request<T>(r: Req, consume: (res: Response) => Promise<T>): Operation<T> {
@@ -217,8 +219,8 @@ async function httpError(res: Response, method: string, path: string, token: str
   return new RegionalObjectsError('http', code, `${method} ${path}: ${res.status} ${code}: ${message}`, { status: res.status, retryable, receipt: body.receipt });
 }
 
-function invalidResponse(what: string): never {
-  throw new RegionalObjectsError('protocol', 'invalid_response', `invalid ${what} response`);
+function invalidResponse(what: string): RegionalObjectsError {
+  return new RegionalObjectsError('protocol', 'invalid_response', `invalid ${what} response`);
 }
 
 const isRoot = Schema.is(Root);
@@ -227,17 +229,17 @@ const isQueue = Schema.is(QueueInfo);
 const isJob = Schema.is(Job);
 
 function checkJob(job: unknown, queue: string, id: string, request?: PreparedRequest): asserts job is Job {
-  if (!isJob(job) || job.id !== id || job.queue !== queue) invalidResponse('job');
+  if (!isJob(job) || job.id !== id || job.queue !== queue) throw invalidResponse('job');
   if (request && (request.workspace !== job.workspace || request.head !== job.head ||
       (request.profile !== undefined && request.profile !== job.profile) ||
       (request.image_digest !== undefined && job.image_digest !== null && request.image_digest !== job.image_digest))) {
-    invalidResponse('job identity');
+    throw invalidResponse('job identity');
   }
   const { output, result, status } = job;
   // A completed job may have lost its output to retention. It must still have a result.
   if (status === 'succeeded' || status === 'failed') {
-    if (!result || result.ok !== (result.exit_code === 0) || (status === 'succeeded' && !result.ok)) invalidResponse('job result');
-  } else if (output !== null || result !== null) invalidResponse('unfinished job');
+    if (!result || result.ok !== (result.exit_code === 0) || (status === 'succeeded' && !result.ok)) throw invalidResponse('job result');
+  } else if (output !== null || result !== null) throw invalidResponse('unfinished job');
 }
 
 /** Provide one validated owner client to an Effect program. */
@@ -250,15 +252,23 @@ export class RegionalObjects extends Context.Service<RegionalObjects, Client>()(
 export class Workspace {
   readonly client: Client;
   readonly name: string;
-  constructor(client: Client, name: string) { this.client = client; this.name = check(isName, name, 'workspace name'); }
+  constructor(client: Client, name: string) { this.client = client; this.name = name; }
+
+  /** @internal Promise callers validate at selection time. */
+  validated(): this {
+    check(isName, this.name, 'workspace name');
+    return this;
+  }
 
   get #path() { return `v1/workspaces/${this.name}`; }
 
   get(o: CallOptions = {}): Operation<WorkspaceState> {
-    return Effect.flatMap(this.client.json({ method: 'GET', path: this.#path, signal: o.signal }), s => validate(() => {
-      if (!isWorkspace(s)) invalidResponse('workspace');
-      return s;
-    }));
+    return Effect.gen({ self: this }, function* () {
+      yield* validate(() => this.validated());
+      const state = yield* this.client.json({ method: 'GET', path: this.#path, signal: o.signal });
+      if (!isWorkspace(state)) return yield* Effect.fail(invalidResponse('workspace'));
+      return state;
+    });
   }
 
   /** Pin the current root. Reads through the snapshot are verified against it. */
@@ -268,6 +278,7 @@ export class Workspace {
 
   /** @internal Preserve synchronous argument checks for Promise callers. */
   readRequest(path: string, head: string, o: CallOptions): Operation<Uint8Array> {
+    this.validated();
     checkPath(path);
     check(isDigest, head, 'head digest');
     return this.client.bytes({ method: 'GET', path: `${this.#path}/files`, query: { head, path }, signal: o.signal }, head);
@@ -284,6 +295,7 @@ export class Workspace {
       return withId(id, Effect.gen({ self: this }, function* () {
         const { base, generation, signal } = o;
         const body = yield* validate(() => {
+          this.validated();
           check(isName, id, 'operation id');
           checkPath(path);
           check(isDigest, base, 'base digest');
@@ -299,8 +311,8 @@ export class Workspace {
         return yield* validate(() => {
           if (!record(r) || r.accepted !== true) throw new RegionalObjectsError('protocol', 'not_accepted', 'write was not accepted');
           const { workspace } = r;
-          if (!isRoot(workspace)) invalidResponse('workspace root');
-          if (workspace.generation !== generation + 1) invalidResponse('write generation');
+          if (!isRoot(workspace)) throw invalidResponse('workspace root');
+          if (workspace.generation !== generation + 1) throw invalidResponse('write generation');
           return { id, workspace };
         });
       }));
@@ -355,14 +367,21 @@ export function prepareRequest(input: SubmitInput): PreparedRequest {
 export class Queue {
   readonly client: Client;
   readonly name: string;
-  constructor(client: Client, name: string) { this.client = client; this.name = check(isQueueName, name, 'queue name'); }
+  constructor(client: Client, name: string) { this.client = client; this.name = name; }
+
+  /** @internal Promise callers validate at selection time. */
+  validated(): this {
+    check(isQueueName, this.name, 'queue name');
+    return this;
+  }
 
   info(o: CallOptions = {}): Operation<QueueInfo> {
-    const info = this.client.json({ method: 'GET', path: `v1/jobs/${this.name}`, signal: o.signal });
-    return Effect.flatMap(info, value => validate(() => {
-      if (!isQueue(value)) invalidResponse('queue');
-      return value;
-    }));
+    return Effect.gen({ self: this }, function* () {
+      yield* validate(() => this.validated());
+      const info = yield* this.client.json({ method: 'GET', path: `v1/jobs/${this.name}`, signal: o.signal });
+      if (!isQueue(info)) return yield* Effect.fail(invalidResponse('queue'));
+      return info;
+    });
   }
 
   /** Prepare once and persist the ID and request before submitting. */
@@ -385,7 +404,7 @@ export class JobHandle {
   #last: Job | undefined;
 
   constructor(queue: Queue, id: string, body?: PreparedRequest) {
-    this.queue = queue;
+    this.queue = queue.validated();
     this.id = check(isName, id, 'job id');
     if (body) {
       check(isName, body.workspace, 'workspace name');
@@ -492,7 +511,7 @@ export class JobHandle {
       const prior = this.#last;
       if (prior && (prior.workspace !== job.workspace || prior.head !== job.head || prior.profile !== job.profile ||
           (prior.image_digest && job.image_digest && prior.image_digest !== job.image_digest) ||
-          (prior.output && job.output && prior.output.digest !== job.output.digest))) invalidResponse('job identity');
+          (prior.output && job.output && prior.output.digest !== job.output.digest))) throw invalidResponse('job identity');
       if (job.output) Object.freeze(job.output);
       if (job.result) Object.freeze(job.result);
       this.#last = Object.freeze(job);

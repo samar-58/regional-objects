@@ -10,7 +10,7 @@ const env = (k: string, d?: string): string => {
 
 const smoke = Effect.gen(function* () {
   const client = yield* RegionalObjects;
-  const queue = yield* client.queue(env('RO_QUEUE', 'default'));
+  const queue = client.queue(env('RO_QUEUE', 'default'));
   const info = yield* queue.info();
   console.log('queue', info.profile, info.health);
 
@@ -20,8 +20,7 @@ const smoke = Effect.gen(function* () {
   if (resume) {
     job = yield* queue.job(resume);
   } else {
-    const workspace = yield* client.workspace(env('RO_WORKSPACE'));
-    const base = yield* workspace.snapshot();
+    const base = yield* client.workspace(env('RO_WORKSPACE')).snapshot();
     console.log('snapshot', base.digest, base.generation);
     const greeting = `hello from sdk ${new Date().toISOString()}\n`;
     const snap = yield* base.write('hello.txt', greeting);
