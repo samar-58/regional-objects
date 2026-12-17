@@ -26,6 +26,7 @@ tokio = { version = "1", features = ["rt", "time"] }
 deno_core = { version = "=0.414.0", optional = true }
 deno_web = { version = "=0.292.0", optional = true }
 deno_webidl = { version = "=0.261.0", optional = true }
+sha2 = "0.10"
 
 [profile.dev]
 debug = 0

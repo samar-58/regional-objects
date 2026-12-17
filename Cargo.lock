@@ -1217,10 +1217,10 @@ name = "regional-agent"
 version = "0.1.0"
 dependencies = [
  "regional-handler",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
 ]
 
@@ -1266,8 +1266,8 @@ dependencies = [
 name = "regional-log"
 version = "0.1.0"
 dependencies = [
+ "ring",
  "rusqlite",
- "sha2",
  "tempfile",
 ]
 
@@ -1295,8 +1295,8 @@ dependencies = [
  "axum",
  "regional-log",
  "reqwest",
+ "ring",
  "rusqlite",
- "sha2",
  "subtle",
  "tempfile",
  "tokio",
@@ -1313,9 +1313,9 @@ dependencies = [
  "regional-log",
  "regional-objects",
  "regional-store",
+ "ring",
  "rusqlite",
  "serde_json",
- "sha2",
  "tempfile",
  "tokio",
 ]
@@ -1334,6 +1334,7 @@ dependencies = [
  "regional-store",
  "regional-verification",
  "regional-workspace",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1353,9 +1354,9 @@ dependencies = [
  "futures",
  "object_store",
  "rand 0.9.5",
+ "ring",
  "serde",
  "serde_json",
- "sha2",
  "thiserror",
  "tokio",
 ]
@@ -1412,10 +1413,10 @@ dependencies = [
  "object_store",
  "rand 0.9.5",
  "regional-store",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
- "sha2",
  "tar",
  "tempfile",
  "tokio",

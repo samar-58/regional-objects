@@ -9,8 +9,8 @@ description = "Durable SQLite-backed replica with group commit, HTTP server, and
 axum = "0.8"
 regional-log = { path = "../log" }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+ring = "0.17"
 rusqlite = { version = "0.43", features = ["bundled"] }
-sha2 = "0.10"
 subtle = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 

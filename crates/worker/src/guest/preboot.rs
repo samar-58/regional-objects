@@ -201,8 +201,15 @@ fn monitor(mut launch: Launch, until: Instant, rx: mpsc::Receiver<bool>) -> Opti
         if checkout {
             return ready.then_some(launch);
         }
-        let wait =
-            Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now()));
+        // Poll tightly while waiting for the child's ready greeting so a fast
+        // boot isn't penalized by up to 20 ms; once ready, rx.recv_timeout
+        // wakes immediately on checkout while still checking RSS/liveness.
+        let poll = if ready {
+            Duration::from_millis(20)
+        } else {
+            Duration::from_millis(1)
+        };
+        let wait = poll.min(deadline.saturating_duration_since(Instant::now()));
         match rx.recv_timeout(wait) {
             Ok(true) => checkout = true,
             Ok(false) => return None,

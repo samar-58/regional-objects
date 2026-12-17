@@ -21,7 +21,7 @@ use crate::store::{self, Staged, Stored, Turn};
 use self::read_cache::{CachedRead, ReadCache};
 
 mod builtins;
-mod read_cache;
+pub(crate) mod read_cache;
 
 /// Resource bounds. Defaults suit the beta qualification envelope.
 #[derive(Debug, Clone)]
@@ -104,12 +104,24 @@ struct SlotState {
     rev: Option<i64>,
     /// Wake hint from the same confirmed publication as rev.
     due: Option<i64>,
+    /// Warm in-memory database at `rev` for snapshots up to `ReadCopy::MEMORY_LIMIT`.
+    /// Keeps SQLite pages and `prepare_cached` statements in RAM without disk I/O.
+    conn: Option<Connection>,
+    /// True when the local copy is stored on disk at `slot.path` (fallback for
+    /// snapshots larger than `ReadCopy::MEMORY_LIMIT` or corrupt/empty payloads).
+    has_file: bool,
     /// Derived only from the verified image at `rev`.
     reads: ReadCache,
 }
 
 impl SlotState {
     fn invalidate(&mut self) {
+        self.rev = None;
+        self.conn = None;
+        self.reads = ReadCache::default();
+    }
+
+    fn invalidate_keep_conn(&mut self) {
         self.rev = None;
         self.reads = ReadCache::default();
     }
@@ -127,7 +139,11 @@ struct Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        store::remove(&self.path);
+        let st = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        st.conn = None;
+        if st.has_file {
+            store::remove(&self.path);
+        }
     }
 }
 
@@ -388,11 +404,33 @@ fn file_identity(_path: &Path) -> Option<(u64, u64)> {
 /// returned. The copy is untrusted (`rev = None`) until restore completes.
 fn restore_head(st: &mut SlotState, path: &Path, head: Option<Head>) -> Result<i64> {
     st.invalidate();
-    store::restore(path, head.as_ref().map(|h| h.1.as_slice()))?;
-    st.due = head.as_ref().and_then(|h| h.2);
-    let rev = head.map_or(0, |h| h.0);
-    st.rev = Some(rev);
-    Ok(rev)
+    match head {
+        None => {
+            if st.has_file {
+                store::remove(path);
+                st.has_file = false;
+            }
+            st.conn = Some(store::open_local_memory()?);
+            st.due = None;
+            st.rev = Some(0);
+            Ok(0)
+        }
+        Some((rev, bytes, due)) => {
+            if (1..=ReadCopy::MEMORY_LIMIT).contains(&bytes.len()) {
+                if st.has_file {
+                    store::remove(path);
+                    st.has_file = false;
+                }
+                st.conn = Some(store::open_local_memory_from(&bytes)?);
+            } else {
+                store::restore(path, Some(&bytes))?;
+                st.has_file = true;
+            }
+            st.due = due;
+            st.rev = Some(rev);
+            Ok(rev)
+        }
+    }
 }
 
 struct Admit<'a>(&'a AtomicUsize);
@@ -862,7 +900,7 @@ impl Runtime {
     ) -> Result<Option<T>> {
         #[cfg(feature = "replicated-log")]
         if let Some(hot) = &self.worker.hot {
-            return self.hot_read(hot, k, f);
+            return self.hot_read(hot, k, query, f);
         }
         let key = k.as_str();
         let slot = lock(&self.worker.slots).get(key).cloned();
@@ -881,10 +919,18 @@ impl Runtime {
                             if let Some(value) = query.and_then(|q| q.lookup(&state.reads)) {
                                 return Ok(Some(value));
                             }
-                            if let Some(meta) = slot.path.metadata().ok().filter(|m| m.is_file()) {
-                                let copy =
-                                    ReadCopy::from_file(&self.worker, &slot.path, meta.len())?;
+                            if let Some(conn) = state.conn.as_mut() {
+                                let serialized = conn.serialize(rusqlite::MAIN_DB)?;
+                                let copy = ReadCopy::from_bytes(&self.worker, &serialized)?;
                                 verified = Some((copy, rev, state.due));
+                            } else if state.has_file {
+                                if let Some(meta) =
+                                    slot.path.metadata().ok().filter(|m| m.is_file())
+                                {
+                                    let copy =
+                                        ReadCopy::from_file(&self.worker, &slot.path, meta.len())?;
+                                    verified = Some((copy, rev, state.due));
+                                }
                             }
                         }
                         HeadCheck::Changed(None) => {
@@ -912,7 +958,9 @@ impl Runtime {
                 if let Ok(slot) = self.worker.slot(key, &self.limits) {
                     if let Ok(mut state) = slot.state.try_lock() {
                         if (state.rev.is_none() && state.epoch.is_none())
-                            || (!slot.path.exists() && state.rev == Some(rev))
+                            || (state.conn.is_none()
+                                && (!state.has_file || !slot.path.exists())
+                                && state.rev == Some(rev))
                         {
                             restore_head(&mut state, &slot.path, Some((rev, bytes, due)))?;
                         }
@@ -984,7 +1032,8 @@ impl Runtime {
             // Set when the head came from a non-linearizable owner check.
             let mut unverified = false;
             let prev = metrics.time(Stage::Head, || {
-                let head = match st.rev.filter(|_| path.exists()) {
+                let has_local = st.conn.is_some() || (st.has_file && path.exists());
+                let head = match st.rev.filter(|_| has_local) {
                     Some(rev) => {
                         unverified = !self.worker.backend.turn_head_is_linearizable();
                         match self.call(|b| b.turn_head(key, rev))? {
@@ -1011,8 +1060,12 @@ impl Runtime {
                 metrics,
             };
             let staged = metrics.time(Stage::LocalTransaction, || {
-                let mut conn = store::open_local(&path)?;
-                Ok::<_, Error>(stage(&mut conn, &turn))
+                if let Some(conn) = st.conn.as_mut() {
+                    Ok::<_, Error>(stage(conn, &turn))
+                } else {
+                    let mut conn = store::open_local(&path)?;
+                    Ok::<_, Error>(stage(&mut conn, &turn))
+                }
             })?;
             let (receipt, due) = match staged {
                 Err(e) => {
@@ -1033,24 +1086,65 @@ impl Runtime {
                 Ok(Staged::Existing(s)) => return Ok(TurnOut::Existing(s)),
                 Ok(Staged::Committed { receipt, hint }) => (receipt, hint),
             };
-            st.invalidate(); // local copy is now ahead of the head until published
-            let bytes = metrics.time(Stage::SnapshotRead, || fs::read(&path))?;
+            st.invalidate_keep_conn(); // local copy is now ahead of the head until published
+            enum SnapshotBytes<'a> {
+                Serialized(rusqlite::serialize::Data<'a>),
+                Owned(Vec<u8>),
+            }
+            impl std::ops::Deref for SnapshotBytes<'_> {
+                type Target = [u8];
+                fn deref(&self) -> &[u8] {
+                    match self {
+                        SnapshotBytes::Serialized(d) => d,
+                        SnapshotBytes::Owned(v) => v,
+                    }
+                }
+            }
+            let bytes = metrics.time(Stage::SnapshotRead, || {
+                if let Some(conn) = st.conn.as_mut() {
+                    conn.serialize(rusqlite::MAIN_DB)
+                        .map(SnapshotBytes::Serialized)
+                        .map_err(Error::from)
+                } else {
+                    fs::read(&path)
+                        .map(SnapshotBytes::Owned)
+                        .map_err(Error::from)
+                }
+            })?;
+            let byte_len = bytes.len();
             metrics
                 .snapshot_read_bytes
-                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-            if bytes.len() > self.limits.max_state_bytes {
+                .fetch_add(byte_len as u64, Ordering::Relaxed);
+            if byte_len > self.limits.max_state_bytes {
+                drop(bytes);
+                st.conn = None;
                 return Err(Error::TooLarge {
                     what: "object state",
                     limit: self.limits.max_state_bytes,
-                    actual: bytes.len(),
+                    actual: byte_len,
                 });
             }
             let op = metrics.time(Stage::SnapshotHash, || {
-                format!("{epoch}-{prev}-{}", &store::hex(&bytes)[..32])
+                if self.worker.backend.needs_op_id() {
+                    format!("{epoch}-{prev}-{}", &store::hex(&bytes)[..32])
+                } else {
+                    String::new()
+                }
             });
             let published = metrics.time(Stage::Publish, || {
                 self.publish(key, epoch, prev, &bytes, due, &op)
             });
+            let spill_to_file = matches!(published, Published::Clean | Published::AfterUncertainty)
+                && byte_len > ReadCopy::MEMORY_LIMIT
+                && matches!(bytes, SnapshotBytes::Serialized(_));
+            if spill_to_file {
+                store::restore(&path, Some(&bytes))?;
+            }
+            drop(bytes);
+            if spill_to_file {
+                st.conn = None;
+                st.has_file = true;
+            }
             match published {
                 Published::Clean => {
                     st.rev = Some(prev + 1);
@@ -1069,9 +1163,11 @@ impl Runtime {
                     // Re-acquire and replay against the new head; a receipt
                     // committed meanwhile is returned as Existing.
                     st.epoch = None;
+                    st.conn = None;
                 }
                 Published::Unknown(detail) => {
                     st.epoch = None;
+                    st.conn = None;
                     return Err(Error::Unconfirmed {
                         key: key.into(),
                         event_id: event_id.into(),

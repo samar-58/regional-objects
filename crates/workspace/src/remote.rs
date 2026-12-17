@@ -8,7 +8,7 @@ mod transport;
 mod uploads;
 use super::*;
 use object_store::PutMode;
-use sha2::{Digest, Sha256};
+use ring::digest::{Context, SHA256};
 use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
 use transport::Transport;
 
@@ -93,13 +93,12 @@ impl Catalog {
     }
 
     fn checksum(scope: &str, data: &[u8]) -> Hash {
-        Sha256::new()
-            .chain_update(b"regional-workspace-index-v1\0")
-            .chain_update(scope.as_bytes())
-            .chain_update([0])
-            .chain_update(data)
-            .finalize()
-            .into()
+        let mut h = Context::new(&SHA256);
+        h.update(b"regional-workspace-index-v1\0");
+        h.update(scope.as_bytes());
+        h.update(&[0]);
+        h.update(data);
+        h.finish().as_ref().try_into().unwrap()
     }
 
     fn encode(&self, scope: &str) -> Vec<u8> {
@@ -250,7 +249,7 @@ impl Session {
             return Ok(());
         }
         let bytes = std::mem::take(&mut staged.data);
-        let pack: Hash = Sha256::digest(&bytes).into();
+        let pack: Hash = store::sha256_bytes(&bytes);
         for (id, (offset, size)) in std::mem::take(&mut staged.parts) {
             staged.delta.add(id, Location { pack, offset, size })?;
         }

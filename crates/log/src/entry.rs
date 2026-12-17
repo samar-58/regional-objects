@@ -1,8 +1,9 @@
 //! Log entries, their binary encoding and the hash chain.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
-use sha2::{Digest, Sha256};
+use ring::digest::{Context, SHA256};
 
 pub type Epoch = u64;
 pub type Seq = u64;
@@ -12,6 +13,7 @@ const CHAIN_DOMAIN: &[u8] = b"regional-log/entry/v1";
 const BASE_DIGEST_DOMAIN: &[u8] = b"regional-log/base/v1";
 const TAG_EPOCH_START: u8 = 0;
 const TAG_TURN: u8 = 1;
+const TAG_TURN_BATCH: u8 = 2;
 
 /// SHA-256 chain hash. `GENESIS` stands for the empty log before seq 1.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -99,6 +101,42 @@ impl PageDelta {
     pub fn content_bytes(&self) -> usize {
         self.pages.len() * self.page_size as usize
     }
+
+    /// Coalesce a non-empty sequence of consecutive page deltas from one atomic
+    /// commit group into a single delta (latest image per page, final `db_pages`).
+    pub fn coalesce<'a>(
+        deltas: impl IntoIterator<Item = &'a PageDelta>,
+    ) -> Result<Self, CodecError> {
+        let mut iter = deltas.into_iter();
+        let first = iter
+            .next()
+            .ok_or_else(|| CodecError("cannot coalesce empty deltas".into()))?;
+        first.validate()?;
+        let page_size = first.page_size;
+        let mut db_pages = first.db_pages;
+        let mut map: BTreeMap<u32, Vec<u8>> = first.pages.iter().cloned().collect();
+        for delta in iter {
+            delta.validate()?;
+            if delta.page_size != page_size {
+                return bad(format!(
+                    "coalesce page size mismatch: {} vs {page_size}",
+                    delta.page_size
+                ));
+            }
+            if delta.db_pages < db_pages {
+                map.retain(|&pg, _| pg <= delta.db_pages);
+            }
+            db_pages = delta.db_pages;
+            for (pg, bytes) in &delta.pages {
+                map.insert(*pg, bytes.clone());
+            }
+        }
+        Ok(PageDelta {
+            page_size,
+            db_pages,
+            pages: map.into_iter().collect(),
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,6 +146,40 @@ pub enum Payload {
     EpochStart,
     /// One object turn: its page changes and the object's next wake time.
     Turn { due: Option<i64>, delta: PageDelta },
+    /// Multiple consecutive turns from one atomic commit group, coalesced into
+    /// a single page delta (`turns >= 2`).
+    TurnBatch {
+        turns: u32,
+        due: Option<i64>,
+        delta: PageDelta,
+    },
+}
+
+impl Payload {
+    /// Number of object revisions advanced by this entry (`0` for `EpochStart`).
+    pub fn turn_count(&self) -> u64 {
+        match self {
+            Payload::EpochStart => 0,
+            Payload::Turn { .. } => 1,
+            Payload::TurnBatch { turns, .. } => u64::from(*turns),
+        }
+    }
+
+    /// Page delta carried by this entry, if any.
+    pub fn delta(&self) -> Option<&PageDelta> {
+        match self {
+            Payload::EpochStart => None,
+            Payload::Turn { delta, .. } | Payload::TurnBatch { delta, .. } => Some(delta),
+        }
+    }
+
+    /// Wake hint set by this entry (`None` for `EpochStart`, `Some(due)` for turns).
+    pub fn due_opt(&self) -> Option<Option<i64>> {
+        match self {
+            Payload::EpochStart => None,
+            Payload::Turn { due, .. } | Payload::TurnBatch { due, .. } => Some(*due),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,8 +191,45 @@ pub struct Entry {
 }
 
 impl Entry {
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(32 + self.payload_bytes());
+    /// Feed the exact encoded bytes of `self` into `ctx` without allocating.
+    fn update_hash(&self, ctx: &mut Context) {
+        ctx.update(ENTRY_MAGIC);
+        ctx.update(&self.seq.to_be_bytes());
+        ctx.update(&self.epoch.to_be_bytes());
+        match &self.payload {
+            Payload::EpochStart => ctx.update(&[TAG_EPOCH_START]),
+            Payload::Turn { due, delta } => {
+                ctx.update(&[TAG_TURN]);
+                hash_turn_body(ctx, *due, delta);
+            }
+            Payload::TurnBatch { turns, due, delta } => {
+                ctx.update(&[TAG_TURN_BATCH]);
+                ctx.update(&turns.to_be_bytes());
+                hash_turn_body(ctx, *due, delta);
+            }
+        }
+    }
+
+    /// Exact encoded byte length of `self`.
+    pub fn encoded_len(&self) -> usize {
+        21 + match &self.payload {
+            Payload::EpochStart => 0,
+            Payload::Turn { due, delta } => {
+                (if due.is_some() { 9 } else { 1 })
+                    + 12
+                    + delta.pages.len() * (4 + delta.page_size as usize)
+            }
+            Payload::TurnBatch { due, delta, .. } => {
+                4 + (if due.is_some() { 9 } else { 1 })
+                    + 12
+                    + delta.pages.len() * (4 + delta.page_size as usize)
+            }
+        }
+    }
+
+    /// Append the encoded representation of `self` directly into `out`.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        out.reserve(self.encoded_len());
         out.extend_from_slice(ENTRY_MAGIC);
         out.extend_from_slice(&self.seq.to_be_bytes());
         out.extend_from_slice(&self.epoch.to_be_bytes());
@@ -128,30 +237,20 @@ impl Entry {
             Payload::EpochStart => out.push(TAG_EPOCH_START),
             Payload::Turn { due, delta } => {
                 out.push(TAG_TURN);
-                match due {
-                    None => out.push(0),
-                    Some(d) => {
-                        out.push(1);
-                        out.extend_from_slice(&d.to_be_bytes());
-                    }
-                }
-                out.extend_from_slice(&delta.page_size.to_be_bytes());
-                out.extend_from_slice(&delta.db_pages.to_be_bytes());
-                out.extend_from_slice(&(delta.pages.len() as u32).to_be_bytes());
-                for (pgno, image) in &delta.pages {
-                    out.extend_from_slice(&pgno.to_be_bytes());
-                    out.extend_from_slice(image);
-                }
+                encode_turn_body(out, *due, delta);
+            }
+            Payload::TurnBatch { turns, due, delta } => {
+                out.push(TAG_TURN_BATCH);
+                out.extend_from_slice(&turns.to_be_bytes());
+                encode_turn_body(out, *due, delta);
             }
         }
-        out
     }
 
-    fn payload_bytes(&self) -> usize {
-        match &self.payload {
-            Payload::EpochStart => 0,
-            Payload::Turn { delta, .. } => delta.content_bytes() + 4 * delta.pages.len() + 24,
-        }
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.encoded_len());
+        self.encode_into(&mut out);
+        out
     }
 
     /// Decode exactly one entry. Rejects trailing bytes and invalid deltas.
@@ -168,30 +267,18 @@ impl Entry {
         let payload = match r.u8()? {
             TAG_EPOCH_START => Payload::EpochStart,
             TAG_TURN => {
-                let due = match r.u8()? {
-                    0 => None,
-                    1 => Some(r.u64()? as i64),
-                    f => return bad(format!("bad due flag {f}")),
-                };
-                let page_size = r.u32()?;
-                let db_pages = r.u32()?;
-                let count = r.u32()? as usize;
-                let stride = 4usize.saturating_add(page_size as usize);
-                if count.saturating_mul(stride) > r.remaining() {
-                    return bad("page count exceeds entry length");
-                }
-                let mut pages = Vec::with_capacity(count);
-                for _ in 0..count {
-                    let pgno = r.u32()?;
-                    pages.push((pgno, r.take(page_size as usize)?.to_vec()));
-                }
-                let delta = PageDelta {
-                    page_size,
-                    db_pages,
-                    pages,
-                };
-                delta.validate()?;
+                let (due, delta) = decode_turn_body(&mut r)?;
                 Payload::Turn { due, delta }
+            }
+            TAG_TURN_BATCH => {
+                let turns = r.u32()?;
+                if turns < 2 {
+                    return bad(format!(
+                        "turn batch must cover at least 2 turns, got {turns}"
+                    ));
+                }
+                let (due, delta) = decode_turn_body(&mut r)?;
+                Payload::TurnBatch { turns, due, delta }
             }
             t => return bad(format!("bad payload tag {t}")),
         };
@@ -204,6 +291,67 @@ impl Entry {
             payload,
         })
     }
+}
+
+fn hash_turn_body(ctx: &mut Context, due: Option<i64>, delta: &PageDelta) {
+    match due {
+        None => ctx.update(&[0]),
+        Some(d) => {
+            ctx.update(&[1]);
+            ctx.update(&d.to_be_bytes());
+        }
+    }
+    ctx.update(&delta.page_size.to_be_bytes());
+    ctx.update(&delta.db_pages.to_be_bytes());
+    ctx.update(&(delta.pages.len() as u32).to_be_bytes());
+    for (pgno, image) in &delta.pages {
+        ctx.update(&pgno.to_be_bytes());
+        ctx.update(image);
+    }
+}
+
+fn encode_turn_body(out: &mut Vec<u8>, due: Option<i64>, delta: &PageDelta) {
+    match due {
+        None => out.push(0),
+        Some(d) => {
+            out.push(1);
+            out.extend_from_slice(&d.to_be_bytes());
+        }
+    }
+    out.extend_from_slice(&delta.page_size.to_be_bytes());
+    out.extend_from_slice(&delta.db_pages.to_be_bytes());
+    out.extend_from_slice(&(delta.pages.len() as u32).to_be_bytes());
+    for (pgno, image) in &delta.pages {
+        out.extend_from_slice(&pgno.to_be_bytes());
+        out.extend_from_slice(image);
+    }
+}
+
+fn decode_turn_body(r: &mut Reader<'_>) -> Result<(Option<i64>, PageDelta), CodecError> {
+    let due = match r.u8()? {
+        0 => None,
+        1 => Some(r.u64()? as i64),
+        f => return bad(format!("bad due flag {f}")),
+    };
+    let page_size = r.u32()?;
+    let db_pages = r.u32()?;
+    let count = r.u32()? as usize;
+    let stride = 4usize.saturating_add(page_size as usize);
+    if count.saturating_mul(stride) > r.remaining() {
+        return bad("page count exceeds entry length");
+    }
+    let mut pages = Vec::with_capacity(count);
+    for _ in 0..count {
+        let pgno = r.u32()?;
+        pages.push((pgno, r.take(page_size as usize)?.to_vec()));
+    }
+    let delta = PageDelta {
+        page_size,
+        db_pages,
+        pages,
+    };
+    delta.validate()?;
+    Ok((due, delta))
 }
 
 struct Reader<'a> {
@@ -236,19 +384,28 @@ impl<'a> Reader<'a> {
 
 /// Chain hash of `entry` following an entry with hash `prev`.
 pub fn chain(prev: &Hash, entry: &Entry) -> Hash {
-    let mut h = Sha256::new();
+    let mut h = Context::new(&SHA256);
     h.update(CHAIN_DOMAIN);
-    h.update(prev.0);
-    h.update(entry.encode());
-    Hash(h.finalize().into())
+    h.update(&prev.0);
+    entry.update_hash(&mut h);
+    Hash(h.finish().as_ref().try_into().unwrap())
+}
+
+/// Chain hash of an already-encoded entry following an entry with hash `prev`.
+pub fn chain_encoded(prev: &Hash, encoded: &[u8]) -> Hash {
+    let mut h = Context::new(&SHA256);
+    h.update(CHAIN_DOMAIN);
+    h.update(&prev.0);
+    h.update(encoded);
+    Hash(h.finish().as_ref().try_into().unwrap())
 }
 
 /// SHA-256 digest of a base database image, with domain separation.
 pub fn base_digest(image: &[u8]) -> Hash {
-    let mut h = Sha256::new();
+    let mut h = Context::new(&SHA256);
     h.update(BASE_DIGEST_DOMAIN);
     h.update(image);
-    Hash(h.finalize().into())
+    Hash(h.finish().as_ref().try_into().unwrap())
 }
 
 /// Compacted state after applying every log entry with `seq <= pos.seq`.
@@ -282,12 +439,6 @@ impl Base {
     pub fn verify(&self) -> Result<(), CodecError> {
         if self.pos.seq == 0 || self.pos.epoch == 0 {
             return bad("base seq and epoch start at 1");
-        }
-        if self.turns > self.pos.seq {
-            return bad(format!(
-                "base turns {} exceeds base seq {}",
-                self.turns, self.pos.seq
-            ));
         }
         if base_digest(&self.image) != self.digest {
             return bad("base digest mismatch");
@@ -385,7 +536,12 @@ mod tests {
         assert!(b.verify().is_ok());
 
         // Digest is domain-separated from raw SHA-256.
-        let raw = Hash(Sha256::digest(&b.image).into());
+        let raw = Hash(
+            ring::digest::digest(&SHA256, &b.image)
+                .as_ref()
+                .try_into()
+                .unwrap(),
+        );
         assert_ne!(b.digest, raw);
 
         // Tampered image fails verification.
@@ -398,16 +554,59 @@ mod tests {
         bad_digest.digest.0[0] ^= 1;
         assert!(bad_digest.verify().is_err());
 
-        // Zero seq or epoch or turns > seq fail verification.
+        // Zero seq or epoch fail verification; turns may exceed seq when
+        // coalesced turn batches are present.
         let mut bad_seq = b.clone();
         bad_seq.pos.seq = 0;
         assert!(bad_seq.verify().is_err());
         let mut bad_epoch = b.clone();
         bad_epoch.pos.epoch = 0;
         assert!(bad_epoch.verify().is_err());
-        let mut bad_turns = b.clone();
-        bad_turns.turns = 4;
-        assert!(bad_turns.verify().is_err());
+        let batch_base = Base::new(pos, 16, Some(100), vec![1, 2, 3, 4]);
+        assert!(batch_base.verify().is_ok());
+
+        // TurnBatch round-trip and coalesce checks.
+        let d1 = PageDelta {
+            page_size: 512,
+            db_pages: 4,
+            pages: vec![(1, vec![1; 512]), (3, vec![3; 512]), (4, vec![4; 512])],
+        };
+        let d2 = PageDelta {
+            page_size: 512,
+            db_pages: 3,
+            pages: vec![(1, vec![9; 512]), (2, vec![2; 512])],
+        };
+        let merged = PageDelta::coalesce([&d1, &d2]).unwrap();
+        assert_eq!(merged.db_pages, 3);
+        assert_eq!(
+            merged.pages,
+            vec![(1, vec![9; 512]), (2, vec![2; 512]), (3, vec![3; 512])]
+        );
+        let batch_entry = Entry {
+            seq: 2,
+            epoch: 3,
+            payload: Payload::TurnBatch {
+                turns: 2,
+                due: Some(55),
+                delta: merged,
+            },
+        };
+        let encoded = batch_entry.encode();
+        assert_eq!(Entry::decode(&encoded).unwrap(), batch_entry);
+        assert_eq!(
+            chain(&Hash::GENESIS, &batch_entry),
+            chain_encoded(&Hash::GENESIS, &encoded)
+        );
+        let bad_batch = Entry {
+            seq: 2,
+            epoch: 3,
+            payload: Payload::TurnBatch {
+                turns: 1,
+                due: None,
+                delta: d1,
+            },
+        };
+        assert!(Entry::decode(&bad_batch.encode()).is_err());
 
         // Empty image is valid.
         let empty = Base::new(pos, 0, None, Vec::new());

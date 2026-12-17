@@ -25,7 +25,7 @@ pub fn watch(db: &Path, notify: SyncSender<()>, stop: Arc<AtomicBool>) -> io::Re
             while !stop.load(Ordering::Acquire) {
                 match events() {
                     Ok(true) => {
-                        thread::sleep(Duration::from_millis(10));
+                        thread::sleep(Duration::from_millis(1));
                         if matches!(notify.try_send(()), Err(TrySendError::Disconnected(_))) {
                             break;
                         }

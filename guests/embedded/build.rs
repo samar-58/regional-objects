@@ -2,18 +2,43 @@
 #[path = "src/startup.rs"]
 mod startup;
 
+fn write_embedded_digests() {
+    use sha2::{Digest, Sha256};
+    use std::{env, fs, path::PathBuf};
+
+    let kernel_path = "../../guest-shell/node_modules/unkernel/dist/unkernel.wasm";
+    let core_path = "../../guest-shell/node_modules/unkernel/dist/_chunks/core.mjs";
+    println!("cargo:rerun-if-changed={kernel_path}");
+    println!("cargo:rerun-if-changed={core_path}");
+    let kernel_sha = format!(
+        "{:x}",
+        Sha256::digest(fs::read(kernel_path).expect("read unkernel.wasm"))
+    );
+    let core_sha = format!(
+        "{:x}",
+        Sha256::digest(fs::read(core_path).expect("read core.mjs"))
+    );
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    fs::write(
+        out.join("embedded_digests.rs"),
+        format!(
+            "pub const KERNEL_SHA256: &str = \"{kernel_sha}\";\n\
+             pub const CORE_SHA256: &str = \"{core_sha}\";\n"
+        ),
+    )
+    .expect("write embedded digests");
+}
+
 #[cfg(feature = "startup-snapshot")]
 fn main() {
     use deno_core::snapshot::{CreateSnapshotOptions, create_snapshot};
     use std::{env, fs, path::PathBuf};
 
+    write_embedded_digests();
     assert_eq!(
         env::var("HOST"),
         env::var("TARGET"),
         "V8 snapshots require a native build. Use --no-default-features when cross-compiling."
-    );
-    println!(
-        "cargo:rerun-if-changed=../../guest-shell/node_modules/unkernel/dist/_chunks/core.mjs"
     );
     println!("cargo:rerun-if-changed=src/web.js");
     println!("cargo:rerun-if-changed=src/startup.rs");
@@ -46,4 +71,6 @@ fn main() {
 }
 
 #[cfg(not(feature = "startup-snapshot"))]
-fn main() {}
+fn main() {
+    write_embedded_digests();
+}

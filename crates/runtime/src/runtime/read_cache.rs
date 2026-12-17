@@ -25,12 +25,12 @@ impl Worker {
 }
 
 #[derive(Default)]
-pub(super) struct ReadCache {
+pub(crate) struct ReadCache {
     inspection: Option<(Weak<dyn Handler>, Value)>,
     receipt: Option<Stored>,
 }
 
-pub(super) trait CachedRead<T> {
+pub(crate) trait CachedRead<T> {
     fn lookup(&self, reads: &ReadCache) -> Option<T>;
     fn remember(&self, reads: &mut ReadCache, result: &T);
 }

@@ -7,15 +7,15 @@ use std::os::raw::{c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use regional_log::{
     apply_delta, plan_append, plan_install, plan_seal, stored_delta_bytes, AppendReply,
     AppendRequest, Base, Entry, Epoch, Hash, InstallAction, InstallPlan, InstallReply,
-    InstallRequest, KeyHint, KeyMeta, LogPos, Payload, Replica, ReplicaError, SealReply, Seq,
-    Stored, DEFAULT_COMPACT_BYTES, DEFAULT_COMPACT_ENTRIES,
+    InstallRequest, KeyHint, KeyMeta, LogPos, Replica, ReplicaError, SealReply, Seq, Stored,
+    DEFAULT_COMPACT_BYTES, DEFAULT_COMPACT_ENTRIES,
 };
 use rusqlite::{ffi, params, Connection, OpenFlags, OptionalExtension};
 use tokio::sync::oneshot;
@@ -398,20 +398,34 @@ impl Drop for PooledConn<'_> {
     }
 }
 
+/// Committed per-key metadata mirrored for lock-free read-only `seal` checks
+/// (read barriers where `epoch <= promised`). Updated by the writer thread
+/// strictly after `COMMIT` and before sending any reply from that batch, and
+/// invalidated on rollback.
+#[derive(Clone, Copy)]
+struct SealCacheEntry {
+    promised: Epoch,
+    last: Option<LogPos>,
+    base: Option<LogPos>,
+}
+
 /// Durable replica backed by a single SQLite database file in WAL mode with
 /// `synchronous = FULL`.
 ///
 /// All mutating requests (`seal`, `append`, `install`) flow through a
 /// dedicated writer thread that group-commits batches in a single transaction
-/// (one fsync per batch). Compaction folds run on a background thread and
-/// are validated and applied in a later group commit; WAL checkpoints run
-/// mostly on another background thread, never inside `COMMIT`. Read requests (`read`, `base`, `due`,
-/// `hints`) use a separate pool of query-only connections and never block the
-/// writer.
+/// (one fsync per batch). Read-only `seal` barriers (`epoch <= promised`) are
+/// served directly from the committed `seal_cache` without entering the write
+/// batch queue. Compaction folds run on a background thread and are validated
+/// and applied in a later group commit; WAL checkpoints run mostly on another
+/// background thread, never inside `COMMIT`. Read requests (`read`, `base`,
+/// `due`, `hints`) use a separate pool of query-only connections and never
+/// block the writer.
 pub struct SqliteReplica {
     tx: Option<mpsc::SyncSender<WriteCmd>>,
     writer: Option<JoinHandle<()>>,
     readers: ReadPool,
+    seal_cache: Arc<RwLock<HashMap<String, SealCacheEntry>>>,
     stats: Arc<StatsCell>,
     background_checkpoints: bool,
 }
@@ -499,6 +513,8 @@ impl SqliteReplica {
         };
 
         let readers = ReadPool::new(path, busy_ms, cfg.max_read_conns);
+        let seal_cache = Arc::new(RwLock::new(HashMap::new()));
+        let writer_seal_cache = Arc::clone(&seal_cache);
         let writer_stats = Arc::clone(&stats);
         let writer = thread::Builder::new()
             .name("replica-writer".into())
@@ -507,6 +523,7 @@ impl SqliteReplica {
                     conn,
                     wal_frames,
                     metas: HashMap::new(),
+                    seal_cache: writer_seal_cache,
                     stats: writer_stats,
                     jobs: Some(jobs_tx),
                     last_job: 0,
@@ -528,9 +545,33 @@ impl SqliteReplica {
             tx: Some(tx),
             writer: Some(writer),
             readers,
+            seal_cache,
             stats,
             background_checkpoints: background,
         })
+    }
+
+    /// Fast path for read-only `seal` barriers (`epoch <= promised`) against
+    /// committed state, avoiding the writer batch queue and `idle_linger`.
+    fn seal_fast(&self, key: &str, epoch: Epoch) -> Option<Result<SealReply, ReplicaError>> {
+        if epoch == 0 {
+            return Some(Err(ReplicaError::Invalid("epoch starts at 1".into())));
+        }
+        let cache = self.seal_cache.read().unwrap_or_else(|e| e.into_inner());
+        let entry = cache.get(key)?;
+        if epoch < entry.promised {
+            Some(Ok(SealReply::Fenced {
+                promised: entry.promised,
+            }))
+        } else if epoch == entry.promised {
+            Some(Ok(SealReply::Sealed {
+                promised: epoch,
+                last: entry.last,
+                base: entry.base,
+            }))
+        } else {
+            None
+        }
     }
 
     /// Whether WAL checkpoints run on the background checkpointer (requires
@@ -574,6 +615,9 @@ impl SqliteReplica {
     /// Async seal for callers on a Tokio runtime (waits on the writer thread's
     /// group commit without consuming a blocking thread).
     pub async fn seal_async(&self, key: String, epoch: Epoch) -> Result<SealReply, ReplicaError> {
+        if let Some(res) = self.seal_fast(&key, epoch) {
+            return res;
+        }
         let (reply_tx, reply_rx) = oneshot::channel();
         self.try_enqueue(WriteCmd::Seal {
             key,
@@ -660,6 +704,9 @@ impl Drop for SqliteReplica {
 
 impl Replica for SqliteReplica {
     fn seal(&self, key: &str, epoch: Epoch) -> Result<SealReply, ReplicaError> {
+        if let Some(res) = self.seal_fast(key, epoch) {
+            return res;
+        }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.enqueue_blocking(WriteCmd::Seal {
             key: key.to_owned(),
@@ -1172,6 +1219,7 @@ struct WriterState {
     conn: Connection,
     wal_frames: Arc<WalCounters>,
     metas: HashMap<String, KeyCache>,
+    seal_cache: Arc<RwLock<HashMap<String, SealCacheEntry>>>,
     stats: Arc<StatsCell>,
     /// Sender for background folds; `None` after shutdown.
     jobs: Option<mpsc::Sender<CompactJob>>,
@@ -1487,10 +1535,12 @@ fn fold_job(conn: &mut Connection, job: &CompactJob) -> Result<Option<Base>, Str
                     entry.seq
                 ));
             }
-            if let Payload::Turn { due: d, delta } = &entry.payload {
+            if let Some(delta) = entry.payload.delta() {
                 apply_delta(&mut image, delta).map_err(|e| format!("fold base: {e}"))?;
-                turns += 1;
-                due = *d;
+                turns += entry.payload.turn_count();
+                if let Some(d) = entry.payload.due_opt() {
+                    due = d;
+                }
             }
             last = Some(LogPos {
                 seq: entry.seq,
@@ -1823,6 +1873,7 @@ fn collect_batch(
 
 fn process_batch(state: &mut WriterState, cfg: &SqliteConfig, batch: &mut Vec<WriteCmd>) {
     let mut touched_keys: HashSet<String> = HashSet::new();
+    let mut cache_keys: HashSet<String> = HashSet::new();
     let mut replies: Vec<PendingReply> = Vec::with_capacity(batch.len());
     let mut new_jobs: Vec<CompactJob> = Vec::new();
     let mut new_gc: Vec<GcRange> = Vec::new();
@@ -1878,6 +1929,7 @@ fn process_batch(state: &mut WriterState, cfg: &SqliteConfig, batch: &mut Vec<Wr
                     }
                     state.metas.get_mut(&key).unwrap().meta.promised = new_promised;
                 }
+                cache_keys.insert(key);
                 replies.push(PendingReply::Seal {
                     tx: reply,
                     res: Ok(plan.reply),
@@ -1906,13 +1958,6 @@ fn process_batch(state: &mut WriterState, cfg: &SqliteConfig, batch: &mut Vec<Wr
                         continue;
                     }
                 };
-                if let Err(e) = validate_append_deltas(&plan.append) {
-                    replies.push(PendingReply::Append {
-                        tx: reply,
-                        res: Err(e),
-                    });
-                    continue;
-                }
                 let has_mutation = plan.promised.is_some()
                     || plan.truncate_from.is_some()
                     || !plan.append.is_empty();
@@ -2167,6 +2212,12 @@ fn process_batch(state: &mut WriterState, cfg: &SqliteConfig, batch: &mut Vec<Wr
 
     if let Some(msg) = abort_err {
         tx.rollback();
+        {
+            let mut sc = state.seal_cache.write().unwrap_or_else(|e| e.into_inner());
+            for key in &touched_keys {
+                sc.remove(key);
+            }
+        }
         for key in touched_keys {
             state.metas.remove(&key);
         }
@@ -2201,6 +2252,12 @@ fn process_batch(state: &mut WriterState, cfg: &SqliteConfig, batch: &mut Vec<Wr
     if let Err(e) = committed {
         state.clamp_waiters(waiters_before);
         let msg = format!("sqlite commit failed: {e}");
+        {
+            let mut sc = state.seal_cache.write().unwrap_or_else(|e| e.into_inner());
+            for key in &touched_keys {
+                sc.remove(key);
+            }
+        }
         for key in touched_keys {
             state.metas.remove(&key);
         }
@@ -2208,6 +2265,24 @@ fn process_batch(state: &mut WriterState, cfg: &SqliteConfig, batch: &mut Vec<Wr
             pending.send_unavailable(msg.clone());
         }
         return;
+    }
+
+    // Mirror committed state into `seal_cache` BEFORE sending any replies so
+    // any read-only seal arriving after a reply is guaranteed to see it.
+    if !touched_keys.is_empty() || !cache_keys.is_empty() {
+        let mut sc = state.seal_cache.write().unwrap_or_else(|e| e.into_inner());
+        for key in touched_keys.iter().chain(cache_keys.iter()) {
+            if let Some(cache) = state.metas.get(key) {
+                sc.insert(
+                    key.clone(),
+                    SealCacheEntry {
+                        promised: cache.meta.promised,
+                        last: cache.meta.last(),
+                        base: cache.meta.base,
+                    },
+                );
+            }
+        }
     }
 
     for pending in replies {
@@ -2411,17 +2486,6 @@ fn find_compacted_entries(conn: &Connection) -> rusqlite::Result<VecDeque<GcRang
         }
     }
     Ok(out)
-}
-
-fn validate_append_deltas(entries: &[Stored]) -> Result<(), ReplicaError> {
-    for stored in entries {
-        if let Payload::Turn { delta, .. } = &stored.entry.payload {
-            delta
-                .validate()
-                .map_err(|e| ReplicaError::Invalid(e.to_string()))?;
-        }
-    }
-    Ok(())
 }
 
 fn read_base_from_conn(conn: &Connection, key: &str) -> Result<Option<Base>, String> {
@@ -2652,10 +2716,12 @@ fn apply_append_plan(
         let mut stmt = tx.conn().prepare_cached(
             "INSERT INTO entries (key, seq, epoch, hash, body) VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
+        let mut body = Vec::new();
         for stored in &plan.append {
             let seq_i64 = i64::try_from(stored.entry.seq)
                 .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-            let body = stored.entry.encode();
+            body.clear();
+            stored.entry.encode_into(&mut body);
             stmt.execute(params![
                 key,
                 seq_i64,
@@ -2666,14 +2732,11 @@ fn apply_append_plan(
         }
     }
 
-    let appended_due: Option<Option<i64>> =
-        plan.append
-            .iter()
-            .rev()
-            .find_map(|s| match &s.entry.payload {
-                Payload::Turn { due, .. } => Some(*due),
-                Payload::EpochStart => None,
-            });
+    let appended_due: Option<Option<i64>> = plan
+        .append
+        .iter()
+        .rev()
+        .find_map(|s| s.entry.payload.due_opt());
     if let Some(new_due) = appended_due {
         update_due_index(tx.conn(), key, new_due)?;
     } else if plan.truncate_from.is_some() {
@@ -2760,7 +2823,7 @@ fn compute_due_from_db(conn: &Connection, key: &str) -> rusqlite::Result<Option<
         let entry = Entry::decode(&body).map_err(|e| {
             rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Blob, Box::new(e))
         })?;
-        if let Payload::Turn { due, .. } = entry.payload {
+        if let Some(due) = entry.payload.due_opt() {
             return Ok(due);
         }
     }
@@ -2871,7 +2934,7 @@ mod tests {
     use super::test_gates::{Gate, Gates};
     use super::*;
     use regional_log::fold_base;
-    use regional_log::{chain, PageDelta};
+    use regional_log::{chain, PageDelta, Payload};
 
     fn entries(n: u64, tag: u8) -> Vec<Entry> {
         (1..=n)
@@ -3336,6 +3399,7 @@ mod tests {
                 conn,
                 wal_frames: Arc::new(WalCounters::default()),
                 metas: HashMap::new(),
+                seal_cache: Arc::new(RwLock::new(HashMap::new())),
                 stats: Arc::new(StatsCell::default()),
                 jobs: Some(jobs_tx),
                 last_job: 0,

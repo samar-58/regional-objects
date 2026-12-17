@@ -2,7 +2,6 @@
 //! becomes visible solely through a fenced workspace_result turn.
 use super::*;
 use regional_handler::alarms;
-use sha2::{Digest, Sha256};
 
 const LEASE_SECONDS: i64 = 35; // The worker kills a guest after 30 seconds.
 const MAX_ATTEMPTS: u8 = 2;
@@ -22,8 +21,7 @@ pub(super) struct Attempt {
 fn alarm_name(id: &str, attempt: u8) -> String {
     // Call IDs are never reused, including after archival. Alarm names must
     // fit in 64 bytes even for a maximum-length run ID.
-    let hash = Sha256::digest(format!("offline:{id}:{attempt}"));
-    format!("{hash:x}")
+    crate::sha256_hex(format!("offline:{id}:{attempt}").as_bytes())
 }
 
 pub(super) fn disarm(tx: &Transaction, call: &Call) -> Result<(), String> {

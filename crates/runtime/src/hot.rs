@@ -1,14 +1,15 @@
 //! Hot owner path for page-delta backends (v2 runtime, milestones 2 and 3).
 //!
-//! The owner keeps each active object's SQLite database open in WAL mode. A
-//! turn stages on it, the pages the turn wrote are captured from the WAL, and
-//! the turn joins a per-object commit queue. Whichever caller finds no commit
-//! in flight becomes the committer. It publishes everything queued as one
-//! group with [`DeltaBackend::publish_turns`], and keeps going while new turns
-//! arrive. Other callers keep staging on the uncommitted local state
-//! meanwhile. Every caller waits for its own turn's outcome before replying,
-//! like Durable Objects' output gate, so no reply ever reports state that
-//! could be lost.
+//! The owner keeps each active object's SQLite database open on a private
+//! in-memory page-tracking VFS (`regional_log::open_mem_object_db`). A turn
+//! stages on it, the pages the turn wrote are captured directly from the
+//! in-memory VFS without touching disk, and the turn joins a per-object commit
+//! queue. Whichever caller finds no commit in flight becomes the committer. It
+//! publishes everything queued as one group with [`DeltaBackend::publish_turns`],
+//! and keeps going while new turns arrive. Other callers keep staging on the
+//! uncommitted local state meanwhile. Every caller waits for its own turn's
+//! outcome before replying, like Durable Objects' output gate, so no reply
+//! ever reports state that could be lost.
 //!
 //! A group that is fenced or stale was not published. It and every turn
 //! staged after it are discarded, and their callers retry on reloaded state.
@@ -16,15 +17,15 @@
 //! turns behind it retry. Callers resolve unconfirmed turns by event ID.
 //!
 //! Reads see committed state only. They wait for the queue to drain, then run
-//! on the open database after the backend's linearizable head check (a read
-//! barrier for the replicated log).
+//! on the open database (or its [`ReadCache`]) after the backend's linearizable
+//! head check (a read barrier for the replicated log).
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-use regional_log::{open_object_db, restore_object_db, WalCapture};
+use regional_log::{open_mem_object_db, MemCapture};
 use rusqlite::{Connection, Transaction};
 
 use crate::backend::{DeltaBackend, HeadCheck, TurnDelta};
@@ -32,80 +33,33 @@ use crate::commit_metrics::Stage;
 use crate::error::{Error, Result};
 use crate::handler::Handler;
 use crate::key::ObjectKey;
+use crate::runtime::read_cache::{CachedRead, ReadCache};
 use crate::runtime::{backoff, lock, Limits, Runtime, TurnOut};
 use crate::store::{self, Staged, Turn};
 
-/// WAL frames an open object accumulates before its capturer checkpoints
-/// them into the database file (about 1 MiB at 4 KiB pages).
-const CHECKPOINT_FRAMES: u32 = 256;
-
-/// SQLite page cache per open object, in KiB. SQLite allocates its first 20
-/// pages (about 86 KiB at 4 KiB pages) in one block when the connection
-/// first reads, and frees that block only on close. A cap at that size keeps
-/// each cache inside the block, so an object that stays open for a long time
-/// does not grow toward the old 256 KiB cap (up to 170 MiB more across 1,024
-/// open objects). A turn touches far fewer pages than this.
-const CACHE_KIB: i64 = 80;
-
-/// Lookaside allocator per open object: slot size and count. SQLite's
-/// default reserves 1,200 x 40 bytes (about 47 KiB) per connection and
-/// touches all of it at open. Twelve slots serve a turn's small allocations
-/// as fast, at 14 KiB.
-const LOOKASIDE_SLOT: i32 = 1200;
-const LOOKASIDE_SLOTS: i32 = 12;
-
 /// Open objects owned by one worker.
 pub(crate) struct Hot {
-    dir: PathBuf,
     slots: Mutex<HashMap<String, Arc<HotSlot>>>,
     clock: AtomicU64,
-    template: OnceLock<Option<Vec<u8>>>,
 }
 
 struct HotSlot {
     state: Mutex<HotState>,
     /// Signalled whenever a commit group finishes or the object resets.
     changed: Condvar,
-    path: PathBuf,
     used: AtomicU64,
     waiters: AtomicUsize,
-}
-
-impl Drop for HotSlot {
-    fn drop(&mut self) {
-        // Close the connection before deleting its files.
-        discard(
-            self.state
-                .get_mut()
-                .unwrap_or_else(|e| e.into_inner())
-                .conn
-                .take(),
-        );
-        store::remove(&self.path);
-    }
-}
-
-/// Close a local copy that is about to be deleted. Closing the last WAL-mode
-/// connection normally checkpoints the WAL into the database file, which is
-/// wasted I/O here (up to the checkpoint threshold per object).
-fn discard(conn: Option<Connection>) {
-    if let Some(conn) = conn {
-        let _ = conn.set_db_config(
-            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
-            true,
-        );
-    }
 }
 
 #[derive(Default)]
 struct HotState {
     /// Epoch this worker owns the object under, if it has acquired it.
     epoch: Option<i64>,
-    /// Open database. Its state is `committed` plus every queued or in-flight
-    /// turn. `None` means the local copy must be loaded.
+    /// Open in-memory database. Its state is `committed` plus every queued or
+    /// in-flight turn. `None` means the local copy must be loaded.
     conn: Option<Connection>,
-    /// Incremental page capture for `conn`, opened and dropped with it.
-    capture: Option<WalCapture>,
+    /// Direct page-write capturer for `conn`, opened and dropped with it.
+    capture: Option<MemCapture>,
     /// Revision confirmed published.
     committed: i64,
     /// Revision of the local database.
@@ -117,6 +71,8 @@ struct HotState {
     /// owner's next publication commits. Until then nothing is exposed from
     /// it without a linearizable check (`load_changed`).
     settled: bool,
+    /// Small read results derived from the committed revision.
+    reads: ReadCache,
     /// Staged turns not yet sent.
     queue: Vec<Queued>,
     /// A commit group is being published.
@@ -142,23 +98,16 @@ enum Outcome {
 }
 
 impl Hot {
-    pub(crate) fn new(dir: PathBuf) -> Self {
+    pub(crate) fn new(_dir: PathBuf) -> Self {
         Self {
-            dir,
             slots: Mutex::new(HashMap::new()),
             clock: AtomicU64::new(0),
-            template: OnceLock::new(),
         }
     }
 
-    fn template(&self) -> Option<&[u8]> {
-        self.template
-            .get_or_init(|| build_template(&self.dir.join("template.sqlite")))
-            .as_deref()
-    }
-
     /// Slot for `key`. At capacity, evicts the least recently used objects
-    /// nobody is using; evicting closes and deletes their local copies.
+    /// nobody is using; evicting drops their in-memory SQLite connections
+    /// outside the map lock.
     fn slot(&self, key: &str, limits: &Limits) -> Result<Arc<HotSlot>> {
         let now = self.clock.fetch_add(1, Ordering::Relaxed);
         let mut evicted = Vec::new();
@@ -191,14 +140,9 @@ impl Hot {
             if slots.len() >= cap {
                 Err(Error::Overloaded("active object limit"))
             } else {
-                let path = self.dir.join(format!(
-                    "hot-{}-{now}.sqlite",
-                    &store::hex(key.as_bytes())[..40]
-                ));
                 let s = Arc::new(HotSlot {
                     state: Mutex::new(HotState::default()),
                     changed: Condvar::new(),
-                    path,
                     used: AtomicU64::new(now),
                     waiters: AtomicUsize::new(0),
                 });
@@ -206,92 +150,30 @@ impl Hot {
                 Ok(s)
             }
         };
-        // Closing and deleting evicted copies is file I/O. Keep it off the
-        // request that happened to trigger eviction.
-        if !evicted.is_empty() {
-            let reaped = std::thread::Builder::new()
-                .name("regional-hot-evict".into())
-                .spawn(move || drop(evicted));
-            // If no thread can be spawned, the copies are dropped here.
-            drop(reaped);
-        }
+        drop(evicted);
         result
     }
 }
 
-/// The file [`open_object_db`] leaves behind for a new object: page 1 only,
-/// with the WAL, page-size and auto-vacuum settings already in its header.
-/// Creating that from scratch costs two journaled header writes per object;
-/// installing a copy costs one small file write. The first turn's schema
-/// creation rewrites page 1, so its delta still replays onto an empty image.
-/// `None` (create each object from scratch) if the result is not exactly
-/// that one page.
-fn build_template(path: &Path) -> Option<Vec<u8>> {
-    store::remove(path);
-    let bytes = open_object_db(path)
-        .ok()
-        .and_then(|conn| conn.close().ok())
-        .and_then(|()| std::fs::read(path).ok());
-    store::remove(path);
-    bytes.filter(|b| header_only(b))
-}
-
-/// A one-page, 4096-byte WAL-mode database with full auto-vacuum.
-fn header_only(b: &[u8]) -> bool {
-    let word = |at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap());
-    b.len() == 4096
-        && b.starts_with(b"SQLite format 3\0")
-        && b[16..18] == [0x10, 0x00]
-        && b[18] == 2
-        && b[19] == 2
-        && word(28) == 1
-        && word(52) != 0
-        && word(64) == 0
-}
-
-/// Per-connection memory settings for an open object. Neither affects what a
-/// turn writes or what is captured.
-fn tune_memory(conn: &Connection) -> Result<()> {
-    conn.pragma_update(None, "cache_size", -CACHE_KIB)?;
-    // SAFETY: the connection is open and owned here. SQLITE_DBCONFIG_LOOKASIDE
-    // takes (void *buffer, int slot_size, int slot_count); a null buffer has
-    // SQLite allocate it. SQLite refuses (SQLITE_BUSY) while lookaside memory
-    // is in use, in which case the default stays, which is only larger.
-    let rc = unsafe {
-        rusqlite::ffi::sqlite3_db_config(
-            conn.handle(),
-            rusqlite::ffi::SQLITE_DBCONFIG_LOOKASIDE,
-            std::ptr::null_mut::<std::ffi::c_void>(),
-            LOOKASIDE_SLOT as std::ffi::c_int,
-            LOOKASIDE_SLOTS as std::ffi::c_int,
-        )
-    };
-    debug_assert!(
-        rc == rusqlite::ffi::SQLITE_OK || rc == rusqlite::ffi::SQLITE_BUSY,
-        "lookaside config: {rc}"
-    );
-    Ok(())
-}
-
-/// Close and delete the local copy without touching ownership or the queue.
-fn unload(st: &mut HotState, path: &Path) {
+/// Close and discard the local copy without touching ownership or the queue.
+fn unload(st: &mut HotState) {
     st.capture = None;
-    discard(st.conn.take());
-    store::remove(path);
+    st.conn = None;
     st.committed = 0;
     st.local = 0;
     st.due = None;
     st.settled = false;
+    st.reads = ReadCache::default();
 }
 
 /// Discard the local copy and everything staged on it. Queued turns are told
 /// to retry; ownership is re-established on the next turn.
-fn reset(st: &mut HotState, path: &Path) {
+fn reset(st: &mut HotState) {
     let generation = st.generation;
     for q in std::mem::take(&mut st.queue) {
         st.outcomes.insert((generation, q.revision), Outcome::Retry);
     }
-    unload(st, path);
+    unload(st);
     st.epoch = None;
     st.generation += 1;
 }
@@ -312,53 +194,40 @@ impl Runtime {
             .expect("hot path requires a delta backend")
     }
 
-    /// Load the committed head into a fresh local copy. Returns `false`, and
-    /// creates nothing, if the object has never been published and
-    /// `create` is false.
+    /// Load the committed head into a fresh in-memory copy. Returns `false`,
+    /// and creates nothing, if the object has never been published and
+    /// `for_turn` is false.
     /// A turn (`for_turn`) loads through `turn_load`, which may skip the
     /// read barrier and return adopted state; a read loads the linearizable
     /// head and never creates an object.
-    fn hot_load(
-        &self,
-        hot: &Hot,
-        slot: &HotSlot,
-        st: &mut HotState,
-        key: &str,
-        for_turn: bool,
-    ) -> Result<bool> {
-        unload(st, &slot.path);
+    fn hot_load(&self, st: &mut HotState, key: &str, for_turn: bool) -> Result<bool> {
+        unload(st);
         let create = for_turn;
         let head = if for_turn {
             self.call(|b| b.turn_load(key))?
         } else {
             self.call(|b| b.load(key))?
         };
-        let conn = match head {
+        let (conn, capture) = match head {
             None if !create => return Ok(false),
-            None => {
-                if let Some(template) = hot.template() {
-                    restore_object_db(&slot.path, template)?;
-                }
-                open_object_db(&slot.path)?
-            }
+            None => open_mem_object_db(None)?,
             Some((revision, image, due)) => {
-                restore_object_db(&slot.path, &image)?;
                 self.worker
                     .commit_metrics
                     .restored_bytes
                     .fetch_add(image.len() as u64, Ordering::Relaxed);
-                let conn = open_object_db(&slot.path)?;
+                let pair = open_mem_object_db(Some(&image))?;
                 st.committed = revision;
                 st.local = revision;
                 st.due = due;
-                conn
+                pair
             }
         };
         // Many objects stay open at once; keep each one's memory small so
         // the total is bounded by max_cached_objects times this footprint.
-        tune_memory(&conn)?;
+        store::tune_memory(&conn)?;
         st.conn = Some(conn);
-        st.capture = Some(WalCapture::new(&slot.path).with_checkpoint_frames(CHECKPOINT_FRAMES));
+        st.capture = Some(capture);
         st.settled = !for_turn;
         Ok(true)
     }
@@ -402,6 +271,7 @@ impl Runtime {
                 // anything it had adopted.
                 st.settled = true;
                 st.due = turns.last().and_then(|t| t.due);
+                st.reads = ReadCache::default();
                 for r in revisions {
                     st.outcomes.insert((generation, r), Outcome::Committed);
                 }
@@ -410,7 +280,7 @@ impl Runtime {
                 for r in revisions {
                     st.outcomes.insert((generation, r), Outcome::Retry);
                 }
-                reset(&mut st, &slot.path);
+                reset(&mut st);
             }
             Err(e) => {
                 let detail = e.to_string();
@@ -418,7 +288,7 @@ impl Runtime {
                     st.outcomes
                         .insert((generation, r), Outcome::Unknown(detail.clone()));
                 }
-                reset(&mut st, &slot.path);
+                reset(&mut st);
             }
         }
         slot.changed.notify_all();
@@ -501,7 +371,7 @@ impl Runtime {
                     if let HeadCheck::Changed(_) =
                         metrics.time(Stage::Head, || self.call(|b| b.turn_head(key, committed)))?
                     {
-                        unload(&mut st, &slot.path);
+                        unload(&mut st);
                     }
                 }
             } else if st.conn.is_some() && st.queue.is_empty() && !st.inflight {
@@ -509,13 +379,11 @@ impl Runtime {
                 if let HeadCheck::Changed(_) =
                     metrics.time(Stage::Head, || self.call(|b| b.turn_head(key, committed)))?
                 {
-                    unload(&mut st, &slot.path);
+                    unload(&mut st);
                 }
             }
             if st.conn.is_none() {
-                metrics.time(Stage::Head, || {
-                    self.hot_load(hot, &slot, &mut st, key, true)
-                })?;
+                metrics.time(Stage::Head, || self.hot_load(&mut st, key, true))?;
             }
 
             let turn = Turn {
@@ -530,8 +398,16 @@ impl Runtime {
             });
             match staged {
                 // A failed stage rolled back its transaction.
-                Err(e) => return Err(e),
+                Err(e) => {
+                    if let Some(cap) = st.capture.as_mut() {
+                        cap.clear_dirty();
+                    }
+                    return Err(e);
+                }
                 Ok(Staged::Idle) => {
+                    if let Some(cap) = st.capture.as_mut() {
+                        cap.clear_dirty();
+                    }
                     // Nothing to publish means no publication will reveal a
                     // superseded owner. Confirm the head linearizably first.
                     st = self.hot_drain(&slot, st, key);
@@ -545,12 +421,15 @@ impl Runtime {
                             return Ok(TurnOut::Idle);
                         }
                         HeadCheck::Changed(_) => {
-                            unload(&mut st, &slot.path);
+                            unload(&mut st);
                             continue;
                         }
                     }
                 }
                 Ok(Staged::Existing(receipt)) => {
+                    if let Some(cap) = st.capture.as_mut() {
+                        cap.clear_dirty();
+                    }
                     if receipt.revision <= st.committed && !st.settled {
                         // The receipt may come from adopted state. Confirm it
                         // is committed before returning it.
@@ -562,7 +441,7 @@ impl Runtime {
                         match self.call(|b| b.load_changed(key, committed))? {
                             HeadCheck::Unchanged => st.settled = true,
                             HeadCheck::Changed(_) => {
-                                unload(&mut st, &slot.path);
+                                unload(&mut st);
                                 continue;
                             }
                         }
@@ -578,6 +457,7 @@ impl Runtime {
                     }
                 }
                 Ok(Staged::Committed { receipt, hint }) => {
+                    st.reads = ReadCache::default();
                     let captured = metrics.time(Stage::SnapshotRead, || {
                         let HotState { conn, capture, .. } = &mut *st;
                         capture
@@ -591,7 +471,7 @@ impl Runtime {
                             // The local copy no longer matches what can be
                             // published. Let queued turns settle, then drop it.
                             st = self.hot_drain(&slot, st, key);
-                            reset(&mut st, &slot.path);
+                            reset(&mut st);
                             slot.changed.notify_all();
                             return Err(match failure {
                                 Err(e) => Error::Local(format!("page capture: {e}")),
@@ -629,11 +509,13 @@ impl Runtime {
     }
 
     /// [`Runtime::read_published`] for delta backends: committed state only,
-    /// read on the open database after a linearizable head check.
+    /// served from the slot's [`ReadCache`] or open in-memory database after a
+    /// linearizable head check.
     pub(crate) fn hot_read<T>(
         &self,
         hot: &Hot,
         k: &ObjectKey,
+        query: Option<&dyn CachedRead<T>>,
         f: impl FnOnce(&Transaction<'_>, i64, Option<i64>) -> Result<T>,
     ) -> Result<Option<T>> {
         let key = k.as_str();
@@ -643,67 +525,43 @@ impl Runtime {
         if st.conn.is_some() {
             let committed = st.committed;
             match self.call(|b| b.load_changed(key, committed))? {
-                HeadCheck::Unchanged => st.settled = true,
-                HeadCheck::Changed(_) => unload(&mut st, &slot.path),
+                HeadCheck::Unchanged => {
+                    st.settled = true;
+                    if committed > 0 {
+                        if let Some(value) = query.and_then(|q| q.lookup(&st.reads)) {
+                            return Ok(Some(value));
+                        }
+                    }
+                }
+                HeadCheck::Changed(_) => unload(&mut st),
             }
         }
-        if st.conn.is_none() && !self.hot_load(hot, &slot, &mut st, key, false)? {
+        if st.conn.is_none() && !self.hot_load(&mut st, key, false)? {
             return Ok(None);
         }
         let (revision, due) = (st.committed, st.due);
         if revision == 0 {
             return Ok(None);
         }
-        let conn = st.conn.as_mut().expect("loaded");
-        let tx = conn.transaction()?;
-        store::check_published(&tx, key, revision)?;
-        f(&tx, revision, due).map(Some)
+        let value = {
+            let conn = st.conn.as_mut().expect("loaded");
+            let tx = conn.transaction()?;
+            store::check_published(&tx, key, revision)?;
+            f(&tx, revision, due)?
+        };
+        if let Some(cap) = st.capture.as_mut() {
+            cap.clear_dirty();
+        }
+        if let Some(q) = query {
+            q.remember(&mut st.reads, &value);
+        }
+        Ok(Some(value))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn template_is_the_file_a_fresh_open_leaves() {
-        let dir = tempfile::tempdir().unwrap();
-        let template = build_template(&dir.path().join("template.sqlite")).expect("template");
-        assert!(header_only(&template));
-        assert!(!dir.path().join("template.sqlite").exists());
-        // What hot_load created before templates: a connection still open
-        // on a brand-new file.
-        let fresh = dir.path().join("fresh.sqlite");
-        let conn = open_object_db(&fresh).unwrap();
-        assert_eq!(std::fs::read(&fresh).unwrap(), template);
-        drop(conn);
-        // An object created from the template opens with the same settings.
-        let copy = dir.path().join("copy.sqlite");
-        restore_object_db(&copy, &template).unwrap();
-        let conn = open_object_db(&copy).unwrap();
-        let mode: String = conn
-            .pragma_query_value(None, "journal_mode", |r| r.get(0))
-            .unwrap();
-        assert_eq!(mode, "wal");
-    }
-
-    #[test]
-    fn header_only_rejects_anything_else() {
-        let dir = tempfile::tempdir().unwrap();
-        let good = build_template(&dir.path().join("t.sqlite")).unwrap();
-        assert!(!header_only(&good[..4095]));
-        let mut two_pages = good.clone();
-        two_pages.extend_from_slice(&[0; 4096]);
-        assert!(!header_only(&two_pages));
-        for (at, value) in [(0, b'X'), (16, 0x20), (18, 1), (31, 2), (55, 0), (67, 1)] {
-            let mut bad = good.clone();
-            bad[at] = value;
-            if at == 55 {
-                bad[52..56].copy_from_slice(&[0; 4]);
-            }
-            assert!(!header_only(&bad), "byte {at}");
-        }
-    }
 
     /// Lookaside slots a burst of schema work occupies at once.
     fn lookaside_high_water(conn: &Connection) -> i32 {
@@ -736,22 +594,17 @@ mod tests {
 
     #[test]
     fn tuned_connections_keep_a_small_footprint() {
-        let dir = tempfile::tempdir().unwrap();
-        let tuned = open_object_db(dir.path().join("tuned.sqlite")).unwrap();
-        tune_memory(&tuned).unwrap();
+        let (tuned, _) = open_mem_object_db(None).unwrap();
+        store::tune_memory(&tuned).unwrap();
         let kib: i64 = tuned
             .pragma_query_value(None, "cache_size", |r| r.get(0))
             .unwrap();
-        assert_eq!(kib, -CACHE_KIB);
-        let default = open_object_db(dir.path().join("default.sqlite")).unwrap();
-        // Two-size lookaside splits the buffer into big slots of
-        // LOOKASIDE_SLOT bytes and 128-byte small ones. SQLite uses the whole
-        // allocation, which malloc may round up (14,400 to 16,384 bytes on
-        // macOS); allow for twice the requested size.
+        assert_eq!(kib, -80);
+        let (default, _) = open_mem_object_db(None).unwrap();
         let slots = {
-            let bytes = 2 * LOOKASIDE_SLOT * LOOKASIDE_SLOTS;
-            let big = bytes / (3 * 128 + LOOKASIDE_SLOT);
-            big + (bytes - big * LOOKASIDE_SLOT) / 128
+            let bytes = 2 * 1200 * 12;
+            let big = bytes / (3 * 128 + 1200);
+            big + (bytes - big * 1200) / 128
         };
         let (tuned, default) = (lookaside_high_water(&tuned), lookaside_high_water(&default));
         assert!(

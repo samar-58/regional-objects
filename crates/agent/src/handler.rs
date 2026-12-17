@@ -113,6 +113,9 @@ impl Handler for AgentHandler {
             Some(f) => f(tx)?,
             None => false,
         };
+        if std::ptr::fn_addr_eq(self.inspect, crate::inspect as InspectFn) {
+            return crate::readiness(tx, cleanup);
+        }
         let view = (self.inspect)(tx)?;
         Ok(agent_readiness(&view, cleanup))
     }

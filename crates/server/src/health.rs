@@ -75,7 +75,7 @@ impl Snapshot {
 
 impl App {
     pub(super) fn set_heartbeat_token(&mut self, token: &str) -> io::Result<()> {
-        let hash = <[u8; 32]>::from(Sha256::digest(token.as_bytes()));
+        let hash = sha256_bytes(token.as_bytes());
         if !valid_token(token)
             || token.len() > 256
             || self.worker_digest == Some(hash)

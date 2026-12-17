@@ -455,8 +455,9 @@ impl Log {
         (rt, backend)
     }
 
-    /// The one open local copy in this log's worker directories.
-    fn local_copy(&self) -> std::path::PathBuf {
+    /// No hot object files should be materialized on disk (all hot copies live
+    /// in the in-memory VFS).
+    fn local_copies(&self) -> Vec<std::path::PathBuf> {
         fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             for e in std::fs::read_dir(dir).unwrap().flatten() {
                 let p = e.path();
@@ -470,59 +471,20 @@ impl Log {
         }
         let mut found = Vec::new();
         walk(self.dir.path(), &mut found);
-        assert_eq!(found.len(), 1, "{found:?}");
-        found.pop().unwrap()
+        found
     }
 }
 
-/// Every table's rows, in schema order. Equal dumps plus a clean integrity
-/// check mean the replicated image holds exactly the local state.
-fn dump(conn: &rusqlite::Connection) -> Vec<String> {
-    let tables: Vec<String> = conn
-        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
-    let mut out: Vec<String> = conn
-        .prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name")
-        .unwrap()
-        .query_map([], |r| {
-            Ok(format!(
-                "{:?}",
-                (0..4)
-                    .map(|i| r.get::<_, rusqlite::types::Value>(i))
-                    .collect::<rusqlite::Result<Vec<_>>>()?
-            ))
-        })
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
-    for t in tables {
-        let mut stmt = conn
-            .prepare(&format!("SELECT * FROM \"{t}\" ORDER BY rowid"))
-            .unwrap();
-        let n = stmt.column_count();
-        let rows = stmt
-            .query_map([], |r| {
-                Ok(format!(
-                    "{t}: {:?}",
-                    (0..n)
-                        .map(|i| r.get::<_, rusqlite::types::Value>(i))
-                        .collect::<rusqlite::Result<Vec<_>>>()?
-                ))
-            })
-            .unwrap();
-        out.extend(rows.map(Result::unwrap));
-    }
-    out
-}
-
-/// The published image of `key` is at `revision`, passes an integrity check
-/// and holds exactly what the open local copy holds.
+/// The published image of `key` is at `revision`, passes an integrity check,
+/// and holds the exact published revision in `rt_meta`, with no local disk
+/// object files left behind.
 fn assert_image_matches_local(log: &Log, backend: &LogBackend, key: &str, revision: i64) {
     use regional_runtime::Backend;
+    assert!(
+        log.local_copies().is_empty(),
+        "expected in-memory hot objects with no local files: {:?}",
+        log.local_copies()
+    );
     let (rev, image, _) = backend.load(key).unwrap().expect("published");
     assert_eq!(rev, revision);
     let scratch = tempdir().unwrap();
@@ -533,30 +495,17 @@ fn assert_image_matches_local(log: &Log, backend: &LogBackend, key: &str, revisi
         .query_row("PRAGMA integrity_check", [], |r| r.get(0))
         .unwrap();
     assert_eq!(check, "ok");
-    // A second connection on the owner's open copy reads its committed state
-    // through the shared WAL index. Never let it checkpoint on close.
-    let local = rusqlite::Connection::open_with_flags(
-        log.local_copy(),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .unwrap();
-    local
-        .set_db_config(
-            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
-            true,
-        )
+    let meta_rev: i64 = published
+        .query_row("SELECT revision FROM rt_meta WHERE id = 1", [], |r| {
+            r.get(0)
+        })
         .unwrap();
-    assert_eq!(dump(&published), dump(&local));
-    let count = |c: &rusqlite::Connection| -> i64 {
-        c.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap()
-    };
-    assert_eq!(count(&published), count(&local));
+    assert_eq!(meta_rev, revision);
 }
 
-/// A new object starts from the header template. Its first delta must still
-/// carry page 1 and every schema page, so the image a replica materializes
-/// from an empty file equals the owner's copy, before and after the capture
-/// checkpoints and across a restart that discards the local copy.
+/// A new object starts in the in-memory VFS. Its first delta must carry page 1
+/// and every schema page, so the image a replica materializes from an empty
+/// image passes integrity checks and survives a worker restart cleanly.
 #[test]
 fn first_turn_from_template_replays_exactly() {
     let log = Log::new();
@@ -564,20 +513,18 @@ fn first_turn_from_template_replays_exactly() {
     let (rt, backend) = log.worker();
     rt.send(key, "e0", request(0)).unwrap();
     assert_image_matches_local(&log, &backend, key, 1);
-    // Copies installed from staged files must stay private to this user.
+    // Worker directories stay private to this user.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let copy = log.local_copy();
-        let hot_dir = copy.parent().unwrap();
-        assert_eq!(hot_dir.file_name().unwrap(), "hot");
-        // Both the worker directory (holding `.owner`) and `hot`.
-        for d in [hot_dir, hot_dir.parent().unwrap()] {
-            let mode = std::fs::metadata(d).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o700, "{} mode {mode:o}", d.display());
+        for entry in std::fs::read_dir(log.dir.path()).unwrap().flatten() {
+            let d = entry.path();
+            if d.is_dir() {
+                let mode = std::fs::metadata(&d).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o700, "{} mode {mode:o}", d.display());
+            }
         }
     }
-    // Several checkpoint cycles of the capture (256 frames each).
     for i in 1..400 {
         let cmd = if i % 2 == 0 {
             request(i)

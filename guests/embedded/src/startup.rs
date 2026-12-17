@@ -3,6 +3,7 @@ use deno_core::Extension;
 use std::sync::Arc;
 
 // Toolchain verification checks the same SDK source that the build parses.
+#[allow(dead_code)]
 pub const CORE: &str =
     include_str!("../../../guest-shell/node_modules/unkernel/dist/_chunks/core.mjs");
 

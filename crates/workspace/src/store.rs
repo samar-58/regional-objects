@@ -1,7 +1,7 @@
 //! Append-only object-scoped artifacts. Only the owner and trusted workers access this database.
 use super::*;
+use ring::digest::{Context, SHA256};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Read,
@@ -9,6 +9,29 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+
+const MAX_POOLED_CONNS: usize = 16;
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub(super) fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    ring::digest::digest(&SHA256, data)
+        .as_ref()
+        .try_into()
+        .unwrap()
+}
+
+pub(super) fn sha256_hex(data: &[u8]) -> String {
+    encode_hex(&sha256_bytes(data))
+}
 
 type CacheKey = (String, Kind, String);
 
@@ -26,6 +49,7 @@ pub struct ArtifactCache {
     #[cfg(feature = "s3")]
     remote: Option<remote::Remote>,
     entries: Arc<Mutex<Entries>>,
+    conns: Arc<Mutex<Vec<Connection>>>,
 }
 
 impl ArtifactCache {
@@ -35,6 +59,7 @@ impl ArtifactCache {
             #[cfg(feature = "s3")]
             remote: None,
             entries: Arc::default(),
+            conns: Arc::default(),
         }
     }
 
@@ -44,6 +69,7 @@ impl ArtifactCache {
             path: None,
             entries: Arc::default(),
             remote: Some(remote),
+            conns: Arc::default(),
         }
     }
 
@@ -98,20 +124,34 @@ impl ArtifactCache {
         if let Some(remote) = &self.remote {
             return Ok(Store {
                 db: None,
+                pool: None,
                 scope: scope.to_owned(),
                 layers: layer_scope(scope),
                 cache: Some(self.entries.clone()),
                 remote: Some(Box::new(remote::Session::new(remote.clone(), scope)?)),
             });
         }
-        let mut store = Store::open(self.path.as_ref().ok_or("EINVAL")?, scope)?;
-        store.cache = Some(self.entries.clone());
-        Ok(store)
+        let path = self.path.as_ref().ok_or("EINVAL")?;
+        let pooled = self.conns.lock().ok().and_then(|mut c| c.pop());
+        let db = match pooled {
+            Some(conn) => conn,
+            None => open_sqlite(path)?,
+        };
+        Ok(Store {
+            db: Some(db),
+            pool: Some(self.conns.clone()),
+            #[cfg(feature = "s3")]
+            remote: None,
+            scope: scope.to_owned(),
+            layers: layer_scope(scope),
+            cache: Some(self.entries.clone()),
+        })
     }
 }
 
 pub struct Store {
     db: Option<Connection>,
+    pool: Option<Arc<Mutex<Vec<Connection>>>>,
     #[cfg(feature = "s3")]
     remote: Option<Box<remote::Session>>,
     scope: String,
@@ -119,15 +159,29 @@ pub struct Store {
     cache: Option<Arc<Mutex<Entries>>>,
 }
 
+impl Drop for Store {
+    fn drop(&mut self) {
+        if let (Some(pool), Some(db)) = (self.pool.take(), self.db.take()) {
+            if db.is_autocommit() {
+                if let Ok(mut conns) = pool.lock() {
+                    if conns.len() < MAX_POOLED_CONNS {
+                        conns.push(db);
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn digest(kind: Kind, data: &[u8]) -> String {
-    let mut h = Sha256::new();
+    let mut h = Context::new(&SHA256);
     h.update(match kind {
         Kind::Dir => b"regional-dir-v1\0".as_slice(),
         Kind::File => b"regional-file-v1\0".as_slice(),
         Kind::Symlink => unreachable!(),
     });
     h.update(data);
-    format!("{:x}", h.finalize())
+    encode_hex(h.finish().as_ref())
 }
 
 fn layer_scope(scope: &str) -> Option<String> {
@@ -137,37 +191,48 @@ fn layer_scope(scope: &str) -> Option<String> {
         .map(|(tenant, _)| format!("layer/{tenant}"))
 }
 
+fn open_sqlite(path: &Path) -> Result<Connection> {
+    let db = Connection::open(path).map_err(io)?;
+    db.busy_timeout(Duration::from_secs(2)).map_err(io)?;
+    // WAL mode gives concurrent readers/writers and single-fsync commits.
+    let _: String = db
+        .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
+        .map_err(io)?;
+    db.execute_batch(
+        "PRAGMA synchronous=FULL;
+        PRAGMA cache_size=-16384;
+        PRAGMA foreign_keys=ON;
+        CREATE TABLE IF NOT EXISTS workspace_artifacts (
+            scope TEXT NOT NULL, digest TEXT NOT NULL, body BLOB NOT NULL,
+            UNIQUE(scope,digest)
+        );
+        CREATE TABLE IF NOT EXISTS workspace_links (
+            scope TEXT NOT NULL, digest TEXT NOT NULL, owner TEXT NOT NULL,
+            PRIMARY KEY(scope,digest)
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS workspace_uploads (
+            scope TEXT NOT NULL, id TEXT NOT NULL, spec TEXT NOT NULL, expires INTEGER NOT NULL,
+            PRIMARY KEY(scope,id)
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS workspace_parts (
+            scope TEXT NOT NULL, id TEXT NOT NULL, offset INTEGER NOT NULL, data BLOB NOT NULL,
+            UNIQUE(scope,id,offset),
+            FOREIGN KEY(scope,id) REFERENCES workspace_uploads(scope,id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS workspace_usage (
+            scope TEXT PRIMARY KEY, bytes INTEGER NOT NULL, objects INTEGER NOT NULL
+        ) WITHOUT ROWID;",
+    )
+    .map_err(io)?;
+    Ok(db)
+}
+
 impl Store {
     pub fn open(path: &Path, scope: &str) -> Result<Self> {
-        let db = Connection::open(path).map_err(io)?;
-        db.busy_timeout(Duration::from_secs(2)).map_err(io)?;
-        db.execute_batch(
-            "PRAGMA synchronous=FULL;
-            CREATE TABLE IF NOT EXISTS workspace_artifacts (
-                scope TEXT NOT NULL, digest TEXT NOT NULL, body BLOB NOT NULL,
-                PRIMARY KEY(scope,digest)
-            ) WITHOUT ROWID;
-            CREATE TABLE IF NOT EXISTS workspace_links (
-                scope TEXT NOT NULL, digest TEXT NOT NULL, owner TEXT NOT NULL,
-                PRIMARY KEY(scope,digest)
-            ) WITHOUT ROWID;
-            CREATE TABLE IF NOT EXISTS workspace_uploads (
-                scope TEXT NOT NULL, id TEXT NOT NULL, spec TEXT NOT NULL, expires INTEGER NOT NULL,
-                PRIMARY KEY(scope,id)
-            ) WITHOUT ROWID;
-            CREATE TABLE IF NOT EXISTS workspace_parts (
-                scope TEXT NOT NULL, id TEXT NOT NULL, offset INTEGER NOT NULL, data BLOB NOT NULL,
-                PRIMARY KEY(scope,id,offset),
-                FOREIGN KEY(scope,id) REFERENCES workspace_uploads(scope,id) ON DELETE CASCADE
-            ) WITHOUT ROWID;
-            PRAGMA foreign_keys=ON;
-            CREATE TABLE IF NOT EXISTS workspace_usage (
-                scope TEXT PRIMARY KEY, bytes INTEGER NOT NULL, objects INTEGER NOT NULL
-            ) WITHOUT ROWID;",
-        )
-        .map_err(io)?;
+        let db = open_sqlite(path)?;
         Ok(Self {
             db: Some(db),
+            pool: None,
             #[cfg(feature = "s3")]
             remote: None,
             scope: scope.into(),
@@ -195,16 +260,17 @@ impl Store {
             }
             return Ok(data);
         }
-        let data: Option<Vec<u8>> = self.sqlite()?
-            .query_row(
+        let data: Option<Vec<u8>> = self
+            .sqlite()?
+            .prepare_cached(
                 "SELECT CASE WHEN length(body)<=?3 THEN body END
              FROM workspace_artifacts WHERE scope=?1 AND digest=?2
              UNION ALL SELECT CASE WHEN length(body)<=?3 THEN body END
              FROM workspace_links l JOIN workspace_artifacts a ON a.scope=l.owner AND a.digest=l.digest
              WHERE l.scope=?1 AND l.digest=?2 LIMIT 1",
-                params![scope, id, MAX_FILE as i64],
-                |r| r.get(0),
             )
+            .map_err(io)?
+            .query_row(params![scope, id, MAX_FILE as i64], |r| r.get(0))
             .optional()
             .map_err(io)?;
         if data.as_ref().is_some_and(|bytes| digest(kind, bytes) != id) {
@@ -258,26 +324,35 @@ impl Store {
         }
         if self
             .sqlite()?
-            .execute(
-                "INSERT OR IGNORE INTO workspace_artifacts VALUES(?1,?2,?3)",
-                params![self.scope, id, data],
-            )
+            .prepare_cached("INSERT OR IGNORE INTO workspace_artifacts VALUES(?1,?2,?3)")
+            .map_err(io)?
+            .execute(params![self.scope, id, data])
             .map_err(io)?
             == 0
         {
-            if self.fetch(&self.scope, kind, &id)?.as_deref() != Some(data) {
+            let matched: Option<bool> = self
+                .sqlite()?
+                .prepare_cached(
+                    "SELECT length(body)<=?4 AND body=?3 FROM workspace_artifacts WHERE scope=?1 AND digest=?2",
+                )
+                .map_err(io)?
+                .query_row(params![self.scope, id, data, MAX_FILE as i64], |r| r.get(0))
+                .optional()
+                .map_err(io)?;
+            if matched != Some(true) {
                 return Err("EIO");
             }
             stats.bytes_rechecked += data.len();
         } else {
             let n = self
                 .sqlite()?
-                .execute(
+                .prepare_cached(
                     "INSERT INTO workspace_usage VALUES(?1,?2,1)
                 ON CONFLICT(scope) DO UPDATE SET bytes=bytes+excluded.bytes,objects=objects+1
                 WHERE bytes+excluded.bytes<=2147483648 AND objects<250000",
-                    params![self.scope, data.len() as i64],
                 )
+                .map_err(io)?
+                .execute(params![self.scope, data.len() as i64])
                 .map_err(io)?;
             if n != 1 {
                 return Err("ENOSPC");
@@ -595,7 +670,9 @@ impl Store {
             WHERE scope=?1 AND id=?2 AND expires>unixepoch()";
         let raw: String = self
             .sqlite()?
-            .query_row(SPEC, params![self.scope, id], |r| r.get(0))
+            .prepare_cached(SPEC)
+            .map_err(io)?
+            .query_row(params![self.scope, id], |r| r.get(0))
             .optional()
             .map_err(io)?
             .ok_or("ENOENT")?;
@@ -618,10 +695,19 @@ impl Store {
                 return Err("EINVAL");
             }
             let values = params![self.scope, id, offset as i64, data];
-            if self.sqlite()?.execute(INSERT, values).map_err(io)? == 0 {
+            if self
+                .sqlite()?
+                .prepare_cached(INSERT)
+                .map_err(io)?
+                .execute(values)
+                .map_err(io)?
+                == 0
+            {
                 let same: bool = self
                     .sqlite()?
-                    .query_row(SAME, values, |r| r.get(0))
+                    .prepare_cached(SAME)
+                    .map_err(io)?
+                    .query_row(values, |r| r.get(0))
                     .map_err(io)?;
                 if !same {
                     return Err("ECONFLICT");
@@ -638,7 +724,9 @@ impl Store {
         self.upload(id)?;
         let mut stmt = self
             .sqlite()?
-            .prepare("SELECT offset FROM workspace_parts WHERE scope=?1 AND id=?2 ORDER BY offset")
+            .prepare_cached(
+                "SELECT offset FROM workspace_parts WHERE scope=?1 AND id=?2 ORDER BY offset",
+            )
             .map_err(io)?;
         let rows = stmt
             .query_map(params![self.scope, id], |r| r.get(0))
@@ -654,7 +742,7 @@ impl Store {
         let mut bytes = Vec::with_capacity(spec.size);
         let mut stmt = self
             .sqlite()?
-            .prepare(
+            .prepare_cached(
                 "SELECT offset,data FROM workspace_parts WHERE scope=?1 AND id=?2 ORDER BY offset",
             )
             .map_err(io)?;
@@ -671,7 +759,7 @@ impl Store {
         if bytes.len() != spec.size {
             return Err("incomplete_upload");
         }
-        if format!("{:x}", Sha256::digest(&bytes)) != spec.sha256 {
+        if sha256_hex(&bytes) != spec.sha256 {
             return Err("checksum_mismatch");
         }
         Ok((spec, bytes))
@@ -682,10 +770,9 @@ impl Store {
             return remote.discard(id);
         }
         self.sqlite()?
-            .execute(
-                "DELETE FROM workspace_uploads WHERE scope=?1 AND id=?2",
-                params![self.scope, id],
-            )
+            .prepare_cached("DELETE FROM workspace_uploads WHERE scope=?1 AND id=?2")
+            .map_err(io)?
+            .execute(params![self.scope, id])
             .map_err(io)?;
         Ok(())
     }
@@ -712,10 +799,14 @@ impl Store {
         const LINK: &str = "INSERT OR IGNORE INTO workspace_links VALUES(?1,?2,?3)";
         const COUNT: &str = "SELECT count(*) FROM workspace_links WHERE scope=?1";
         self.stage(|| {
-            let mut linked: i64 = self
-                .sqlite()?
-                .query_row(COUNT, [dest], |r| r.get(0))
+            let db = self.sqlite()?;
+            let mut linked: i64 = db
+                .prepare_cached(COUNT)
+                .map_err(io)?
+                .query_row([dest], |r| r.get(0))
                 .map_err(io)?;
+            let mut owner_stmt = db.prepare_cached(OWNER).map_err(io)?;
+            let mut link_stmt = db.prepare_cached(LINK).map_err(io)?;
             let mut queue = vec![(Kind::Dir, root.to_string())];
             let mut seen = std::collections::HashSet::new();
             while let Some((kind, id)) = queue.pop() {
@@ -727,15 +818,11 @@ impl Store {
                 }
                 let part = id.strip_prefix("chunks:");
                 let hash = part.unwrap_or(&id);
-                let owner: String = self
-                    .sqlite()?
-                    .query_row(OWNER, params![self.scope, hash, self.layers], |r| r.get(0))
+                let owner: String = owner_stmt
+                    .query_row(params![self.scope, hash, self.layers], |r| r.get(0))
                     .map_err(io)?;
                 if owner != dest {
-                    linked += self
-                        .sqlite()?
-                        .execute(LINK, params![dest, hash, owner])
-                        .map_err(io)? as i64;
+                    linked += link_stmt.execute(params![dest, hash, owner]).map_err(io)? as i64;
                     if linked > 250000 {
                         return Err("ENOSPC");
                     }

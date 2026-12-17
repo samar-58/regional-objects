@@ -212,16 +212,17 @@ impl WorkerRuntime for Remote {
                             if matches!(notify.try_send(()), Err(TrySendError::Disconnected(_))) {
                                 break;
                             }
+                            thread::sleep(Duration::from_millis(1));
                         }
-                        Ok(_) => {}
+                        Ok(_) => {
+                            // Guard against an intermediary that responds
+                            // immediately without a generation change.
+                            thread::sleep(Duration::from_millis(25));
+                        }
                         Err(_) => {
                             thread::sleep(Duration::from_secs(1));
-                            continue;
                         }
                     }
-                    // Coalesce bursts and guard against an intermediary that
-                    // responds immediately even without a generation change.
-                    thread::sleep(Duration::from_millis(25));
                 }
             })?;
         Ok(())

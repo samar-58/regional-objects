@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{config, log_cluster, log_worker};
-use regional_log::{MemReplica, Payload, Replica};
+use regional_log::{MemReplica, Replica};
 use regional_runtime::{Error, LogBackend, Runtime, SqliteAuthority};
 use serde_json::json;
 use tempfile::tempdir;
@@ -48,8 +48,8 @@ impl Cluster {
 fn turn_entries(r: &MemReplica, key: &str) -> usize {
     r.entries(key)
         .iter()
-        .filter(|s| matches!(s.entry.payload, Payload::Turn { .. }))
-        .count()
+        .map(|s| s.entry.payload.turn_count() as usize)
+        .sum()
 }
 
 #[test]
@@ -102,10 +102,7 @@ fn turns_only_ship_changed_pages() {
     let last = entries
         .iter()
         .rev()
-        .find_map(|s| match &s.entry.payload {
-            Payload::Turn { delta, .. } => Some(delta.clone()),
-            Payload::EpochStart => None,
-        })
+        .find_map(|s| s.entry.payload.delta().cloned())
         .unwrap();
     assert!(
         last.db_pages > 40,
@@ -852,8 +849,8 @@ mod backend_level {
                 .inner
                 .entries(K)
                 .iter()
-                .filter(|e| matches!(e.entry.payload, regional_log::Payload::Turn { .. }))
-                .count()
+                .map(|e| e.entry.payload.turn_count() as usize)
+                .sum::<usize>()
         };
         assert_eq!((turns_on(1), turns_on(2)), (1, 1), "nothing published");
         let ea2 = a.acquire(K).unwrap();
