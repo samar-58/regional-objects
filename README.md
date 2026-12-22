@@ -44,6 +44,18 @@ Between commands an agent is just rows on disk. It can wait days for an approval
 
 This covers offline commands. A call to an outside service can't be safely repeated by any runtime alone, so one with an unclear outcome is marked **unknown** for you to resolve.
 
+## Sleeping agents cost almost nothing
+
+An agent that is waiting has no process and no sandbox. We put 10,000 on an 8 GB laptop, restarted everything and woke 100 at random.
+
+| 10,000 sleeping agents on an Apple M2 | |
+| --- | ---: |
+| Server and worker memory | 22 MiB |
+| Sandboxes running | 0 |
+| Wake one, run a command, save the result | 372 ms median, 381 ms p95 |
+
+These are small agents, woken one at a time with no model calls. A run with 100,000 used the same memory, with slower and less even wakes. [Method, limits and raw results](qualification/fleet/README.md)
+
 ## What you can do with it
 
 - **Give Claude Code or another MCP client a durable shell.** [Connect an agent](integrations/mcp/README.md)
