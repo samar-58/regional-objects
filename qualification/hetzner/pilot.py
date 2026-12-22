@@ -1,4 +1,4 @@
-"""Exercise a dedicated, empty single-host pilot over loopback. See docs/hetzner-pilot.md."""
+"""Exercise a dedicated, empty single-host pilot over loopback."""
 import argparse
 from contextlib import closing
 from http.client import HTTPConnection

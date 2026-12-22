@@ -1,4 +1,4 @@
-# Private beta HTTP qualification
+# HTTP qualification
 
 Run from the repository root with Python 3.10 or later. Each invocation writes one JSON object to stdout. An exit code of 0 means both tenants obtained valid replies in both phases, tenant B stayed within the soak progress limit, the authentication and isolation checks passed, and every sampled receipt matched before and after restart. The smoke gate permits HTTP 429 and client-side skipped arrivals. The built-in approval workload also permits HTTP 422 from racing requests and their follow-ups. Use the recorded accepted rates, latency percentiles and longest success gaps to evaluate a stricter capacity target.
 

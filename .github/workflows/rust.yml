@@ -104,3 +104,4 @@ jobs:
           node --test profiles/chromium/preview.test.mjs
           npm test --prefix guest-shell
           python3 -B ops/demo/external_agent.py
+          python3 -B ops/demo/crash.py --pause 0

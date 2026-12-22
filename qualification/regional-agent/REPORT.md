@@ -95,10 +95,10 @@ Diagnosis is fully specified by the ledger. The interrupted sandbox call is `sta
 
 ## What to change first
 
-The rules in `docs/beta.md` call for a decision based on which cost dominates.
+Decide based on which cost dominates.
 
 1. **Snapshot transfer dominates bytes, so start here.** Two changes are separable:
-   - **Read path, before any storage format change.** Serve `inspect`, `receipt`, `events` and the new operator `inspect_evidence` from a revision-validated warm copy: call `load_changed` against the slot's verified revision and download only on change. On this trace that removes about 93% to 99% of snapshot GET bytes, which is 1.44 snapshot GETs per committed turn, on a warm worker, leaving the shard GET that validates the revision. It also implements the cheap cancellation check already planned in beta.md.
+   - **Read path, before any storage format change.** Serve `inspect`, `receipt`, `events` and the new operator `inspect_evidence` from a revision-validated warm copy: call `load_changed` against the slot's verified revision and download only on change. On this trace that removes about 93% to 99% of snapshot GET bytes, which is 1.44 snapshot GETs per committed turn, on a warm worker, leaving the shard GET that validates the revision. It also implements the cheap cancellation check.
    - **Write path, the first storage change.** Prototype incremental publication: a base snapshot plus appended page or WAL deltas with periodic compaction, and reclamation of superseded blobs. Today each turn uploads and retains a full object of 50 to 172 KiB, and retained bytes grow by one head per turn without bound.
 2. **Shard contention second.** It is negligible locally, but under 10 ms requests 8 co-located agents paid 3 conflicts per turn and 4.7 times the p99. Measure the real store's latency first. Then choose between spreading head placement (fewer keys per shard object) and cheaper conflict handling (re-reading and merging only the contended record without re-running the turn).
 3. **Discovery last.** About 179 LIST requests per minute per process pair is fixed and small next to per-turn traffic. Revisit it after S3 pagination is measured at realistic shard occupancy.

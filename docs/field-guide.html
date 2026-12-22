@@ -288,7 +288,7 @@
     </ol>
   </figure>
   <p>Whole-file publication favors a smaller deployment and a simple recovery model. The page log reduces bytes on the hot write path and adds replica membership, epoch storage, catch-up and compaction to operate. A lost quorum interrupts publication. The workspace file bytes have their own backend, described below.</p>
-  <p class="sources"><a href="../crates/regional-store/README.md">Conditional head store</a><a href="../crates/log/README.md">Log protocol</a><a href="../crates/replica/README.md">Replica service</a><a href="v1-vs-v2-architecture.html">Earlier architecture comparison</a></p>
+  <p class="sources"><a href="../crates/regional-store/README.md">Conditional head store</a><a href="../crates/log/README.md">Log protocol</a><a href="../crates/replica/README.md">Replica service</a></p>
 </section>
 
 <section id="agent">
@@ -440,7 +440,7 @@
       <li><strong><a href="../examples/scheduled-job/README.md">examples/scheduled-job</a></strong><p>A custom Rust object with a public scheduling API and scheduler-only completion, including restart coverage.</p></li>
       <li><strong><a href="../ops/README.md">ops</a></strong><p><a href="../ops/demo/README.md">Demos and crash recovery</a>, <a href="../ops/railway/README.md">Railway launcher</a>, <a href="../ops/upgrade/README.md">version upgrades</a>, <a href="../ops/tenant-data/README.md">tenant data tools</a>, <a href="../ops/regional-drill/README.md">regional failover</a>, <a href="../ops/agent-recovery/README.md">agent recovery</a>, <a href="../ops/model-drill/README.md">model qualification</a>, and <a href="../ops/demo/README.md#offline-guest-recovery">offline guest recovery</a>. Local helpers inventory, copy and restore SQLite data. The regional backup package handles the S3 authority.</p></li>
       <li><strong><a href="../qualification/README.md">qualification</a></strong><p>The HTTP harness and fixtures underpin <a href="../qualification/results/README.md">ingress results</a>, <a href="../qualification/endurance/README.md">endurance</a> and <a href="../qualification/soak/README.md">log soaks</a>. Specialized harnesses cover <a href="../qualification/storage/README.md">storage baselines</a>, <a href="../qualification/v2-commit/README.md">commit path</a>, <a href="../qualification/regional-agent/README.md">agent workloads</a>, <a href="../qualification/density/REPORT.md">density</a>, <a href="../qualification/shell-mix/README.md">shell scheduling</a>, <a href="../qualification/guest-cli/README.md">guest CLI compatibility</a> and <a href="../qualification/unkernel/README.md">Unkernel experiments</a>.</p></li>
-      <li><strong>Design records and CI</strong><p><a href="research.md">Research</a> captures comparisons with other actor and workflow systems. <a href="v2-plan.md">The v2 plan</a> records the log transition. <a href="regressions.md">The regression checklist</a> preserves expected behavior across changes. <a href="beta.md">Beta gates</a> define qualification goals. The <a href="../.github/workflows/rust.yml">CI workflow</a> runs the main automated checks.</p></li>
+      <li><strong>Design records and CI</strong><p><a href="research.md">Research</a> captures comparisons with other actor and workflow systems. <a href="regressions.md">The regression checklist</a> preserves expected behavior across changes. <a href="status.md">Project status</a> lists what is tested and what is still open. The <a href="../.github/workflows/rust.yml">CI workflow</a> runs the main automated checks.</p></li>
     </ul></div>
   </details>
 </section>
@@ -455,7 +455,7 @@
     <div><dt>Proposed</dt><dd>Broader toolchains, scoped network capabilities, managed terminal sessions, a computer SDK and conflict-aware merging. Workspace collection has a read-only inventory and an offline compactor. Online deletion still needs a verified publication fence.</dd></div>
     <div><dt>Deployment gates</dt><dd>Measure isolation, capacity under representative workloads, real storage behavior, noisy neighbors and host-loss recovery on the intended deployment. A local or loopback benchmark supplies evidence for its particular setup.</dd></div>
   </dl>
-  <p class="sources"><a href="computer-roadmap.md">Current roadmap and milestones</a><a href="../qualification/unkernel/durable-node.md">Offline Node evidence</a><a href="../qualification/unkernel/workspace-recovery.md">Workspace recovery evidence</a><a href="beta.md">Beta gates</a></p>
+  <p class="sources"><a href="status.md">Project status and known limits</a><a href="../qualification/unkernel/durable-node.md">Offline Node evidence</a><a href="../qualification/unkernel/workspace-recovery.md">Workspace recovery evidence</a></p>
 </section>
 
 <section id="try">

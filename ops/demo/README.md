@@ -1,4 +1,19 @@
-# Local approval and agent smoke test
+# Demos and recovery drills
+
+## Watch a command survive a crash
+
+Run this from the repository root with Rust, Python 3 and Node 24.6 or later.
+
+```sh
+npm ci --ignore-scripts --prefix guest-shell
+python3 ops/demo/crash.py
+```
+
+The [demo](crash.py) runs one real command in the sandbox and kills the worker and server before the result is saved. It restarts both on the same database, waits for the 35-second lease, and checks that two attempts saved one line. It then delivers the first attempt's result late and repeats the client's request. Every step it prints is checked, and the script exits with an error if one fails.
+
+A loopback relay holds the first result so the crash always lands at the same moment. Use `--pause 2` to slow the steps down for a recording, or `--bin-dir target/debug` to skip the build. It uses temporary storage and generated credentials.
+
+## Local approval and agent smoke test
 
 From the repository root on macOS or Linux, run:
 

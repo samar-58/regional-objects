@@ -1,6 +1,6 @@
 # Representative regional agent benchmark
 
-This benchmark runs a scripted, tool-using agent on the regional authority and measures the cost of each committed turn. It implements the representative agent workload in [docs/beta.md](../../docs/beta.md). It uses the real `RegionalStore`, `RegionalStoreBackend`, `Runtime`, `regional-agent` handler and `agent-driver::Driver`. No component is replaced by a test double. The object-store provider is `object_store::memory::InMemory` behind an instrumented wrapper. Results are in [REPORT.md](REPORT.md).
+This benchmark runs a scripted, tool-using agent on the regional authority and measures the cost of each committed turn. It uses the real `RegionalStore`, `RegionalStoreBackend`, `Runtime`, `regional-agent` handler and `agent-driver::Driver`. No component is replaced by a test double. The object-store provider is `object_store::memory::InMemory` behind an instrumented wrapper. Results are in [REPORT.md](REPORT.md).
 
 ## Run
 

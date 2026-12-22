@@ -59,4 +59,4 @@ python3 -B ops/demo/workspace_recovery.py verify backup --source-report source.j
   --bin-dir "$HOME/bin" --embedded-v8 "$HOME/bin/regional-embedded-guest" > linux.json
 ```
 
-Success returns exit zero with `originalStatesAndReceiptsMatched`, `staleRestoreRejected` and `restartVerified` all true. Each verification uses a fresh temporary restore and removes it on exit. Repeat on independent hardware with the source unavailable for a physical host recovery test. Keep online collection disabled until [Milestone 3's reachability checks](../../docs/computer-roadmap.md#milestone-3--workspace-files-and-recovery) cover concurrent publication.
+Success returns exit zero with `originalStatesAndReceiptsMatched`, `staleRestoreRejected` and `restartVerified` all true. Each verification uses a fresh temporary restore and removes it on exit. Repeat on independent hardware with the source unavailable for a physical host recovery test. Keep online collection disabled until reachability checks cover concurrent publication.
