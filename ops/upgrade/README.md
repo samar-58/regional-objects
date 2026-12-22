@@ -16,15 +16,17 @@ cleanup. The sandbox identity and receipt are synthetic stand-ins for verified
 provider evidence. An ambiguous legacy claim must be reconciled before taking
 any action that could execute it again.
 
-`--old-ref` also compiles the handler from an older commit and checks that it
-rejects the upgraded record. The `d95f358` handler predates the public release,
-so use this option with a commit from your own clone when testing a later
-storage change. The default drill needs no history.
+When the historical ref exists locally, run
+`./ops/upgrade/drill.py --old-ref d95f358` to independently compile the published
+handler, regenerate the checkpoint for comparison and verify that the published
+handler rejects the upgraded record without changing the database. To regenerate the JSON itself, use
+`./ops/upgrade/drill.py --old-ref d95f358 --emit-fixture`. The default drill does
+not require the historical commit.
 
 ## Downgrade barrier
 
 The published handler accepts storage version 1 and silently ignores newer call
-fields in that format. The current handler reads storage versions 1 through 5. Ordinary runs write v2, approval records require at least v3, and external tool batches require at least v4. Once an object first archives a run, each later write preserves v5 and the indexed archived run and execution identities. Older handlers reject that object. Whole-object inspection leaves the database untouched and continues to return API version 1. The drill exercises the v1/v2 boundary.
+fields in that format. The current handler reads storage versions 1 through 5. Ordinary runs write v2, approval records require at least v3, and external tool batches require at least v4. Once an object first archives a run, each later write preserves v5 and the indexed archived run and execution identities. Older handlers reject that object. Whole-object inspection leaves the database untouched and continues to return API version 1. The historical drill below exercises the v1/v2 boundary.
 
 Fence dispatchers and writers before rollback. Use the current handler to
 resolve in-flight work and clear provider cleanup obligations, then close and

@@ -66,7 +66,7 @@ The local cache accumulated files across server kills. Server RSS rose by 36.1 M
 
 **PASS for the 60-minute run.** The [raw report](results/long-60m.json) contains 360 samples and six forced server restarts at nine-minute intervals. The server accepted 275,372 of 288,000 scheduled workload calls (95.62%), with zero failures and 12,628 skipped arrivals. All 12 recovery writes committed and all 90 historical receipts matched. Both long keys reached 82,618 commits. Their compacted base sequences advanced from 12,200 to 74,261 across the six restarts on all three replicas. Free space stayed above the 12 GB floor, with a sampled minimum of 13.03 GB.
 
-The build used a clean `v2/replicated-log` checkout at `c8813b64d7c6adee330a3e3cd139ba73c635fa97`. It ran the following commands at the repository root.
+The build used a clean `v2/replicated-log` checkout at `c8813b64d7c6adee330a3e3cd139ba73c635fa97`. From that checkout, run the following commands at the repository root.
 
 ```sh
 df -h /
