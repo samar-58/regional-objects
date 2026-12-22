@@ -1,6 +1,6 @@
 # Native project verification
 
-Ferry can check a pinned project without sending the source to a build provider. One [workspace request](workspace-api.md) replaces a dedicated verification agent's tree with a writable fork and queues one offline command. The owner commits both changes in one turn. Installation, tests and builds run inside the worker's disposable Linux guest. Only the verification agent receives the edits, including edits made before a nonzero exit.
+A client can check a pinned project without sending the source to a build provider. One [workspace request](workspace-api.md) replaces a dedicated verification agent's tree with a writable fork and queues one offline command. The owner commits both changes in one turn. Installation, tests and builds run inside the worker's disposable Linux guest. Only the verification agent receives the edits, including edits made before a nonzero exit.
 
 ## Client contract
 
@@ -52,7 +52,7 @@ The response describes the operator's configured profile, eligible install modes
 
 ## Experimental static previews
 
-The [Linux VM implementation plan](browser-verification-plan.md) proposes a dedicated browser worker for interactive checks. The instructions below cover the existing offline Chromium profile.
+These instructions cover static captures with the offline Chromium profile. Interactive browser checks are not supported.
 
 Keep this capability disabled until the [Chromium guest](../guests/embedded/README.md#chromium-profile) passes a capture drill on the target deployment. The default configuration rejects preview requests with HTTP 422. A browser image is a separate operator-reviewed deployment input. The [capture script](../profiles/chromium/preview.mjs) runs only inside the offline guest.
 
@@ -99,15 +99,3 @@ The [preparation tool](../ops/prepare_bun_cache.py) reads existing archives, che
 The helper supports a single-project Bun v1 text lock with scoped and unscoped npm packages, including multiple pinned versions. Supply reviewed archives as `name-version.tgz` or `@scope/name-version.tgz`. Preparation is bounded to 256 lock entries, 8 MiB per file and 64 MiB across expanded tar streams. Required peers must resolve to compatible, unshadowed versions declared at the root. Aliases, workspaces, links, native modules, optional peers and dependencies, platform tags and lifecycle-dependent installs remain unsupported. The [single-package drill](../qualification/unkernel/verification.md) and [React DOM drill](../qualification/unkernel/react-verification.md) cover pure JavaScript builds on SQLite and the replicated log.
 
 The request body is limited to 8 KiB. The command including the install prefix and the result text each have a 4 KiB limit. Installation and the command share the 20-second guest deadline. Use a client timeout and cancellation policy. Ordinary build profiles cannot render pages or take screenshots. Long builds and registry downloads remain unsupported. Removing the verifier setting stops new submissions. Drain or cancel existing runs before removing their worker profiles. No storage version change is required.
-
-## Ferry integration feedback
-
-On 13 December 2026, Ferry exercised the SQLite owner and embedded worker at `cfe74c5`. The client checked fork isolation after successful and failed writes, saved the pinned output before reusing the verifier, detected a source edit, cancelled a pending run and recovered a separate run after restarting both services. The prepared Bun fixture passed four tests and produced the [reference bundle](../qualification/unkernel/verification.md#evidence). The owner rejected a changed lockfile before admission.
-
-Ferry requested browser verification, broader dependency support and a way to check capabilities before submitting work. Subsequent local checks covered part of each request.
-
-- **Browser verification.** The [14 December Ferry integration](../qualification/unkernel/verification.md#ferry-integration--14-december-2026) checked screenshots at 375, 768 and 1280 CSS pixels. Ferry detected mobile overflow, clipped text and a console error, recovered the repaired preview after restart and retained both sets of images. A source edit invalidated the pass. [Static previews](#experimental-static-previews) remain opt-in.
-- **Dependency coverage.** The [15 December React DOM drill](../qualification/unkernel/react-verification.md) built and rendered a project with two pinned versions of a scoped package. Bun workspaces and platform-specific native build dependencies remain unsupported.
-- **Capability discovery and limits.** The [preflight](#capability-discovery) reports the configured profile, install modes, cache compatibility, preview support and budgets. A busy worker can still report `worker_available: true`. A null value leaves availability unknown. Ferry still needs queue visibility, a longer build deadline and retrievable logs beyond the current 20-second and 4 KiB limits.
-
-A useful next acceptance test would combine the scoped dependency fixture with an intentional overflow at one width. Check that the original screenshots remain readable after a repair, that the repaired build passes at all widths and that a cancellation or source edit prevents a current pass for the wrong revision.

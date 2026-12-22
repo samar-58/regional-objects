@@ -25,7 +25,7 @@ import subprocess
 import tempfile
 import time
 from contextlib import ExitStack
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Event, Thread
@@ -113,6 +113,10 @@ def relay(stack, owner, token, held, *, private_call=None, deny_call=None, timin
                 })
                 response = conn.getresponse()
                 data = response.read()
+            except (OSError, HTTPException):
+                # The owner was killed mid-request. Drop the worker's connection too.
+                self.close_connection = True
+                return
             finally:
                 conn.close()
             if timings is not None and op in ("offline_claim", "tree_result"):

@@ -16,7 +16,7 @@ Each object has a stable address, private durable state, an ordered inbox, durab
 
 Ship one region per beta installation. A namespace is bound to an immutable home when created. Requests received through another gateway are forwarded or fail explicitly if the home is unavailable. Location never changes because a client reconnects elsewhere. A regional deployment has Rust workers with disposable local SQLite copies and regional storage for durable commit records, recovery data and artifacts. Backups and logs follow the namespace residency policy. Operators must also choose permitted destinations for model and tool inputs.
 
-The initial users are teams installing this in their own infrastructure, or design partners running operator-reviewed object types. Native handlers are trusted deployed application code. Tenants can invoke permitted methods with untrusted inputs. Hosting arbitrary customer-supplied native binaries requires a separate execution boundary before opening that offering.
+The intended users are teams installing this in their own infrastructure and running operator-reviewed object types. Native handlers are trusted deployed application code. Tenants can invoke permitted methods with untrusted inputs. Hosting arbitrary customer-supplied native binaries requires a separate execution boundary before opening that offering.
 
 ## Programming model
 

@@ -1,46 +1,86 @@
 # Regional Objects
 
-Regional Objects runs named, durable Rust objects. Each object owns a SQLite database, accepts idempotent commands, and can wake on an alarm. The included approval object runs entirely on the host. The [agent object](docs/durable-agent-computer.md) owns its files, transcript, approvals and tool history. A worker runs authorized offline commands in disposable Unkernel guests. An interrupted command can retry once without duplicating committed edits. An idle agent needs no running VM.
+**Your agent's server died mid-command. Did the command run?**
 
-Read the [illustrated architecture guide](docs/field-guide.html) for the project’s goals, request flows, recovery model, and a map of the codebase.
+Regional Objects is a self-hosted Rust runtime that can answer that. Each agent is a named object with its own SQLite database. Its shell commands run in throwaway Linux sandboxes. If the server or worker dies, the command is retried from the same files and **only one result is saved**.
 
-Regional Objects is available under the [MIT License](LICENSE). See [third-party terms](THIRD_PARTY.md) before distributing guest binaries or images. [Contributing](CONTRIBUTING.md) · [Report a security issue privately](SECURITY.md)
+> [!NOTE]
+> This is early software. Try it, break it and tell me what happened. Read [what is tested and what isn't](docs/status.md) before you depend on it.
 
-## Try it locally
+![A command survives its server and worker being killed. It runs twice and one result is saved.](docs/media/crash-demo.gif)
 
-On macOS or Linux, install stable Rust with Cargo, the usual native build tools and Python 3. The first build may download dependencies. The demo needs no cloud account, model key or guest image. Run it from the repository root.
+## Watch it survive a crash
+
+You need stable Rust, Python 3 and Node 24.6 or later on macOS or Linux. No cloud account or model key.
 
 ```sh
-python3 ops/demo/smoke.py
+git clone https://github.com/samar-58/regional-objects
+cd regional-objects
+npm ci --ignore-scripts --prefix guest-shell
+python3 ops/demo/crash.py
 ```
 
-The demo builds the HTTP server and worker, submits an approval and runs a scripted agent that writes and reads a file. It kills both processes, checks the original receipts after restart and restores a backup. Everything runs on loopback with temporary storage and generated tenant credentials. Expect five `PASS` lines ending with `PASS receipts and state from the restored online backup`.
+The first build takes a few minutes. The demo then takes under a minute, most of it waiting for a real 35-second lease to expire.
 
-To build your own object, start with the [scheduled job example](examples/scheduled-job/README.md). It registers a Rust handler, schedules a durable alarm and exposes the result over HTTP. To run the full Rust test suite, use the following command.
+The command finishes in its sandbox, then both processes are killed before the result is saved. New processes retry it. The file ends up with one line, even after the dead attempt's result arrives late and the client repeats its request.
+
+## How it works
+
+```mermaid
+flowchart LR
+  A[Agent or app] -- "command + event ID" --> S[Server]
+  S -- "saved first" --> D[(SQLite per object)]
+  S -- receipt --> A
+  W[Worker] -- claims work --> S
+  W -- runs in --> G[Throwaway sandbox]
+  W -- "result + attempt number" --> S
+```
+
+1. **Save, then reply.** The server stores a request before it answers. Sending the same event ID again returns the original receipt.
+2. **Run on a private copy.** A sandbox gets a copy of the agent's files. Nothing it changes is visible yet.
+3. **Accept one winner.** Files and the command's result are saved together, only if that attempt still holds the claim. A late result from a dead attempt is refused.
+
+Between commands an agent is just rows on disk. It can wait days for an approval with no sandbox running.
+
+This covers offline commands. A call to an outside service can't be safely repeated by any runtime alone, so one with an unclear outcome is marked **unknown** for you to resolve.
+
+## Sleeping agents cost almost nothing
+
+An agent that is waiting has no process and no sandbox. We put 10,000 on an 8 GB laptop, restarted everything and woke 100 at random.
+
+| 10,000 sleeping agents on an Apple M2 | |
+| --- | ---: |
+| Server and worker memory | 22 MiB |
+| Sandboxes running | 0 |
+| Wake one, run a command, save the result | 372 ms median, 381 ms p95 |
+
+These are small agents, woken one at a time with no model calls. A run with 100,000 used the same memory, with slower and less even wakes. [Method, limits and raw results](qualification/fleet/README.md)
+
+## What you can do with it
+
+- **Give Claude Code or another MCP client a durable shell.** [Connect an agent](integrations/mcp/README.md)
+- **Run jobs from TypeScript.** Submit a command, disconnect, and pick it up later by ID. [SDK](sdk/typescript/README.md) · [Jobs API](docs/jobs.md)
+- **Write your own durable object in Rust.** Handle commands in a transaction and set alarms. [Scheduled job example](examples/scheduled-job/README.md)
+- **Pause for a human.** An agent can wait for an approval across restarts. [Agent contract](crates/agent/README.md)
+- **Host it yourself.** Use [one Linux machine](ops/single-host.md) or [Railway](ops/railway/README.md).
+
+State can live in local SQLite, in [S3-compatible storage](crates/regional-store/README.md), or in a [replicated log](crates/log/README.md) that commits on a majority of replicas.
+
+## Learn more
+
+- [Platform guide](docs/platform.md) and [architecture](docs/architecture.md)
+- [Runtime](crates/runtime/README.md), [HTTP server](crates/server/README.md) and [worker](crates/worker/README.md)
+- [Backup and restore](ops/README.md)
+- [How it compares](docs/research.md) with Cloudflare Durable Objects, Rivet, Restate and celld
+- [Benchmarks and test evidence](qualification/README.md)
+- An [illustrated guide](docs/field-guide.html) to the codebase. Open it in a browser from your clone.
+
+## Contributing
+
+Bug reports and failure stories are especially useful. See [Contributing](CONTRIBUTING.md), and [report security issues privately](SECURITY.md).
 
 ```sh
 cargo test --workspace --all-features --locked
 ```
 
-See the [worker recovery drill](ops/demo/README.md#offline-guest-recovery) to kill the worker and owner during a command and verify recovery on SQLite or the replicated log.
-
-## Run offline work from an application
-
-The [platform guide](docs/platform.md) explains how the storage authority, workers and verification adapters fit together. Use the [jobs API](docs/jobs.md) or [TypeScript SDK](sdk/typescript/README.md) to run a command in a private fork, cancel it, reconnect by ID and download the exact output. The [end-to-end drill](qualification/unkernel/jobs.md) runs entirely on loopback.
-
-Operators can [prepare reviewed dependency layers](docs/package-broker.md), [limit guest reservations](docs/worker-budget.md), [monitor worker availability](crates/worker/README.md#worker-health) and [rehearse incremental backup and recovery](docs/portable-storage.md).
-
-## Connect an external agent
-
-Use the [external agent guide](integrations/mcp/README.md) to connect an MCP or HTTP client, including Claude Code. Each tenant-authorized shell runs in a disposable offline Unkernel guest. File changes and the tool result publish together. The guide includes a local end-to-end demo with an optional live Claude Code run. Named agents can also read GitHub files and checks, commit changes to a run branch, and open or recover a pull request through the optional [native GitHub tools](crates/worker/README.md#native-github-tools). Those tools require no shell or VM.
-
-## Run a service
-
-For a trusted personal installation, use the [Railway launcher](ops/railway/README.md) or [run the same image on one Linux host](ops/single-host.md).
-
-- **Ingress.** The [HTTP server](crates/server/README.md) authenticates each caller, routes commands to tenant-scoped objects, and exposes inspection, cursor-based history and receipt lookup. A separate operator credential can reconcile uncertain work.
-- **Execution.** The [companion worker](crates/worker/README.md) discovers pending agents from published wake hints. The [agent contract](crates/agent/README.md) describes cancellation, host file tools and the durable tool-call ledger. To add an object type, implement the Rust handler trait and register it with the runtime. The [embedding guide](crates/runtime/README.md) includes the transaction contract, limits, and alarm example.
-- **Storage.** Use the local SQLite authority for a single-machine deployment. The [regional backend](crates/regional-store/README.md) publishes checksummed object snapshots through conditional writes in S3-compatible storage. A client receives success only after publication. [Local backup and restore](ops/README.md) · [Regional backup and restore](ops/regional-backup/README.md)
-- **Verification.** [Native project verification](docs/project-verification.md) pins a workspace revision and runs checks in an isolated fork using the configured offline guest profile.
-
-The [architecture decision](docs/architecture.md) explains ownership and acknowledgment. The [research notes](docs/research.md) compare Cloudflare, celld, Rivet, and Restate. The [SQLite and PostgreSQL benchmark](qualification/storage/README.md) records the tradeoff on one host. The [qualification harness](qualification/README.md), [upgrade drill](ops/upgrade/README.md) and [beta gates](docs/beta.md) describe what is tested, under which workload, and which guarantees require deployment evidence.
+[MIT License](LICENSE). Read the [third-party terms](THIRD_PARTY.md) before distributing guest binaries or images.

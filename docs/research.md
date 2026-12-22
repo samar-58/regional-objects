@@ -8,9 +8,7 @@
 
 **Rivet spans both actors and agent infrastructure.** It already offers self-hostable actors, persistence and untrusted execution. An actor can be the center of a product without requiring every operation to live in a VM. Test the full developer journey against Rivet, especially identifying and resolving a tool call with an unknown outcome. [Rivet](https://rivet.dev/)
 
-**Restate overlaps on the execution contract.** Its Virtual Objects expose single-writer state per key and durable execution. Include it in agent recovery trials. Ask a design partner to deploy an approval object and a tool-using agent on each system, interrupt both, and recover with only the documented operator interface. [Restate service types](https://docs.restate.dev/foundations/services)
-
-**Unkernel is a likely match for the spoken product name.** The previous project explicitly uses it. Its Linux-to-WebAssembly work answers how a shell can run in a constrained environment. This beta can test the more basic economic premise before choosing a guest technology. The identification is tentative. [Unkernel](https://github.com/pithings/unkernel)
+**Restate overlaps on the execution contract.** Its Virtual Objects expose single-writer state per key and durable execution. Include it in agent recovery trials. Deploy an approval object and a tool-using agent on each system, interrupt both, and recover them with only the documented operator interface. [Restate service types](https://docs.restate.dev/foundations/services)
 
 **Persistence and command deduplication are separate capabilities.** A persistent filesystem alone cannot establish whether resubmitting a command after a lost response is safe. [Offline recovery](durable-agent-computer.md) relies on isolated execution and fenced publication.
 

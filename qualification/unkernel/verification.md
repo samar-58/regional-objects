@@ -41,10 +41,10 @@ The build copied one HTML file into `dist`. The browser ran against a separate f
 
 Each timing covers one cold worker from startup through observed completion and shutdown. These are local measurements for a small static page with CPU rendering and WebGL disabled. Run the [qualification commands](../../docs/project-verification.md#experimental-static-previews) on the target deployment before enabling the browser verifier.
 
-## Ferry integration · 14 December 2026
+## Client integration · 14 December 2026
 
-Ferry `5362baa` exercised Regional Objects `90ebd00` locally with the SQLite owner and separate build and Chromium pools. The client checked capabilities at the pinned revision, rejected a changed Bun lockfile, and verified PNG dimensions and SHA-256 at all three widths. A mobile layout failure produced overflow, clipped text and a console error. Ferry restarted after admitting the repaired preview, recovered the same run, and retained both sets of images and the original build artifact. An edit invalidated the pass.
+A separate client application exercised Regional Objects `90ebd00` locally with the SQLite owner and separate build and Chromium pools. The client checked capabilities at the pinned revision, rejected a changed Bun lockfile, and verified PNG dimensions and SHA-256 at all three widths. A mobile layout failure produced overflow, clipped text and a console error. The client restarted after admitting the repaired preview, recovered the same run, and retained both sets of images and the original build artifact. An edit invalidated the pass.
 
-In a separate test the Codex CLI used a scripted model endpoint. The model received the 375 px diagnostic through `check_project`, requested an edit, and Ferry built and captured the edited revision automatically. Both checks ran in isolated forks and only the requested edit changed the project.
+In a separate test the Codex CLI used a scripted model endpoint. The model received the 375 px diagnostic through `check_project`, requested an edit, and the client built and captured the edited revision automatically. Both checks ran in isolated forks and only the requested edit changed the project.
 
-For the next runtime qualification, exercise a frontend with scoped packages, multiple versions and native build dependencies. Ferry still needs a way to distinguish an offline worker from a busy queue when `worker_available` is null. The current 20-second build budget and 4 KiB of logs also limit larger projects. The client reports missing capabilities and has no alternative executor.
+For the next runtime qualification, exercise a frontend with scoped packages, multiple versions and native build dependencies. Clients still need a way to distinguish an offline worker from a busy queue when `worker_available` is null. The current 20-second build budget and 4 KiB of logs also limit larger projects. The client reports missing capabilities and has no alternative executor.
