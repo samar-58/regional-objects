@@ -24,6 +24,8 @@ RUN cargo build --locked --release --no-default-features -p regional-server -p r
     cp target/release/regional-server target/release/regional-worker /out/
 
 FROM python:3.13-slim-bookworm
+COPY LICENSE THIRD_PARTY.md /usr/share/doc/regional-objects/
+COPY --from=sdk /sdk/node_modules/unkernel/LICENSE /sdk/node_modules/unkernel/LICENSE-MIT /sdk/node_modules/unkernel/THIRD-PARTY.md /usr/share/doc/regional-objects/unkernel/
 # The guest embeds its trusted V8 startup snapshot and needs no Cargo source tree.
 COPY --from=build /out/ /usr/local/bin/
 # Exercise the final filesystem without relying on a builder's Cargo cache.

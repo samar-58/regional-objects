@@ -1,4 +1,4 @@
-{"mode": "payload", "payload": 4096, "lanes": 4, "target": 100000, "binary": "/Users/samarsayed/Desktop/projects/regional-objects/target/release/density-drill", "wall": 1200.0, "event": "start", "t": 0.01, "wall_clock": "2026-12-02T02:04:26+0530"}
+{"mode": "payload", "payload": 4096, "lanes": 4, "target": 100000, "binary": "target/release/density-drill", "wall": 1200.0, "event": "start", "t": 0.01, "wall_clock": "2026-12-02T02:04:26+0530"}
 {"projected_bytes": 13036925000, "projected_seconds": 83, "event": "pilot projected bytes/seconds", "t": 0.107, "wall_clock": "2026-12-02T02:04:26+0530"}
 {"goal": 100000, "per_head": 77086, "event": "goal", "t": 0.107, "wall_clock": "2026-12-02T02:04:26+0530"}
 {"event": "progress", "count": 128, "seconds": 0.11, "bytes": 16687264, "cached": 128, "rss_kib": 7968, "free": 36209823744, "t": 0.109, "wall_clock": "2026-12-02T02:04:26+0530"}

@@ -1,6 +1,7 @@
 {
   "name": "@regional-objects/sdk",
   "version": "0.1.0",
+  "license": "MIT",
   "private": true,
   "description": "Effect and Promise clients for the Regional Objects owner HTTP API",
   "type": "module",

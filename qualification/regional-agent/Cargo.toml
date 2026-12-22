@@ -2,6 +2,7 @@
 name = "regional-agent-bench"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 publish = false
 description = "Representative regional agent benchmark: real RegionalStore, runtime and agent driver over an instrumented object store."
 
@@ -13,12 +14,11 @@ description = "Representative regional agent benchmark: real RegionalStore, runt
 regional-runtime = { path = "../../crates/runtime", default-features = false, features = ["agent", "regional-store"] }
 regional-store = { path = "../../crates/regional-store" }
 agent-driver = { path = "../../crates/driver" }
-object_store = { version = "0.12", default-features = false }
+object_store = { version = "0.14.2", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 async-trait = "0.1"
-bytes = "1"
 futures = "0.3"
-serde_json = "1"
+serde_json = "1.0.157"
 sha2 = "0.10"
 
 [profile.release]

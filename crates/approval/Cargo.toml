@@ -2,6 +2,7 @@
 name = "regional-approval"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 publish = false
 description = "Optional approval object with durable expiry."
 
@@ -9,4 +10,4 @@ description = "Optional approval object with durable expiry."
 regional-handler = { path = "../handler" }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"

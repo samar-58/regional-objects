@@ -2,6 +2,7 @@
 name = "scheduled-job"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 publish = false
 description = "Standalone partner object example: a durable scheduled job served through regional-server."
 
@@ -10,7 +11,7 @@ regional-runtime = { path = "../../crates/runtime", features = ["agent", "approv
 regional-server = { path = "../../crates/server", default-features = false }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 
 [dev-dependencies]
 regional-replica = { path = "../../crates/replica" }

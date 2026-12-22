@@ -2,6 +2,7 @@
 name = "regional-runtime"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 publish = false
 description = "Beta durable object engine: object-local SQLite turns published through a fenced regional authority."
 
@@ -25,10 +26,10 @@ regional-log = { path = "../log", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
 ring = "0.17"
 rusqlite = { version = "0.43", features = ["bundled", "serialize"] }
-serde_json = "1"
+serde_json = "1.0.157"
 
 [dev-dependencies]
 regional-approval = { path = "../approval" }
 tempfile = "3"
-object_store = { version = "0.12", default-features = false }
+object_store = { version = "0.14.2", default-features = false }
 regional-store = { path = "../regional-store" }

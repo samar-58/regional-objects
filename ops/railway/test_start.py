@@ -151,6 +151,10 @@ class ContextTest(unittest.TestCase):
             self.assertEqual(context.stat().st_mode & 0o077, 0)
             self.assertEqual((context / "Dockerfile").read_bytes(),
                              (context / "ops/railway/Dockerfile").read_bytes())
+            if "COPY LICENSE " in (context / "Dockerfile").read_text():
+                for notice in ["LICENSE", "THIRD_PARTY.md"]:
+                    committed = subprocess.check_output(["git", "show", f"HEAD:{notice}"], cwd=repo)
+                    self.assertEqual((context / notice).read_bytes(), committed)
             for source in ["build.rs", "src/startup.rs", "src/web.js"]:
                 self.assertTrue((context / "guests/embedded" / source).is_file())
             for script in ["workspace_snapshot", "workspace_inventory", "workspace_restore", "local_snapshot"]:

@@ -2,6 +2,7 @@
 name = "regional-server"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 
 [features]
 log = ["regional-runtime/replicated-log", "dep:regional-replica", "dep:url"]
@@ -19,7 +20,7 @@ axum = "0.8"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 subtle = "2"
 regional-runtime = { path = "../runtime", features = ["agent", "approval"] }
 regional-store = { path = "../regional-store", optional = true, features = ["s3"] }

@@ -4,27 +4,31 @@ Regional Objects runs named, durable Rust objects. Each object owns a SQLite dat
 
 Read the [illustrated architecture guide](docs/field-guide.html) for the project’s goals, request flows, recovery model, and a map of the codebase.
 
-## Run offline work from an application
-
-The [platform guide](docs/platform.md) explains how the storage authority, workers and verification adapters fit together. Use the [jobs API](docs/jobs.md) or [TypeScript SDK](sdk/typescript/README.md) to run a command in a private fork, cancel it, reconnect by ID and download the exact output. The [end-to-end drill](qualification/unkernel/jobs.md) runs entirely on loopback.
-
-Operators can [prepare reviewed dependency layers](docs/package-broker.md), [limit guest reservations](docs/worker-budget.md), [monitor worker availability](crates/worker/README.md#worker-health) and [rehearse incremental backup and recovery](docs/portable-storage.md).
+Regional Objects is available under the [MIT License](LICENSE). See [third-party terms](THIRD_PARTY.md) before distributing guest binaries or images. [Contributing](CONTRIBUTING.md) · [Report a security issue privately](SECURITY.md)
 
 ## Try it locally
 
-Install stable Rust and Python 3. Run the scripted demo from the repository root:
+On macOS or Linux, install stable Rust with Cargo, the usual native build tools and Python 3. The first build may download dependencies. The demo needs no cloud account, model key or guest image. Run it from the repository root.
 
 ```sh
 python3 ops/demo/smoke.py
 ```
 
-The demo builds the HTTP server and companion worker, submits an approval, runs an agent that writes and reads a file, kills both processes, and checks the original receipts after restart. It uses loopback, temporary storage and generated tenant credentials. The scripted model requires no account.
+The demo builds the HTTP server and worker, submits an approval and runs a scripted agent that writes and reads a file. It kills both processes, checks the original receipts after restart and restores a backup. Everything runs on loopback with temporary storage and generated tenant credentials. Expect five `PASS` lines ending with `PASS receipts and state from the restored online backup`.
+
+To build your own object, start with the [scheduled job example](examples/scheduled-job/README.md). It registers a Rust handler, schedules a durable alarm and exposes the result over HTTP. To run the full Rust test suite, use the following command.
 
 ```sh
 cargo test --workspace --all-features --locked
 ```
 
 See the [worker recovery drill](ops/demo/README.md#offline-guest-recovery) to kill the worker and owner during a command and verify recovery on SQLite or the replicated log.
+
+## Run offline work from an application
+
+The [platform guide](docs/platform.md) explains how the storage authority, workers and verification adapters fit together. Use the [jobs API](docs/jobs.md) or [TypeScript SDK](sdk/typescript/README.md) to run a command in a private fork, cancel it, reconnect by ID and download the exact output. The [end-to-end drill](qualification/unkernel/jobs.md) runs entirely on loopback.
+
+Operators can [prepare reviewed dependency layers](docs/package-broker.md), [limit guest reservations](docs/worker-budget.md), [monitor worker availability](crates/worker/README.md#worker-health) and [rehearse incremental backup and recovery](docs/portable-storage.md).
 
 ## Connect an external agent
 

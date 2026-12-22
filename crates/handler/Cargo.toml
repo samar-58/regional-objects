@@ -2,9 +2,10 @@
 name = "regional-handler"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 publish = false
 description = "Trusted object handler interface and transactional alarms."
 
 [dependencies]
 rusqlite = { version = "0.43", features = ["bundled"] }
-serde_json = "1"
+serde_json = "1.0.157"

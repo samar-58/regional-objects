@@ -2,11 +2,12 @@
 name = "regional-verification"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 publish = false
 
 [dependencies]
 regional-profiles = { path = "../profiles" }
-serde_json = "1"
+serde_json = "1.0.157"
 regional-workspace = { path = "../workspace" }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"

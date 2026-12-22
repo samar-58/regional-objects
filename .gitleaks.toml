@@ -1,0 +1,17 @@
+title = "Regional Objects"
+
+[extend]
+useDefault = true
+
+# Match only the two literal test values, including their historical revisions.
+[[allowlists]]
+description = "Object name used by the hot-key benchmark"
+condition = "AND"
+paths = ['''(^|/)crates/runtime/tests/local_stage\.rs$''']
+regexes = ['''^approval/bench/hot$''']
+
+[[allowlists]]
+description = "Synthetic value used to assert stderr redaction"
+condition = "AND"
+paths = ['''(^|/)crates/worker/tests/process\.rs$''']
+regexes = ['''^sk-fixture-never-logged-7f3a$''']

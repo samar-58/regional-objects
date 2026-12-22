@@ -4,3 +4,21 @@ __pycache__/
 /crates/*/Cargo.lock
 
 /.brand-preview/
+
+# Local deployment credentials and persistent service data
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.erofs
+*.img
+/.railway/
