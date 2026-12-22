@@ -737,6 +737,20 @@ mod tests {
         }
     }
 
+    /// A worker sends its reply before it parks. Wait until only `busy` workers
+    /// are off the idle list, so the next call reuses one instead of spawning.
+    fn wait_until_parked(d: &Dispatcher, busy: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let stats = d.stats();
+            if stats.live_workers - stats.idle_workers == busy {
+                return;
+            }
+            assert!(Instant::now() < deadline, "workers never parked: {stats:?}");
+            thread::yield_now();
+        }
+    }
+
     #[test]
     fn reuses_workers_across_many_calls() {
         let d = Dispatcher::with_limits(8, 32);
@@ -752,6 +766,7 @@ mod tests {
             );
             assert_eq!(replies.len(), 3);
             assert!(replies.iter().all(|(_, res)| res.is_ok()));
+            wait_until_parked(&d, 0);
         }
         let stats = d.stats();
         assert!(
@@ -799,6 +814,8 @@ mod tests {
             let (got, res) = hrx.recv_timeout(Duration::from_secs(1)).unwrap();
             assert_eq!(got, i);
             assert!(res.is_ok());
+            // The four hung calls keep their workers.
+            wait_until_parked(&d, 4);
         }
         let stats = d.stats();
         assert!(
