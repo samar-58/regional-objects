@@ -94,7 +94,7 @@ Allow about two minutes per backend, including two real 35-second expiries. The 
 - Two single-slot runs inject one new name before each discovery pass. Both across tenants and within one tenant the waiting `zzz` should run immediately after `m00`, ahead of `m01` through `m09`.
 - To exercise two profiles with the same tenant grant, also pass `--toolchains "$work"` with the prepared `python/` and `bun/` directories. The tenant's Python worker must leave an exact Bun route untouched until the Bun worker starts. Each project must publish its own runtime version.
 
-See [results and preparation commands](../../qualification/unkernel/worker-selection.md) and the [routing guide](../../crates/worker/README.md#shared-queue-routing). Commit `e1eff31` preserves the seven pre-fix cases, including the delayed cancellation of a later call.
+See [results and preparation commands](../../qualification/unkernel/worker-selection.md) and the [routing guide](../../crates/worker/README.md#shared-queue-routing). The results include the seven cases that failed before the fix.
 
 ## Recover a shared workspace on another host
 

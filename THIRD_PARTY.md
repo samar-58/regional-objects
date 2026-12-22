@@ -23,7 +23,3 @@ The embedded host includes Unkernel's [SDK core](guests/embedded/src/startup.rs)
 3. Review the terms that apply to the combined executable and any added assets. A source-only release can leave reviewed third-party downloads to the builder. Keep locally built guest binaries and images private until the distribution package and corresponding source are ready.
 
 The optional Claude Code CLI qualification obtains the proprietary CLI separately. Exclude it and its credentials from published artifacts. [CLI qualification](qualification/guest-cli/README.md)
-
-## Earlier revisions
-
-The former dashboard included JetBrains Mono and Manrope under the SIL Open Font License 1.1. Commit `1c214e2` added both fonts with their copyright and license texts in `crates/server/src/dashboard/`. Commit `d223235` removed them together. Keep those notices with copies made from the older revisions.

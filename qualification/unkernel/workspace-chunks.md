@@ -66,7 +66,7 @@ The full workspace suite passed 412 Rust tests with nine ignored. Formatting, Cl
 
 Use the [offline Node prerequisites](durable-node.md#reproduce) and Rust 1.100.0. The [pinned manifest](../../profiles/node/toolchain.json) fixes the Linux arm64 Node v25.9.0 profile, Debian, SDK, kernel and dependency integrity. The toolchain supplies the shell and `dd`. The command itself runs no Node tests. The guest uses 192 MiB of Linux RAM, tiered Wasm, arm64 JIT, the macOS sandbox and a sampled 768 MiB process guard. The fixture excludes the same oversized SDK Wasm file as the Node drill.
 
-Run from the repository root. The preparation step can use `--offline` with a populated download cache. For a fresh baseline, run the build and SQLite measurement at `33c25b7` without `--baseline`. With the updated worker the optional comparison flag checks the same number of edits against a supplied report.
+Run from the repository root. The preparation step can use `--offline` with a populated download cache. The recorded baseline used `33c25b7`, from before the public release. The optional comparison flag checks the same number of edits against a supplied report.
 
 ```sh
 export RUSTUP_TOOLCHAIN=1.100.0
