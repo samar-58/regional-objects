@@ -2,6 +2,7 @@
 name = "regional-replica"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 publish = false
 description = "Durable SQLite-backed replica with group commit, HTTP server, and blocking HTTP client for regional-log."
 

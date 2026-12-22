@@ -2,12 +2,12 @@
 16:49  up 16 days, 19 mins, 1 user, load averages: 6.18 10.17 20.00
 /dev/disk3s5   228Gi   190Gi    14Gi    94%    3.1M  149M    2%   /System/Volumes/Data
 === hot_object v2 (log) ===
-   Compiling regional-log v0.1.0 (/Users/samarsayed/Desktop/projects/regional-objects/crates/log)
+   Compiling regional-log v0.1.0 (crates/log)
    Compiling reqwest v0.12.28
-   Compiling regional-agent v0.1.0 (/Users/samarsayed/Desktop/projects/regional-objects/crates/agent)
-   Compiling regional-runtime v0.1.0 (/Users/samarsayed/Desktop/projects/regional-objects/crates/runtime)
-   Compiling regional-replica v0.1.0 (/Users/samarsayed/Desktop/projects/regional-objects/crates/replica)
-   Compiling regional-server v0.1.0 (/Users/samarsayed/Desktop/projects/regional-objects/crates/server)
+   Compiling regional-agent v0.1.0 (crates/agent)
+   Compiling regional-runtime v0.1.0 (crates/runtime)
+   Compiling regional-replica v0.1.0 (crates/replica)
+   Compiling regional-server v0.1.0 (crates/server)
     Finished `release` profile [optimized] target(s) in 13.26s
      Running `target/release/examples/hot_object`
 backend=log keys=1 callers=32 seconds=10.0 turns=19064 failed=0 throughput=1904/s per_key=1904/s p50=12.11ms p95=24.29ms p99=64.19ms max=820.53ms groups=1187 turns_per_group=16.1

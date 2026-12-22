@@ -1,6 +1,6 @@
 //! Conditional regional authority. See README.md for retry and capacity semantics.
 use futures::{StreamExt, TryStreamExt};
-use object_store::{path::Path, ObjectStore, PutMode, UpdateVersion};
+use object_store::{path::Path, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion};
 use ring::digest::{digest as sha256, SHA256};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -146,8 +146,9 @@ impl RegionalStore {
     pub async fn qualify_provider(&self) -> Result<()> {
         let path = self
             .prefix
-            .child("cas-probes-v1")
-            .child(format!("{:032x}", rand::random::<u128>()));
+            .clone()
+            .join("cas-probes-v1")
+            .join(format!("{:032x}", rand::random::<u128>()));
         self.store
             .put_opts(&path, "first".into(), PutMode::Create.into())
             .await?;
@@ -197,23 +198,23 @@ impl RegionalStore {
         Ok(u16::from_be_bytes([h[0], h[1]]) >> 4)
     }
     fn shard_path(&self, id: u16) -> Path {
-        self.prefix.child(FORMAT).child(format!("{id:03x}"))
+        self.prefix.clone().join(FORMAT).join(format!("{id:03x}"))
     }
     fn blob_path(&self, hash: &str) -> Path {
-        self.prefix.child("snapshots-v1").child(hash)
+        self.prefix.clone().join("snapshots-v1").join(hash)
     }
 
     async fn check_format(&self, initialize: bool) -> Result<()> {
         if self.ready.load(Ordering::Acquire) {
             return Ok(());
         }
-        let legacy = self.prefix.child("heads-v1");
+        let legacy = self.prefix.clone().join("heads-v1");
         if self.store.list(Some(&legacy)).try_next().await?.is_some() {
             return Err(Error::Invalid(
                 "legacy v1 authority requires offline migration",
             ));
         }
-        let marker = self.prefix.child("authority-format");
+        let marker = self.prefix.clone().join("authority-format");
         let mut observed = self.read(&marker, 128).await?;
         if observed.is_none() {
             if !initialize {
@@ -446,7 +447,7 @@ impl RegionalStore {
     pub async fn due_keys(&self, now: i64) -> Result<Vec<String>> {
         let mut due = Vec::new();
         self.check_format(false).await?;
-        let prefix = self.prefix.child(FORMAT);
+        let prefix = self.prefix.clone().join(FORMAT);
         let mut shards = self
             .store
             .list(Some(&prefix))

@@ -1,4 +1,4 @@
-use object_store::{memory::InMemory, path::Path, ObjectStore};
+use object_store::{memory::InMemory, path::Path, ObjectStore, ObjectStoreExt};
 use regional_store::{RegionalStore, SNAPSHOT_LIMIT};
 use std::sync::Arc;
 

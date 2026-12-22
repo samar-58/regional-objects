@@ -17,6 +17,7 @@ use crate::handler::{unknown_type, Handler, Registry};
 use crate::hint;
 use crate::key::{event_id_ok, validate_event_id, ObjectKey};
 use crate::store::{self, Staged, Stored, Turn};
+use crate::warm::{Resident, Warm};
 
 use self::read_cache::{CachedRead, ReadCache};
 
@@ -47,6 +48,10 @@ pub struct Limits {
     pub max_publish_attempts: usize,
     /// Warm local object copies kept per worker.
     pub max_cached_objects: usize,
+    /// Database image bytes those copies may hold in memory. Least recently
+    /// used idle copies are dropped past this and reload on their next use.
+    /// Copies in use are never dropped, so concurrent turns can exceed it.
+    pub max_cached_bytes: usize,
     /// Cap on `events` page size.
     pub max_events_page: usize,
 }
@@ -65,6 +70,7 @@ impl Default for Limits {
             max_alarms_per_key_per_tick: 16,
             max_publish_attempts: 6,
             max_cached_objects: 1024,
+            max_cached_bytes: 128 * 1024 * 1024,
             max_events_page: 100,
         }
     }
@@ -106,9 +112,10 @@ struct SlotState {
     due: Option<i64>,
     /// Warm in-memory database at `rev` for snapshots up to `ReadCopy::MEMORY_LIMIT`.
     /// Keeps SQLite pages and `prepare_cached` statements in RAM without disk I/O.
-    conn: Option<Connection>,
+    conn: Option<Warm>,
     /// True when the local copy is stored on disk at `slot.path` (fallback for
     /// snapshots larger than `ReadCopy::MEMORY_LIMIT` or corrupt/empty payloads).
+    /// `conn` takes precedence when both exist.
     has_file: bool,
     /// Derived only from the verified image at `rev`.
     reads: ReadCache,
@@ -154,6 +161,8 @@ pub(crate) struct Worker {
     dir: PathBuf,
     owns_dir: bool,
     slots: Mutex<HashMap<String, Arc<Slot>>>,
+    /// Image bytes held by warm in-memory copies, on either turn path.
+    pub(crate) resident: Resident,
     inflight: AtomicUsize,
     pub(crate) commit_metrics: CommitMetrics,
     scratch: AtomicU64,
@@ -294,6 +303,7 @@ impl Worker {
             _owner: owner,
             owns_dir,
             slots: Mutex::new(HashMap::new()),
+            resident: Resident::default(),
             inflight: AtomicUsize::new(0),
             commit_metrics: CommitMetrics::default(),
             scratch: AtomicU64::new(0),
@@ -377,6 +387,54 @@ impl Worker {
         drop(evicted); // file deletion outside the map lock
         result
     }
+
+    /// Drop the least recently used idle in-memory copies until they fit
+    /// `max_cached_bytes`, with headroom so the O(N) scan is amortized over
+    /// many turns. Slots keep their epoch, so the next turn reloads the head
+    /// without taking ownership again.
+    fn trim(&self, limits: &Limits) {
+        let max = limits.max_cached_bytes;
+        if self.resident.bytes() <= max {
+            return;
+        }
+        let target = max - max / 8;
+        #[cfg(feature = "replicated-log")]
+        if let Some(hot) = &self.hot {
+            hot.trim(&self.resident, target);
+            return;
+        }
+        let mut dropped = Vec::new();
+        {
+            let slots = lock(&self.slots);
+            let mut idle: Vec<&Arc<Slot>> = slots
+                .values()
+                .filter(|s| Arc::strong_count(s) == 1)
+                .collect();
+            idle.sort_unstable_by_key(|s| s.used.load(Ordering::Relaxed));
+            let mut left = self.resident.bytes();
+            for slot in idle {
+                if left <= target {
+                    break;
+                }
+                if let Ok(mut state) = slot.state.try_lock() {
+                    if let Some(warm) = state.conn.take() {
+                        left = left.saturating_sub(warm.bytes());
+                        dropped.push(warm);
+                    }
+                }
+            }
+        }
+        drop(dropped); // close databases outside the map lock
+    }
+}
+
+/// Trims the cache when a call ends. Declare it first, so it runs after the
+/// call has released its own slot.
+struct TrimOnExit<'a>(&'a Worker, &'a Limits);
+impl Drop for TrimOnExit<'_> {
+    fn drop(&mut self) {
+        self.0.trim(self.1);
+    }
 }
 
 /// Process-shared workers by canonical authority path. Weak, so a worker (its
@@ -402,7 +460,12 @@ fn file_identity(_path: &Path) -> Option<(u64, u64)> {
 
 /// Replace the local copy with `head` and record its revision, which is
 /// returned. The copy is untrusted (`rev = None`) until restore completes.
-fn restore_head(st: &mut SlotState, path: &Path, head: Option<Head>) -> Result<i64> {
+fn restore_head(
+    st: &mut SlotState,
+    path: &Path,
+    head: Option<Head>,
+    resident: &Resident,
+) -> Result<i64> {
     st.invalidate();
     match head {
         None => {
@@ -410,7 +473,7 @@ fn restore_head(st: &mut SlotState, path: &Path, head: Option<Head>) -> Result<i
                 store::remove(path);
                 st.has_file = false;
             }
-            st.conn = Some(store::open_local_memory()?);
+            st.conn = Some(resident.hold(store::open_local_memory()?, 0));
             st.due = None;
             st.rev = Some(0);
             Ok(0)
@@ -421,7 +484,8 @@ fn restore_head(st: &mut SlotState, path: &Path, head: Option<Head>) -> Result<i
                     store::remove(path);
                     st.has_file = false;
                 }
-                st.conn = Some(store::open_local_memory_from(&bytes)?);
+                let conn = store::open_local_memory_from(&bytes)?;
+                st.conn = Some(resident.hold(conn, bytes.len()));
             } else {
                 store::restore(path, Some(&bytes))?;
                 st.has_file = true;
@@ -613,6 +677,12 @@ impl Runtime {
     /// Commit-path totals shared by handles on this worker.
     pub fn commit_metrics(&self) -> CommitMetricsSnapshot {
         self.worker.commit_metrics.snapshot()
+    }
+
+    /// Database image bytes this worker's warm copies hold in memory now
+    /// (see [`Limits::max_cached_bytes`]).
+    pub fn cached_bytes(&self) -> usize {
+        self.worker.resident.bytes()
     }
 
     pub fn limits(&self) -> &Limits {
@@ -898,6 +968,7 @@ impl Runtime {
         query: Option<&dyn CachedRead<T>>,
         f: impl FnOnce(&Transaction<'_>, i64, Option<i64>) -> Result<T>,
     ) -> Result<Option<T>> {
+        let _trim = TrimOnExit(&self.worker, &self.limits);
         #[cfg(feature = "replicated-log")]
         if let Some(hot) = &self.worker.hot {
             return self.hot_read(hot, k, query, f);
@@ -934,12 +1005,17 @@ impl Runtime {
                             }
                         }
                         HeadCheck::Changed(None) => {
-                            restore_head(&mut state, &slot.path, None)?;
+                            restore_head(&mut state, &slot.path, None, &self.worker.resident)?;
                             return Ok(None);
                         }
                         HeadCheck::Changed(Some(head)) => {
                             let copy = ReadCopy::from_bytes(&self.worker, &head.1)?;
-                            let rev = restore_head(&mut state, &slot.path, Some(head))?;
+                            let rev = restore_head(
+                                &mut state,
+                                &slot.path,
+                                Some(head),
+                                &self.worker.resident,
+                            )?;
                             verified = Some((copy, rev, state.due));
                         }
                     }
@@ -962,7 +1038,12 @@ impl Runtime {
                                 && (!state.has_file || !slot.path.exists())
                                 && state.rev == Some(rev))
                         {
-                            restore_head(&mut state, &slot.path, Some((rev, bytes, due)))?;
+                            restore_head(
+                                &mut state,
+                                &slot.path,
+                                Some((rev, bytes, due)),
+                                &self.worker.resident,
+                            )?;
                         }
                     }
                 }
@@ -994,6 +1075,7 @@ impl Runtime {
         event_id: &str,
         stage: &mut dyn FnMut(&mut rusqlite::Connection, &Turn<'_>) -> Result<Staged>,
     ) -> Result<TurnOut> {
+        let _trim = TrimOnExit(&self.worker, &self.limits);
         #[cfg(feature = "replicated-log")]
         if let Some(hot) = &self.worker.hot {
             return self.hot_turn(hot, k, handler, event_id, stage);
@@ -1044,7 +1126,7 @@ impl Runtime {
                     None => self.call(|b| b.load(key))?,
                 };
                 let bytes = head.as_ref().map_or(0, |(_, bytes, _)| bytes.len());
-                let rev = restore_head(&mut st, &path, head)?;
+                let rev = restore_head(&mut st, &path, head, &self.worker.resident)?;
                 if bytes > 0 {
                     metrics
                         .restored_bytes
@@ -1078,7 +1160,7 @@ impl Runtime {
                 Ok(Staged::Idle) if unverified => match self.call(|b| b.load_changed(key, prev))? {
                     HeadCheck::Unchanged => return Ok(TurnOut::Idle),
                     HeadCheck::Changed(head) => {
-                        restore_head(&mut st, &path, head)?;
+                        restore_head(&mut st, &path, head, &self.worker.resident)?;
                         continue;
                     }
                 },
@@ -1134,16 +1216,19 @@ impl Runtime {
             let published = metrics.time(Stage::Publish, || {
                 self.publish(key, epoch, prev, &bytes, due, &op)
             });
-            let spill_to_file = matches!(published, Published::Clean | Published::AfterUncertainty)
+            // The turn is already published here, so failing to move the copy
+            // to disk must not fail the call. Keep the copy in memory; a
+            // later turn tries again.
+            let spilled = matches!(published, Published::Clean | Published::AfterUncertainty)
                 && byte_len > ReadCopy::MEMORY_LIMIT
-                && matches!(bytes, SnapshotBytes::Serialized(_));
-            if spill_to_file {
-                store::restore(&path, Some(&bytes))?;
-            }
+                && matches!(bytes, SnapshotBytes::Serialized(_))
+                && store::restore(&path, Some(&bytes)).is_ok();
             drop(bytes);
-            if spill_to_file {
+            if spilled {
                 st.conn = None;
                 st.has_file = true;
+            } else if let Some(warm) = st.conn.as_mut() {
+                warm.resize(byte_len);
             }
             match published {
                 Published::Clean => {

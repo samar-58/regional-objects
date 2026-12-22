@@ -168,6 +168,24 @@ fn alarms_wake_from_replica_hints_after_restart() {
     assert_eq!(rt.tick(50).unwrap(), 0);
 }
 
+/// Pending objects sort before every idle alarm. More of them than one scan
+/// page must neither hide a due alarm nor drop out of the ready list.
+#[test]
+fn a_large_backlog_cannot_hide_a_due_alarm() {
+    const BACKLOG: usize = 4200;
+    let dir = tempdir().unwrap();
+    let rt = log_worker(&dir.path().join("epochs.sqlite"));
+    for i in 0..BACKLOG {
+        rt.send(&format!("counter/acme/p{i}"), "e", json!({"pending": true}))
+            .unwrap();
+    }
+    rt.send(KEY, "e", json!({"alarm": 10})).unwrap();
+    assert_eq!(rt.ready("counter").unwrap().len(), BACKLOG);
+    assert_eq!(rt.tick(9).unwrap(), 0);
+    assert_eq!(rt.tick(10).unwrap(), 1);
+    assert_eq!(rt.inspect(KEY).unwrap().unwrap()["n"], 100);
+}
+
 #[test]
 fn lagging_replica_cannot_hide_a_due_alarm() {
     let c = Cluster::new();

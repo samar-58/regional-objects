@@ -1,6 +1,7 @@
 {
   "name": "regional-guest-shell",
   "version": "0.1.0",
+  "license": "MIT",
   "private": true,
   "description": "Opt-in offline Unkernel guest shell runner: one disposable Node process per invocation.",
   "type": "module",

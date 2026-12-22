@@ -15,12 +15,17 @@ else
 fi
 trap 'rm -rf -- "$context"' EXIT
 cd "$repo"
-git archive HEAD -- Cargo.toml Cargo.lock src crates examples profiles \
+revision=$(git rev-parse HEAD)
+git archive "$revision" -- Cargo.toml Cargo.lock src crates examples profiles \
   guest-shell/package.json guest-shell/package-lock.json guest-shell/src \
   guests/embedded/Cargo.toml guests/embedded/Cargo.lock guests/embedded/build.rs \
   guests/embedded/src ops/railway/Dockerfile ops/railway/start.py ops/railway/stage.py \
   ops/local_snapshot.py ops/workspace_inventory.py ops/workspace_snapshot.py ops/workspace_restore.py \
   | tar -xf - -C "$context"
+# Keep notices in sync with the committed Dockerfile, including on older revisions.
+git ls-tree --name-only "$revision" -- LICENSE THIRD_PARTY.md | while read -r notice; do
+  git cat-file blob "$revision:$notice" > "$context/$notice"
+done
 python3 -I "$context/ops/railway/stage.py"
 cp "$context/ops/railway/Dockerfile" "$context/Dockerfile"
 if [[ $# != 0 ]]; then
@@ -29,4 +34,4 @@ if [[ $# != 0 ]]; then
   exit 0
 fi
 bunx @railway/cli@5.81.1 up "$context" --path-as-root -s runtime -e production \
-  --detach --message "Personal runtime $(git rev-parse --short HEAD)"
+  --detach --message "Personal runtime $(git rev-parse --short "$revision")"

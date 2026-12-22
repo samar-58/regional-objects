@@ -699,6 +699,62 @@ fn object_cache_eviction_is_bounded_and_keeps_state() {
     }
 }
 
+/// The count limit alone would let these hold about 12 MiB.
+#[test]
+fn warm_copies_stay_within_the_byte_budget() {
+    const BUDGET: usize = 2 * 1024 * 1024;
+    let dir = tempdir().unwrap();
+    let mut cfg = config();
+    cfg.limits.max_cached_bytes = BUDGET;
+    let rt = worker_with(&dir.path().join("a.sqlite"), cfg).unwrap();
+    let key = |i| format!("counter/t/k{i}");
+    for i in 0..40 {
+        rt.send(&key(i), "e1", json!({"add": 1, "blob": 300_000}))
+            .unwrap();
+        assert!(rt.cached_bytes() <= BUDGET, "{} bytes", rt.cached_bytes());
+    }
+    assert!(rt.cached_bytes() > 300_000, "recent copies stay warm");
+    // Dropped copies reload with their state, by read and by turn.
+    for i in 0..40 {
+        assert_eq!(rt.inspect(&key(i)).unwrap().unwrap()["n"], 1);
+        let r = rt.send(&key(i), "e2", json!({"add": 1})).unwrap();
+        assert_eq!((&r["revision"], &r["reply"]["n"]), (&json!(2), &json!(2)));
+        assert!(rt.cached_bytes() <= BUDGET, "{} bytes", rt.cached_bytes());
+    }
+}
+
+#[test]
+fn concurrent_turns_survive_a_tiny_byte_budget() {
+    let dir = tempdir().unwrap();
+    let mut cfg = config();
+    cfg.limits.max_cached_bytes = 64 * 1024;
+    let rt = Arc::new(worker_with(&dir.path().join("a.sqlite"), cfg).unwrap());
+    let threads: Vec<_> = (0..8)
+        .map(|t| {
+            let rt = rt.clone();
+            std::thread::spawn(move || {
+                for i in 0..40 {
+                    let key = format!("counter/t/k{}", (i + t) % 6);
+                    rt.send(&key, &format!("t{t}-{i}"), json!({"add": 1}))
+                        .unwrap();
+                    rt.inspect(&key).unwrap();
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    let total: i64 = (0..6)
+        .map(|i| {
+            let view = rt.inspect(&format!("counter/t/k{i}")).unwrap().unwrap();
+            view["n"].as_i64().unwrap()
+        })
+        .sum();
+    assert_eq!(total, 8 * 40);
+    assert!(rt.cached_bytes() <= 64 * 1024);
+}
+
 #[test]
 fn concurrent_turns_under_eviction_pressure() {
     let dir = tempdir().unwrap();

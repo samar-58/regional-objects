@@ -212,6 +212,8 @@ pub struct Limits {
     tenant_slots: usize,
     tenant_rps: u32,
     tenant_burst: u32,
+    /// Memory for warm object databases, in MiB.
+    cached_mib: usize,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -220,6 +222,7 @@ impl Default for Limits {
             tenant_slots: 2,
             tenant_rps: 20,
             tenant_burst: 40,
+            cached_mib: 128,
         }
     }
 }
@@ -229,10 +232,22 @@ impl Limits {
             || !(1..self.global_slots).contains(&self.tenant_slots)
             || !(1..=2000).contains(&self.tenant_rps)
             || !(1..=4000).contains(&self.tenant_burst)
+            || !(8..=65_536).contains(&self.cached_mib)
         {
             return Err(io::Error::other("invalid REGIONAL_LIMITS"));
         }
         Ok(self)
+    }
+
+    fn runtime(self, registry: Registry) -> regional_runtime::Config {
+        regional_runtime::Config {
+            registry,
+            limits: regional_runtime::Limits {
+                max_inflight: self.global_slots + 1,
+                max_cached_bytes: self.cached_mib << 20,
+                ..Default::default()
+            },
+        }
     }
 }
 pub(crate) struct Tenant {
@@ -298,12 +313,8 @@ impl App {
         worker_token: Option<&str>,
     ) -> io::Result<Arc<Self>> {
         let limits = limits.validate()?;
-        let mut config = regional_runtime::Config {
-            registry,
-            limits: regional_runtime::Limits::default(),
-        };
-        config.limits.max_inflight = limits.global_slots + 1;
-        let runtime = Runtime::open_worker(authority, config).map_err(io::Error::other)?;
+        let runtime =
+            Runtime::open_worker(authority, limits.runtime(registry)).map_err(io::Error::other)?;
         Self::new(runtime, entries, limits, grants_json, worker_token)
     }
 
@@ -973,6 +984,12 @@ async fn metrics(State(a): State<Arc<App>>) -> impl IntoResponse {
         commit.restored_bytes_total, commit.snapshot_read_bytes_total, commit.publish_attempt_bytes_total,
     )
     .unwrap();
+    writeln!(
+        body,
+        "# TYPE regional_cached_object_bytes gauge\nregional_cached_object_bytes {}",
+        a.runtime.cached_bytes(),
+    )
+    .unwrap();
     body
 }
 
@@ -1065,13 +1082,8 @@ fn optional_setting(name: &str) -> io::Result<Option<String>> {
 }
 
 fn open_env_runtime(registry: Registry, limits: Limits) -> io::Result<Runtime> {
-    let mut config = regional_runtime::Config {
-        registry,
-        limits: regional_runtime::Limits::default(),
-    };
-    config.limits.max_inflight = limits.global_slots + 1;
     let db = PathBuf::from(env::var_os("REGIONAL_DB").unwrap_or_else(|| "authority.sqlite".into()));
-    backend::open(&db, config)
+    backend::open(&db, limits.runtime(registry))
 }
 
 async fn run_env(registry: Registry, limits: Limits) -> Result<(), Box<dyn std::error::Error>> {

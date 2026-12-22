@@ -170,9 +170,12 @@ pub(crate) fn restore(path: &Path, snapshot: Option<&[u8]>) -> Result<()> {
         },
         Some(bytes) => {
             let tmp = PathBuf::from(format!("{}.tmp", path.display()));
-            fs::write(&tmp, bytes)?;
-            fs::rename(&tmp, path)?;
-            Ok(())
+            let written = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, path));
+            if written.is_err() {
+                // A partial copy on a full disk would only keep it full.
+                let _ = fs::remove_file(&tmp);
+            }
+            Ok(written?)
         }
     }
 }

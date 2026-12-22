@@ -36,6 +36,7 @@ use crate::key::ObjectKey;
 use crate::runtime::read_cache::{CachedRead, ReadCache};
 use crate::runtime::{backoff, lock, Limits, Runtime, TurnOut};
 use crate::store::{self, Staged, Turn};
+use crate::warm::{Resident, Warm};
 
 /// Open objects owned by one worker.
 pub(crate) struct Hot {
@@ -57,7 +58,7 @@ struct HotState {
     epoch: Option<i64>,
     /// Open in-memory database. Its state is `committed` plus every queued or
     /// in-flight turn. `None` means the local copy must be loaded.
-    conn: Option<Connection>,
+    conn: Option<Warm>,
     /// Direct page-write capturer for `conn`, opened and dropped with it.
     capture: Option<MemCapture>,
     /// Revision confirmed published.
@@ -153,6 +154,39 @@ impl Hot {
         drop(evicted);
         result
     }
+
+    /// Drop the least recently used idle databases until they hold at most
+    /// `target` bytes. Ownership stays with the slot.
+    pub(crate) fn trim(&self, resident: &Resident, target: usize) {
+        let mut dropped = Vec::new();
+        {
+            let slots = lock(&self.slots);
+            // Callers hold their slot while they wait on a queued or in-flight
+            // turn, so a slot only the map holds has neither.
+            let mut idle: Vec<&Arc<HotSlot>> = slots
+                .values()
+                .filter(|s| Arc::strong_count(s) == 1)
+                .collect();
+            idle.sort_unstable_by_key(|s| s.used.load(Ordering::Relaxed));
+            let mut left = resident.bytes();
+            for slot in idle {
+                if left <= target {
+                    break;
+                }
+                if let Ok(mut st) = slot.state.try_lock() {
+                    if st.inflight || !st.queue.is_empty() {
+                        continue;
+                    }
+                    if let Some(warm) = st.conn.take() {
+                        left = left.saturating_sub(warm.bytes());
+                        dropped.push(warm);
+                        unload(&mut st);
+                    }
+                }
+            }
+        }
+        drop(dropped); // close databases outside the map lock
+    }
 }
 
 /// Close and discard the local copy without touching ownership or the queue.
@@ -208,9 +242,9 @@ impl Runtime {
         } else {
             self.call(|b| b.load(key))?
         };
-        let (conn, capture) = match head {
+        let ((conn, capture), bytes) = match head {
             None if !create => return Ok(false),
-            None => open_mem_object_db(None)?,
+            None => (open_mem_object_db(None)?, 0),
             Some((revision, image, due)) => {
                 self.worker
                     .commit_metrics
@@ -220,13 +254,13 @@ impl Runtime {
                 st.committed = revision;
                 st.local = revision;
                 st.due = due;
-                pair
+                (pair, image.len())
             }
         };
-        // Many objects stay open at once; keep each one's memory small so
-        // the total is bounded by max_cached_objects times this footprint.
+        // Many objects stay open at once. This keeps SQLite's own memory small
+        // for each; the image itself is charged against max_cached_bytes.
         store::tune_memory(&conn)?;
-        st.conn = Some(conn);
+        st.conn = Some(self.worker.resident.hold(conn, bytes));
         st.capture = Some(capture);
         st.settled = !for_turn;
         Ok(true)
@@ -484,6 +518,9 @@ impl Runtime {
                         .fetch_add(delta.content_bytes() as u64, Ordering::Relaxed);
                     debug_assert_eq!(receipt.revision, st.local + 1);
                     st.local = receipt.revision;
+                    if let Some(warm) = st.conn.as_mut() {
+                        warm.resize(delta.db_pages as usize * delta.page_size as usize);
+                    }
                     let id = (st.generation, receipt.revision);
                     st.queue.push(Queued {
                         revision: receipt.revision,

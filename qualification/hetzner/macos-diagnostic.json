@@ -1,0 +1,169 @@
+{
+  "scope": "Local macOS correctness diagnostic only. Debug owner and worker, release guest. No Linux accounting or cost comparison.",
+  "runs": [
+    {
+      "manifestSha256": "44b1585b822d516963fb924c1c652e609c64441095d6ee2391a05eab30c7781d",
+      "waitMs": 0,
+      "intervalMs": 0,
+      "deadlineMs": 90000,
+      "summary": {
+        "admittedJobs": 20,
+        "distinctBundles": 1,
+        "launchesObserved": 20,
+        "observationSeconds": 17.322036708999804,
+        "offered": 10,
+        "outcomes": {
+          "verified": 10
+        },
+        "p95ExcludingWaitMs": 16451.105,
+        "qualityPassed": true,
+        "started": 10,
+        "terminalJobsObserved": 20,
+        "verified": 10,
+        "verifiedPerServerHour": 2078.2775492731703
+      },
+      "resources": {
+        "errors": [
+          "no dedicated Linux cgroup"
+        ],
+        "members": [],
+        "valid": false,
+        "workspaceGrowthBytes": 4694016
+      },
+      "bundleSha256": "c6f685a72ef428f850185c5fe80d32fb715f08da2f052bdb3871086e111f89bb",
+      "firstRepair": {
+        "id": "repair-00000001-0000",
+        "jobs": [
+          {
+            "attempt": 1,
+            "head": "c5a0c2348726c49b736c1ac12ac624a2548e74a189bbdf615fe8ee282a9b5fd7",
+            "id": "repair-00000001-0000-broken",
+            "output": {
+              "digest": "c5a0c2348726c49b736c1ac12ac624a2548e74a189bbdf615fe8ee282a9b5fd7",
+              "generation": 2
+            },
+            "source_current": true,
+            "status": "failed"
+          },
+          {
+            "attempt": 1,
+            "head": "0487d410ff4ad82b30a94c4beee952e64fce1c443e27f0c906972fa8cc2a02b8",
+            "id": "repair-00000001-0000-build",
+            "output": {
+              "digest": "2dc1ab11ff691d2a7e6d796957adf8a21bd8da20c6efd847851afd9b5aa474d7",
+              "generation": 4
+            },
+            "source_current": false,
+            "status": "succeeded"
+          }
+        ],
+        "stagesMs": {
+          "advanceSource": 1.232,
+          "decisionWait": 0.004,
+          "observeBroken": 916.731,
+          "reconnect": 880.569,
+          "repair": 2.268,
+          "seed": 17.098,
+          "submitBroken": 5.132,
+          "submitBuild": 7.034,
+          "verify": 4.383
+        },
+        "final": {
+          "digest": "f13c63d9639da8637107fcb302805a73f905009d8501ef93b85aea18c9cf3106",
+          "generation": 5
+        }
+      }
+    },
+    {
+      "manifestSha256": "2c56b7acd2002b29e1ecad3df3091d846dc67a96f9ef788c38495359b80432d9",
+      "waitMs": 30000,
+      "intervalMs": 0,
+      "deadlineMs": 90000,
+      "summary": {
+        "admittedJobs": 2,
+        "distinctBundles": 1,
+        "launchesObserved": 2,
+        "observationSeconds": 32.76770349999788,
+        "offered": 1,
+        "outcomes": {
+          "verified": 1
+        },
+        "p95ExcludingWaitMs": 1887.5930000000008,
+        "qualityPassed": true,
+        "started": 1,
+        "terminalJobsObserved": 2,
+        "verified": 1,
+        "verifiedPerServerHour": 109.86427535271835
+      },
+      "resources": {
+        "errors": [
+          "no dedicated Linux cgroup"
+        ],
+        "members": [],
+        "valid": false,
+        "workspaceGrowthBytes": 1011712
+      },
+      "bundleSha256": "c6f685a72ef428f850185c5fe80d32fb715f08da2f052bdb3871086e111f89bb",
+      "firstRepair": {
+        "id": "repair-00000001-0000",
+        "jobs": [
+          {
+            "attempt": 1,
+            "head": "c5a0c2348726c49b736c1ac12ac624a2548e74a189bbdf615fe8ee282a9b5fd7",
+            "id": "repair-00000001-0000-broken",
+            "output": {
+              "digest": "c5a0c2348726c49b736c1ac12ac624a2548e74a189bbdf615fe8ee282a9b5fd7",
+              "generation": 2
+            },
+            "source_current": true,
+            "status": "failed"
+          },
+          {
+            "attempt": 1,
+            "head": "0487d410ff4ad82b30a94c4beee952e64fce1c443e27f0c906972fa8cc2a02b8",
+            "id": "repair-00000001-0000-build",
+            "output": {
+              "digest": "2dc1ab11ff691d2a7e6d796957adf8a21bd8da20c6efd847851afd9b5aa474d7",
+              "generation": 4
+            },
+            "source_current": false,
+            "status": "succeeded"
+          }
+        ],
+        "stagesMs": {
+          "advanceSource": 2.327,
+          "decisionWait": 30010.068,
+          "observeBroken": 909.806,
+          "reconnect": 921.828,
+          "repair": 9.523,
+          "seed": 12.585,
+          "submitBroken": 4.502,
+          "submitBuild": 11.319,
+          "verify": 5.078
+        },
+        "final": {
+          "digest": "f13c63d9639da8637107fcb302805a73f905009d8501ef93b85aea18c9cf3106",
+          "generation": 5
+        }
+      }
+    }
+  ],
+  "metadata": {
+    "backend": "unkernel",
+    "bunSha256": "27382f6ee89585f3a91bf91e1ca88a43633d9e2b04deaf4ebd55fb2d89ea6fa2",
+    "debianSha256": "3287d779063081d036e1e616ef0b41c601736ad46ad778ad048644a26eaa7450",
+    "dirtyCheckout": true,
+    "gitHead": "13ff368175c9ae31b40f21a86910c5ac325de3b6",
+    "guestSha256": "c14891a6269ce83037e061971282f75bd21ce161026fd67a89160434ea748324",
+    "host": {
+      "architecture": "arm64",
+      "kernel": "25.0.0",
+      "logicalCPUs": 8,
+      "os": "Darwin",
+      "python": "3.14.2"
+    },
+    "image": "67ca210f12c8946aca582e5abfac38528587e9f0d750cbf0dfbc521b88a2724a",
+    "serverSha256": "8de121641a2c61cbd4cab2014d165908b66db526ae21f5c26afffffb0dd9a4f9",
+    "workerSha256": "c56cf7570760a9419021887648c0e8f1289f38c9e456484880697970e9446ed7"
+  }
+}

@@ -52,6 +52,8 @@ The response describes the operator's configured profile, eligible install modes
 
 ## Experimental static previews
 
+The [Linux VM implementation plan](browser-verification-plan.md) proposes a dedicated browser worker for interactive checks. The instructions below cover the existing offline Chromium profile.
+
 Keep this capability disabled until the [Chromium guest](../guests/embedded/README.md#chromium-profile) passes a capture drill on the target deployment. The default configuration rejects preview requests with HTTP 422. A browser image is a separate operator-reviewed deployment input. The [capture script](../profiles/chromium/preview.mjs) runs only inside the offline guest.
 
 1. Initialize a third scratch agent, for example `screens`. Grant access to the project, build and preview agents. Route `screens` to the dedicated Chromium pool. Add `{"tenant":"acme","agent":"screens","profile":"chromium"}` to `REGIONAL_VERIFIERS`. This verification target accepts only preview requests.

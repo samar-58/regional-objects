@@ -86,7 +86,7 @@ def authority_count(db):
 
 
 say("start", mode="payload" if opts.payload else "default", payload=opts.payload,
-    lanes=opts.lanes, target=opts.target, binary=str(BIN), wall=WALL)
+    lanes=opts.lanes, target=opts.target, binary=str(BIN.relative_to(ROOT)), wall=WALL)
 with tempfile.TemporaryDirectory(prefix="regional-density-") as tmp:
     root = Path(tmp)
     db = root / "authority"

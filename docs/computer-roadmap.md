@@ -1,16 +1,34 @@
 # Regional Objects computer roadmap and agent handoff
 
+## Current priority · 17 December 2026
+
+Launch Regional Objects as a standalone open-source runtime first. **Ferry is on hold until the runtime ships.** Defer Ferry integration and the [interactive browser proposal](browser-verification-plan.md). Preserve existing APIs and tests.
+
+The first release should let a developer build from source, recover an acknowledged command after a restart and run a custom Rust object locally without a cloud account.
+
+### Open-source release checklist
+
+- [x] Apply the [MIT License](../LICENSE) to original code and document [third-party redistribution requirements](../THIRD_PARTY.md). Keep prebuilt guest binaries and images private until the corresponding source and notices are ready.
+- [x] Scan the source and reachable history, remove personal paths from current results and add [security checks](../.github/workflows/security.yml), [contribution instructions](../CONTRIBUTING.md) and [private reporting guidance](../SECURITY.md).
+- [ ] Review the [remaining publication checks](launch-readiness.md#before-opening-the-source), including author metadata and historical paths. Rerun scans on the final refs and confirm GitHub private reporting is available when opening the repository.
+- [ ] Pin a release candidate and verify the [local demo](../ops/demo/README.md), [custom object example](../examples/scheduled-job/README.md) and [CI checks](../.github/workflows/rust.yml) from a clean checkout. Distinguish the default runtime from optional guest and storage integrations in the release notes.
+- [ ] Publish the reviewed source and a tagged release with setup instructions, tested platforms, known limits and recovery guidance. Repeat the quickstart from the public tag.
+
+Track shared hosting, tenant isolation under load, long endurance runs and cross-host failover in the [service beta plan](beta.md). Keep availability and capacity claims limited to measured results. These tests can proceed independently of the source release.
+
+## Durable computer roadmap
+
 13 December 2026 · Baseline `aefb76d` on `main` · Scope limited to this repository
 
 **Start here.** Give a named Regional Object a durable Linux workspace where an agent can run a project's tests, repair a failure, fork a working copy and recover on another worker. An idle project should require no running guest.
 
-**Ferry verification runs only on Regional Objects.** Keep project execution inside the runtime's isolated workers. If a check needs an unavailable toolchain, dependency or browser, report it as unsupported. Never count a skipped check as a pass.
+**Project verification.** Keep project execution inside the runtime's isolated workers. If a check needs an unavailable toolchain, dependency or browser, report it as unsupported. Never count a skipped check as a pass.
 
 - Milestones 1 and 2 cover the [offline Node drill](../qualification/unkernel/durable-node.md) and [verified image measurements](../qualification/unkernel/node-startup.md).
 - Milestone 3 covers [incremental edits](../qualification/unkernel/workspace-chunks.md), [recovery on a fresh Linux VM](../qualification/unkernel/workspace-recovery.md) and [storage inventory](../qualification/unkernel/workspace-gc.md). Keep live deletion disabled. Independent physical host recovery remains open.
 - Milestone 4 covers [Python](../qualification/unkernel/durable-python.md), [local Git](../qualification/unkernel/durable-git.md), [Bun](../qualification/unkernel/durable-bun.md), [frozen installs](../qualification/unkernel/bun-cache.md), [packed Git repositories](../qualification/unkernel/git-packs.md), [Linux resource limits](../qualification/unkernel/linux-toolchains.md), [two concurrent tenants](../qualification/unkernel/linux-neighbors.md) and [shared queue routing](../qualification/unkernel/worker-selection.md).
 
-**Next local test.** Combine mixed Python and Bun pools with the shared Linux budget and worker loss. Keep developer profiles opt-in. Use [one route file across all workers](../crates/worker/README.md#shared-queue-routing) and consistent grants within each pool.
+**Follow-up worker test.** Combine mixed Python and Bun pools with the shared Linux budget and worker loss. Keep developer profiles opt-in. Use [one route file across all workers](../crates/worker/README.md#shared-queue-routing) and consistent grants within each pool.
 
 The [accepted architecture](durable-agent-computer.md) defines the recovery contract. This file records the implementation baseline and proposes the work ahead. Sections labelled proposed describe future work. Recheck the linked code and the current branch before implementing a change. Keep client applications, provider credentials and production data outside local drills.
 
@@ -106,7 +124,9 @@ The [file implementation](../crates/workspace/src/file.rs) and [tests](../crates
 
 Two workers with the same tenant grant ran Python and Bun on separate agents. The exact Bun route waited while only the tenant's Python pool was available. The [scheduler](../crates/worker/src/schedule.rs) admitted the waiting name second in both the tenant and object arrival tests. The [decision record](../qualification/unkernel/worker-selection.md) covers scope and rollout. Repeat under a Linux parent budget with one worker killed after a private write. Verify that the peer publishes, the replacement uses the pinned image and every guest exits.
 
-**Native project verification tested locally, 13 December 2026.** The [verification API](project-verification.md) queues a check on a fork of a pinned source in one destination transaction. The [offline Bun drill](../qualification/unkernel/verification.md) covered frozen installation, failure, repair, stale reports, cancellation and artifact retrieval on both authorities. The next dependency test should exercise a representative project with transitive packages, a missing archive and a changed manifest. Keep browser checks unsupported until they work in the runtime.
+**Native project verification tested locally, 13 December 2026.** The [verification API](project-verification.md) queues a check on a fork of a pinned source in one destination transaction. The [offline Bun drill](../qualification/unkernel/verification.md) covered frozen installation, failure, repair, stale reports, cancellation and artifact retrieval on both authorities. The next dependency test should exercise a representative project with transitive packages, a missing archive and a changed manifest.
+
+**Browser verification proposed for Linux VMs, 16 December 2026.** The [React DOM drill](../qualification/unkernel/react-verification.md) captured static builds locally in the opt-in Chromium guest. The [implementation plan](browser-verification-plan.md) adds interaction checks, pinned browser workers and Linux qualification gates. Keep each profile disabled until it passes its target-host drill.
 
 ## Further engine experiments
 

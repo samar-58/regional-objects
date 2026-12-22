@@ -1,0 +1,15 @@
+# Time-box maintenance notices only. Separate vulnerability IDs still fail CI.
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+effectiveUntil = 2027-03-17
+reason = "chrono is transitive through object_store. Review upstream replacements on the next storage update."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0542"
+effectiveUntil = 2027-03-17
+reason = "humantime is transitive through object_store. Revisit when raising the minimum Rust toolchain."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2024-0436"
+effectiveUntil = 2027-03-17
+reason = "paste is a build-time procedural macro used by the embedded guest's V8 bindings. Recheck on V8 updates."

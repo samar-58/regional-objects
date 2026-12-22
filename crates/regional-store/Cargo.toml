@@ -2,6 +2,7 @@
 name = "regional-store"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 
 [features]
 s3 = ["object_store/aws"]
@@ -9,11 +10,11 @@ s3 = ["object_store/aws"]
 [dependencies]
 rand = "0.9"
 tokio = { version = "1", features = ["time"] }
-object_store = { version = "0.12", default-features = false }
+object_store = { version = "0.14.2", default-features = false }
 futures = "0.3"
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 thiserror = "2"
 
 [dev-dependencies]

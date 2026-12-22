@@ -106,17 +106,17 @@ impl ObjectStore for Meter {
     ) -> Result<Box<dyn MultipartUpload>> {
         self.inner.put_multipart_opts(p, o).await
     }
-    async fn delete(&self, p: &Path) -> Result<()> {
-        self.inner.delete(p).await
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, Result<Path>>,
+    ) -> BoxStream<'static, Result<Path>> {
+        self.inner.delete_stream(locations)
     }
     async fn list_with_delimiter(&self, p: Option<&Path>) -> Result<ListResult> {
         self.inner.list_with_delimiter(p).await
     }
-    async fn copy(&self, a: &Path, b: &Path) -> Result<()> {
-        self.inner.copy(a, b).await
-    }
-    async fn copy_if_not_exists(&self, a: &Path, b: &Path) -> Result<()> {
-        self.inner.copy_if_not_exists(a, b).await
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+        self.inner.copy_opts(from, to, options).await
     }
 }
 
@@ -136,7 +136,7 @@ async fn scan_counts_and_recovery() {
         .unwrap()
         .location;
     for id in 0..4096 {
-        let path = prefix.child(format!("{id:03x}"));
+        let path = prefix.clone().join(format!("{id:03x}"));
         if path != changed {
             meter.inner.put(&path, "{}".into()).await.unwrap();
         }

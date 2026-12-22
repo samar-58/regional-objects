@@ -23,6 +23,7 @@ mod key;
 mod log_backend;
 mod runtime;
 mod store;
+mod warm;
 
 #[cfg(feature = "regional-store")]
 pub use backend::RegionalStoreBackend;

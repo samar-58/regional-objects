@@ -2,6 +2,7 @@
 name = "regional-log"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 publish = false
 description = "Replicated per-object commit log: page deltas acknowledged by a majority of replicas, fenced by epoch."
 

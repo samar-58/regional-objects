@@ -5,17 +5,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use bytes::Bytes;
 use futures::stream::{BoxStream, StreamExt};
 use object_store::path::Path;
 use object_store::{
-    GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 
 /// Object classes in the RegionalStore layout.
@@ -57,7 +55,7 @@ pub struct Tally {
     pub shards_written: BTreeSet<String>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Metered {
     inner: Arc<dyn ObjectStore>,
     tally: Arc<Mutex<Tally>>,
@@ -178,6 +176,7 @@ impl ObjectStore for Metered {
         // Buffer the body so latency includes the transfer and bytes are exact.
         let r = match r {
             Ok(get) if !head => {
+                let extensions = get.extensions.clone();
                 let (meta, range, attributes) =
                     (get.meta.clone(), get.range.clone(), get.attributes.clone());
                 match get.bytes().await {
@@ -190,6 +189,7 @@ impl ObjectStore for Metered {
                             meta,
                             range,
                             attributes,
+                            extensions,
                         },
                     )),
                     Err(e) => Err(e),
@@ -211,29 +211,24 @@ impl ObjectStore for Metered {
         r
     }
 
-    async fn get_range(&self, location: &Path, range: Range<u64>) -> object_store::Result<Bytes> {
-        let start = Instant::now();
-        self.pause().await;
-        let r = self.inner.get_range(location, range).await;
-        let bytes = r.as_ref().map_or(0, |b| b.len() as u64);
-        self.record("GET", Some(location), start, bytes, &r);
-        r
-    }
-
-    async fn head(&self, location: &Path) -> object_store::Result<ObjectMeta> {
-        let start = Instant::now();
-        self.pause().await;
-        let r = self.inner.head(location).await;
-        self.record("HEAD", Some(location), start, 0, &r);
-        r
-    }
-
-    async fn delete(&self, location: &Path) -> object_store::Result<()> {
-        let start = Instant::now();
-        self.pause().await;
-        let r = self.inner.delete(location).await;
-        self.record("DELETE", Some(location), start, 0, &r);
-        r
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        let meter = self.clone();
+        locations
+            .then(move |location| {
+                let meter = meter.clone();
+                async move {
+                    let path = location?;
+                    let start = Instant::now();
+                    meter.pause().await;
+                    let result = meter.inner.delete(&path).await;
+                    meter.record("DELETE", Some(&path), start, 0, &result);
+                    result.map(|()| path)
+                }
+            })
+            .boxed()
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
@@ -273,16 +268,14 @@ impl ObjectStore for Metered {
         r
     }
 
-    async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
         let start = Instant::now();
-        let r = self.inner.copy(from, to).await;
-        self.record("COPY", Some(to), start, 0, &r);
-        r
-    }
-
-    async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> object_store::Result<()> {
-        let start = Instant::now();
-        let r = self.inner.copy_if_not_exists(from, to).await;
+        let r = self.inner.copy_opts(from, to, options).await;
         self.record("COPY", Some(to), start, 0, &r);
         r
     }

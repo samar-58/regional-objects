@@ -41,7 +41,7 @@ impl Transport {
         {
             return Err("invalid workspace prefix");
         }
-        let prefix = Path::parse(prefix).map_err(io)?.child("workspace-v1");
+        let prefix = Path::parse(prefix).map_err(io)?.join("workspace-v1");
         let probe =
             regional_store::RegionalStore::new(store.clone(), prefix.as_ref()).map_err(io)?;
         let remote = Self {

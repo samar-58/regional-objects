@@ -21,15 +21,15 @@ The `agent` and `approval` features independently register the [agent adapter](.
 
 With the `replicated-log` feature, a backend that implements `DeltaBackend` (currently `LogBackend`) switches the runtime to a different turn path. The snapshot path above stays unchanged for the SQLite and object-store authorities.
 
-1. **Open objects.** The owner keeps each active object's database open in WAL mode. Ownership is acquired once and kept until a publication is fenced.
-2. **Page deltas.** After the local commit, the turn's pages are read from the WAL (`regional_log::capture`) and the WAL is truncated. Only those pages are published. Nothing reopens, rereads or hashes the whole file.
+1. **Open objects.** The owner keeps each active object's database open in memory. Ownership is acquired once and kept until a publication is fenced.
+2. **Page deltas.** After the local commit, the pages the turn wrote are taken from the in-memory file (`regional_log::MemCapture`). Only those pages are published. Nothing reopens, rereads or hashes the whole file.
 3. **Pipelined commits.** Staged turns join a per-object queue. A caller that finds no group in flight publishes the whole queue as one group with `DeltaBackend::publish_turns`, and keeps publishing while turns arrive. Others stage new turns on the uncommitted local state meanwhile. Every caller returns only after its own turn is published.
 4. **Failure handling:**
    - A fenced or stale group was not published. Its turns, and every turn staged after them, are discarded and staged again on reloaded state.
    - A group with an unknown outcome returns `Unconfirmed` for its turns and drops the local copy. A retry with the same event ID finds the receipt if the group survived.
    - An idle alarm turn confirms the head with `load_changed` before it reports no work.
 5. **Reads** see committed state only. They wait for the queue to drain, confirm the head with `load_changed` (a read barrier for the log), then run on the open database.
-6. **Eviction.** Objects nobody is using are closed and their local files deleted once `max_cached_objects` is reached. The next access reloads them from the backend.
+6. **Eviction.** Idle objects are closed, least recently used first, once `max_cached_objects` is reached or open images exceed `max_cached_bytes` (default 128 MiB). The next access reloads them from the backend.
 
 Run `RO_TEST_BACKEND=log cargo test -p regional-runtime --all-features` to run the whole suite on the hot path. `tests/hot.rs` covers grouped commits, unknown outcomes, superseded owners with queued turns, eviction, and page-sized deltas.
 
@@ -126,7 +126,8 @@ Because of this encoding, `due_keys(-1)` returns exactly the objects awaiting a 
 - **Retention:** receipts are retained for the last `receipt_retention` events (default 4096). An older event ID resent after it ages out executes again.
 - **Approval:** `Expire` is accepted only from its alarm; `send` refuses it. An `Approve` that commits before the alarm fires wins.
 - **Alarm delivery failures:** If the handler accepts an alarm but a runtime limit prevents committing its result, the alarm stays due and `tick_report` lists the failure. After correcting the limit or freeing capacity, the scheduler can deliver it on a later tick. An explicit handler rejection consumes the alarm and records a rejected receipt.
-- **Scans:** `tick` scans `due_keys` up to four times. The regional backend lists populated shards out of 4,096 possible shards. Each process verifies shard metadata on cold start and reuses wake hints when listing validators match the previous read. A changed or unverifiable shard needs another read.
+- **Cache memory:** warm objects are held in memory on every backend, except images over 2 MiB on the snapshot backends, which use a local file. `max_cached_objects` and `max_cached_bytes` (default 128 MiB) both apply, and `cached_bytes()` reports current use. Objects in use are never dropped, so concurrent turns can briefly exceed the limit.
+- **Scans:** `tick` scans `due_keys` up to four times. Each scan returns every matching key, so a backlog of pending objects cannot hide due alarms. The cost grows with that backlog. The regional backend lists populated shards out of 4,096 possible shards. Each process verifies shard metadata on cold start and reuses wake hints when listing validators match the previous read. A changed or unverifiable shard needs another read.
 - **Reads:** Every read checks the published revision with the authority. On snapshot backends, `inspect` and `receipt` can reuse small results for that revision. On a miss, the runtime opens a private SQLite database. Images up to 2 MiB are copied into memory for the duration of the read. Larger images use a temporary file. Cold or busy slots can require a full download.
 - **Snapshots:** the whole object file is the snapshot, bounded by `max_state_bytes` (default 8 MiB). There are no delta checkpoints yet.
 
