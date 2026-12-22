@@ -1933,6 +1933,17 @@ fn unconfirmed_send_error_preserves_wire_retry_contract() {
     assert_eq!(err.body["retryable"], true);
 }
 
+#[test]
+fn cache_memory_is_configurable_and_bounded() {
+    let parse = |raw: &str| serde_json::from_str::<Limits>(raw).unwrap().validate();
+    let bytes = |limits: Limits| limits.runtime(Registry::builtin()).limits.max_cached_bytes;
+    assert_eq!(bytes(parse("{}").unwrap()), 128 << 20);
+    assert_eq!(bytes(parse(r#"{"cached_mib":32}"#).unwrap()), 32 << 20);
+    for raw in [r#"{"cached_mib":7}"#, r#"{"cached_mib":65537}"#] {
+        assert!(parse(raw).is_err(), "{raw}");
+    }
+}
+
 #[tokio::test]
 async fn custom_registry_fails_closed_by_default_and_enforces_grants_and_boundaries() {
     use regional_runtime::{FnHandler, Handler};

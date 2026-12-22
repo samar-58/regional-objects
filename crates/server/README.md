@@ -188,6 +188,7 @@ application label is `stage`. Divide the change in `_sum` by the change in
 `_count` to get mean elapsed nanoseconds per stage invocation over an interval.
 
 - `regional_commit_restored_bytes_total` counts snapshot bytes restored locally during turns.
+- `regional_cached_object_bytes` is the memory now held by warm object databases, bounded by `cached_mib` below.
 - `regional_commit_snapshot_read_bytes_total` counts bytes read from committed local snapshots.
 - `regional_commit_publish_attempt_bytes_total` counts logical snapshot bytes submitted to the backend, including repeat attempts.
 
@@ -197,6 +198,8 @@ Each tenant shares a burst of 40 requests, replenished at 20 requests per second
 
 
 Override per-process admission with `REGIONAL_LIMITS`, a JSON object with optional integer fields. Global slots range from 2 to 128. Tenant slots start at 1 and must be smaller than the global limit. Tenant requests per second range from 1 to 2,000 and burst capacity from 1 to 4,000. For example, `{"global_slots":32,"tenant_slots":12,"tenant_rps":250,"tenant_burst":300}` permits a 200 RPS qualification attempt. Measure achieved throughput on the intended storage and tenant mix.
+
+`cached_mib` in the same object sets the memory for warm object databases, from 8 to 65,536 MiB (default 128). Past it the least recently used idle objects are dropped and reload from the authority on their next use. It counts database images. SQLite adds up to a few hundred KiB for each open object, for at most 1,024 objects. Lower it on a small host. Raise it if `regional_commit_restored_bytes_total` climbs under steady traffic.
 
 ## Storage backends
 

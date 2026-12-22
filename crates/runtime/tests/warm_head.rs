@@ -179,6 +179,38 @@ fn missing_local_copy_forces_a_full_load() {
     assert_eq!(backend.take(), (1, 0));
 }
 
+/// Moving a large copy to disk happens after publication, so a full or
+/// unwritable disk must not turn an acknowledged change into an error.
+#[test]
+fn a_failed_local_spill_does_not_fail_a_published_turn() {
+    let (dir, backend, rt) = setup();
+    rt.send(KEY, "e1", json!({"add": 1})).unwrap();
+    let local = dir.path().join("local");
+    let worker = std::fs::read_dir(&local)
+        .unwrap()
+        .flatten()
+        .next()
+        .unwrap()
+        .path();
+    let away = local.join("away");
+    std::fs::rename(&worker, &away).unwrap();
+    backend.take();
+    let (fresh, r) = rt
+        .send_fresh(KEY, "e2", json!({"add": 1, "blob": 2_200_000}))
+        .unwrap();
+    assert!(fresh, "observed on the first attempt");
+    assert_eq!(r["reply"]["n"], 2);
+    assert!(rt.cached_bytes() > 2_200_000, "the copy stays in memory");
+    rt.send(KEY, "e3", json!({"add": 1})).unwrap();
+    assert_eq!(backend.take(), (0, 2), "and stays warm");
+    // The next turn moves it once the disk works again.
+    std::fs::rename(&away, &worker).unwrap();
+    let r = rt.send(KEY, "e4", json!({"add": 1})).unwrap();
+    assert_eq!(r["reply"]["n"], 4);
+    assert_eq!(rt.cached_bytes(), 0);
+    assert_eq!(rt.inspect(KEY).unwrap().unwrap()["n"], 4);
+}
+
 #[test]
 fn unconfirmed_local_turn_is_never_trusted() {
     let (_dir, backend, rt) = setup();
