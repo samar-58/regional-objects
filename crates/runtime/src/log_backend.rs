@@ -25,7 +25,7 @@
 //! again. Idle keys are evicted past a slot limit, and a read of an existing
 //! key this process does not own takes ownership.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -39,7 +39,12 @@ use crate::backend::{
 };
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_DUE_HINTS: usize = 4096;
+/// First page of a hint scan. A full page means there may be more, so the
+/// scan asks again for `DUE_GROWTH` times as many until none is cut off.
+const DUE_PAGE: usize = 4096;
+const DUE_GROWTH: usize = 8;
+/// Keys per position request; the wire protocol admits 8,192.
+const HINT_KEYS: usize = 4096;
 /// Owned keys kept before idle ones are evicted. Eviction drops in-memory
 /// state only; the next access recovers it from the replicas.
 const MAX_SLOTS: usize = 4096;
@@ -660,57 +665,73 @@ impl Backend for LogBackend {
         Some(self)
     }
 
+    /// Every key, not a page of them: hints of pending objects sort before
+    /// all idle alarms, so a truncated scan would hide due alarms for as long
+    /// as the backlog lasts.
     fn due_keys(&self, now: i64) -> BackendResult<Vec<String>> {
         let need = quorum(self.replicas.len());
-        let lists = self.fan_out(move |r: &dyn Replica| r.due(now, MAX_DUE_HINTS));
-        if lists.len() < need {
-            return Err(BackendError::Unavailable(format!(
-                "due hints from {} of {} replicas",
-                lists.len(),
-                self.replicas.len()
-            )));
+        let mut limit = DUE_PAGE;
+        let lists = loop {
+            let lists = self.fan_out(move |r: &dyn Replica| r.due(now, limit));
+            if lists.len() < need {
+                return Err(BackendError::Unavailable(format!(
+                    "due hints from {} of {} replicas",
+                    lists.len(),
+                    self.replicas.len()
+                )));
+            }
+            if lists.iter().all(|l| l.len() < limit) {
+                break lists;
+            }
+            limit = limit.saturating_mul(DUE_GROWTH);
+        };
+        // What each key's hint is, by replica. An answering replica that did
+        // not list a key holds no hint due by `now` for it.
+        let answered = lists.len();
+        let mut reported: HashMap<String, Vec<i64>> = HashMap::new();
+        for (key, d) in lists.into_iter().flatten() {
+            reported.entry(key).or_default().push(d);
         }
-        let mut keys: Vec<String> = lists
-            .into_iter()
-            .flatten()
-            .map(|(k, _)| k)
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        if keys.is_empty() {
-            return Ok(Vec::new());
+        // Any quorum shares a replica with the majority that stores the last
+        // committed entry, so a hint a whole quorum reports is that entry's
+        // or a later one's. That settles nearly every key in one round.
+        let mut due: Vec<(i64, String)> = Vec::new();
+        let mut disputed: Vec<String> = Vec::new();
+        for (key, hints) in reported {
+            let agreed = |d: &&i64| hints.iter().filter(|h| h == d).count() >= need;
+            if let Some(&d) = hints.iter().find(agreed) {
+                due.push((d, key));
+            } else if answered - hints.len() < need {
+                disputed.push(key);
+            }
         }
-        keys.sort();
-        // A lagging replica can report an old hint. Resolve each candidate to
-        // the hint at the freshest position a majority can see, which is at
-        // least the last committed entry.
-        let keys = Arc::new(keys);
-        let asked = Arc::clone(&keys);
-        let answers: Vec<Vec<Option<KeyHint>>> = self
-            .fan_out(move |r: &dyn Replica| r.hints(&asked))
-            .into_iter()
-            .filter(|a| a.len() == keys.len())
-            .collect();
-        if answers.len() < need {
-            return Err(BackendError::Unavailable(format!(
-                "key positions from {} of {} replicas",
-                answers.len(),
-                self.replicas.len()
-            )));
-        }
-        let mut due: Vec<(i64, String)> = keys
-            .iter()
-            .enumerate()
-            .filter_map(|(i, key)| {
+        // Resolve the rest to the hint at the freshest position a majority
+        // can see, which is likewise at least the last committed entry.
+        for chunk in disputed.chunks(HINT_KEYS) {
+            let keys = Arc::new(chunk.to_vec());
+            let asked = Arc::clone(&keys);
+            let answers: Vec<Vec<Option<KeyHint>>> = self
+                .fan_out(move |r: &dyn Replica| r.hints(&asked))
+                .into_iter()
+                .filter(|a| a.len() == keys.len())
+                .collect();
+            if answers.len() < need {
+                return Err(BackendError::Unavailable(format!(
+                    "key positions from {} of {} replicas",
+                    answers.len(),
+                    self.replicas.len()
+                )));
+            }
+            due.extend(keys.iter().enumerate().filter_map(|(i, key)| {
                 let freshest = answers
                     .iter()
                     .filter_map(|a| a[i].as_ref())
                     .max_by_key(|h| (h.last.epoch, h.last.seq))?;
                 let d = freshest.due.filter(|d| *d <= now)?;
                 Some((d, key.clone()))
-            })
-            .collect();
-        due.sort();
+            }));
+        }
+        due.sort_unstable();
         Ok(due.into_iter().map(|(_, k)| k).collect())
     }
 }
