@@ -7,7 +7,7 @@ use crate::{
     protocol::{
         valid_applet, Failure, Files, Options, Outcome, Request, MAX_FILES, MAX_FILE_BYTES,
     },
-    seccomp,
+    publish, seccomp,
 };
 use std::{
     collections::HashSet,
@@ -29,7 +29,38 @@ const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
 /// Looser than the result limits so temporary files still work.
 const MAX_LIVE_FILE_BYTES: u64 = 64 * 1024;
 const MAX_LIVE_ENTRIES: usize = 256;
-const MAX_TASKS: u64 = 64;
+
+/// What one process, or one filesystem, of this command may use. A cgroup
+/// bounds the whole command and is required for a full root.
+struct Limits {
+    file_bytes: u64,
+    tasks: u64,
+    open_files: u64,
+    address_space: Option<u64>,
+    scratch: &'static str,
+}
+
+impl Limits {
+    fn new(options: &Options) -> Self {
+        let full = options.root.is_some();
+        Self {
+            file_bytes: match (full, &options.checkout) {
+                (true, _) => 512 << 20,
+                (false, Some(_)) => 16 << 20,
+                (false, None) => MAX_LIVE_FILE_BYTES,
+            },
+            tasks: if full { 512 } else { 64 },
+            open_files: if full { 4096 } else { 256 },
+            // Language runtimes reserve far more address space than they use.
+            address_space: (!full).then_some(options.memory_mib << 20),
+            scratch: if full {
+                "size=512m,nr_inodes=65536,mode=1777"
+            } else {
+                "size=16m,nr_inodes=1024,mode=1777"
+            },
+        }
+    }
+}
 const DEVICES: [&str; 5] = ["null", "zero", "full", "random", "urandom"];
 const ENVIRONMENT: [&CStr; 5] = [
     c"HOME=/tmp",
@@ -133,45 +164,29 @@ fn isolate() -> Result<(), Failure> {
     Ok(())
 }
 
-/// Build the whole filesystem in memory over /tmp, which only this mount
-/// namespace can see. Init makes it the root before any untrusted code runs.
-fn build_root(busybox: &Path, applets: &[String], files: &Files) -> io::Result<()> {
-    // Bind sources must belong to this mount namespace. Open this one before
-    // the new root covers /tmp, in case it was installed there.
-    let busybox = File::open(busybox)?;
-    let private = libc::MS_NOSUID | libc::MS_NODEV;
-    mount("", "/", "", libc::MS_REC | libc::MS_PRIVATE, "")?;
-    mount(
-        "root",
-        "/tmp",
-        "tmpfs",
-        private,
-        "size=1m,nr_inodes=1024,mode=755",
-    )?;
+fn directory(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(path)
+}
+
+fn descriptor(file: &File) -> String {
+    format!("/proc/self/fd/{}", file.as_raw_fd())
+}
+
+fn put_busybox(busybox: &File, applets: &[String]) -> io::Result<()> {
     let mut tree = fs::DirBuilder::new();
     tree.recursive(true).mode(0o755);
-    for dir in [
-        "bin",
-        "dev",
-        "etc",
-        "proc",
-        "tmp",
-        "usr",
-        "work", // The namespace has only loopback.
-        "sys/class/net/lo",
-    ] {
-        tree.create(format!("/tmp/{dir}"))?;
+    for dir in ["bin", "etc", "usr"] {
+        tree.create(format!("{ROOT}/{dir}"))?;
     }
     for (link, target) in [
         ("sbin", "bin"),
         ("usr/bin", "../bin"),
         ("usr/sbin", "../bin"),
-        ("dev/fd", "/proc/self/fd"),
-        ("dev/stdin", "/proc/self/fd/0"),
-        ("dev/stdout", "/proc/self/fd/1"),
-        ("dev/stderr", "/proc/self/fd/2"),
     ] {
-        symlink(target, format!("/tmp/{link}"))?;
+        symlink(target, format!("{ROOT}/{link}"))?;
     }
     for (name, text) in [
         (
@@ -184,33 +199,144 @@ fn build_root(busybox: &Path, applets: &[String], files: &Files) -> io::Result<(
             .write(true)
             .create_new(true)
             .mode(0o444)
-            .open(format!("/tmp/etc/{name}"))?;
+            .open(format!("{ROOT}/etc/{name}"))?;
         file.write_all(text.as_bytes())?;
     }
-    let executable = format!("/proc/self/fd/{}", busybox.as_raw_fd());
     bind(
-        &executable,
-        "/tmp/bin/busybox",
+        &descriptor(busybox),
+        &format!("{ROOT}/bin/busybox"),
         libc::MS_RDONLY | libc::MS_NODEV,
     )?;
     for name in applets.iter().filter(|n| *n != "busybox") {
-        symlink("busybox", format!("/tmp/bin/{name}"))?;
+        symlink("busybox", format!("{ROOT}/bin/{name}"))?;
+    }
+    Ok(())
+}
+
+/// Expose the installed root read-only. The guest supplies its own versions of
+/// the directories a running system changes.
+fn put_root(root: &File) -> io::Result<()> {
+    const REPLACED: [&str; 12] = [
+        "boot", "dev", "home", "media", "mnt", "proc", "root", "run", "srv", "sys", "tmp", "work",
+    ];
+    let source = descriptor(root);
+    for entry in fs::read_dir(&source)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name
+            .to_str()
+            .ok_or_else(|| io::Error::other("root entry is not UTF-8"))?;
+        if REPLACED.contains(&name) {
+            continue;
+        }
+        let target = format!("{ROOT}/{name}");
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            symlink(fs::read_link(entry.path())?, target)?;
+        } else if kind.is_dir() {
+            fs::create_dir(&target)?;
+            mount(&format!("{source}/{name}"), &target, "", libc::MS_BIND, "")?;
+            let flags = libc::MS_REMOUNT
+                | libc::MS_BIND
+                | libc::MS_RDONLY
+                | libc::MS_NOSUID
+                | libc::MS_NODEV;
+            mount("", &target, "", flags, "")?;
+        }
+    }
+    Ok(())
+}
+
+/// Layer private, in-memory edits over the read-only checkout. The returned
+/// directory holds `upper` and `mounted`, and stays outside the guest's root.
+fn put_checkout(checkout: &File, full: bool) -> io::Result<File> {
+    let size = if full { "512m" } else { "64m" };
+    let private = libc::MS_NOSUID | libc::MS_NODEV;
+    let options = format!("size={size},nr_inodes=70000,mode=700");
+    mount("edits", ROOT, "tmpfs", private, &options)?;
+    for dir in ["upper", "work", "mounted"] {
+        fs::create_dir(format!("{ROOT}/{dir}"))?;
+    }
+    let edits = directory(Path::new(ROOT))?;
+    let layer = descriptor(&edits);
+    let options = format!(
+        "userxattr,xino=off,lowerdir={},upperdir={layer}/upper,workdir={layer}/work",
+        descriptor(checkout)
+    );
+    mount(
+        "work",
+        &format!("{ROOT}/mounted"),
+        "overlay",
+        private,
+        &options,
+    )
+    .map_err(|e| io::Error::other(format!("layer the workspace (needs Linux 6.6): {e}")))?;
+    Ok(edits)
+}
+
+/// Every mount goes over /tmp in this process's private mount namespace. Init
+/// makes the last one the root before any untrusted code runs.
+const ROOT: &str = "/tmp";
+
+/// Build the guest's filesystem. Returns the layer of workspace edits, if any.
+fn build_root(options: &Options, applets: &[String], files: &Files) -> io::Result<Option<File>> {
+    // Bind sources must belong to this mount namespace. Open them all before
+    // the new root covers /tmp, in case one was installed there.
+    let (busybox, root) = match &options.root {
+        Some(root) => (None, Some(directory(root)?)),
+        None => (Some(File::open(&options.busybox)?), None),
+    };
+    let checkout = options.checkout.as_deref().map(directory).transpose()?;
+    let private = libc::MS_NOSUID | libc::MS_NODEV;
+    mount("", "/", "", libc::MS_REC | libc::MS_PRIVATE, "")?;
+    let edits = match &checkout {
+        Some(checkout) => Some(put_checkout(checkout, root.is_some())?),
+        None => None,
+    };
+    mount(
+        "root",
+        ROOT,
+        "tmpfs",
+        private,
+        "size=1m,nr_inodes=1024,mode=755",
+    )?;
+    if let Some(busybox) = &busybox {
+        put_busybox(busybox, applets)?;
+    }
+    if let Some(root) = &root {
+        put_root(root)?;
+    }
+    let mut tree = fs::DirBuilder::new();
+    tree.recursive(true).mode(0o755);
+    // The network namespace has only loopback.
+    for dir in ["dev", "proc", "tmp", "work", "sys/class/net/lo"] {
+        tree.create(format!("{ROOT}/{dir}"))?;
+    }
+    for (link, target) in [
+        ("fd", "/proc/self/fd"),
+        ("stdin", "/proc/self/fd/0"),
+        ("stdout", "/proc/self/fd/1"),
+        ("stderr", "/proc/self/fd/2"),
+        ("shm", "/tmp"),
+    ] {
+        symlink(target, format!("{ROOT}/dev/{link}"))?;
     }
     for name in DEVICES {
         bind(
             &format!("/dev/{name}"),
-            &format!("/tmp/dev/{name}"),
+            &format!("{ROOT}/dev/{name}"),
             libc::MS_NOEXEC,
         )?;
     }
-    mount(
-        "tmp",
-        "/tmp/tmp",
-        "tmpfs",
-        private,
-        "size=16m,nr_inodes=1024,mode=1777",
-    )?;
+    let scratch = Limits::new(options).scratch;
+    mount("tmp", &format!("{ROOT}/tmp"), "tmpfs", private, scratch)?;
 
+    let work = format!("{ROOT}/work");
+    if let Some(edits) = &edits {
+        let layer = descriptor(edits);
+        mount(&format!("{layer}/mounted"), &work, "", libc::MS_BIND, "")?;
+        return directory(Path::new(&format!("{layer}/upper"))).map(Some);
+    }
     // tmpfs counts its own root as an inode. A valid input with many
     // directories still gets room for itself.
     let mut dirs = HashSet::new();
@@ -220,17 +346,40 @@ fn build_root(busybox: &Path, applets: &[String], files: &Files) -> io::Result<(
     let entries = (files.len() + dirs.len()).max(MAX_LIVE_ENTRIES);
     mount(
         "work",
-        "/tmp/work",
+        &work,
         "tmpfs",
         private,
         &format!("size=16m,nr_inodes={},mode=755", entries + 1),
     )?;
     for (path, text) in files {
-        let path = Path::new("/tmp/work").join(path);
+        let path = Path::new(&work).join(path);
         tree.create(path.parent().expect("workspace path"))?;
         fs::write(path, text)?;
     }
-    Ok(())
+    Ok(None)
+}
+
+/// Let a full root's tools talk to servers they start themselves.
+fn raise_loopback() -> io::Result<()> {
+    // SAFETY: an all-zero ifreq is valid, and the socket outlives the call.
+    unsafe {
+        let socket = check(libc::socket(
+            libc::AF_INET,
+            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+            0,
+        ))?;
+        let socket = OwnedFd::from_raw_fd(socket);
+        let mut request: libc::ifreq = std::mem::zeroed();
+        request.ifr_name[0] = b'l' as libc::c_char;
+        request.ifr_name[1] = b'o' as libc::c_char;
+        request.ifr_ifru.ifru_flags = libc::IFF_UP as libc::c_short;
+        check(libc::ioctl(
+            socket.as_raw_fd(),
+            libc::SIOCSIFFLAGS as _,
+            &request,
+        ))
+        .map(drop)
+    }
 }
 
 fn limit(resource: u32, value: u64) -> io::Result<()> {
@@ -276,8 +425,8 @@ fn drop_capabilities() -> io::Result<()> {
 fn change_root() -> io::Result<()> {
     // A new proc needs the host's to be visible, so mount it before leaving.
     let hidden = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC | libc::MS_RDONLY;
-    mount("proc", "/tmp/proc", "proc", hidden, "")?;
-    std::env::set_current_dir("/tmp")?;
+    mount("proc", &format!("{ROOT}/proc"), "proc", hidden, "")?;
+    std::env::set_current_dir(ROOT)?;
     // SAFETY: both arguments are live C strings. Stacking the old root on the
     // new one and detaching it leaves no path back to the host.
     unsafe {
@@ -294,7 +443,8 @@ fn change_root() -> io::Result<()> {
 fn become_shell(
     command: &CStr,
     output: &File,
-    memory_mib: u64,
+    shell: &CStr,
+    limits: &Limits,
     filter: &[libc::sock_filter],
 ) -> io::Result<()> {
     std::env::set_current_dir("/work")?;
@@ -318,10 +468,12 @@ fn become_shell(
         check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))?;
     }
     limit(libc::RLIMIT_CORE as _, 0)?;
-    limit(libc::RLIMIT_FSIZE as _, MAX_LIVE_FILE_BYTES)?;
-    limit(libc::RLIMIT_NOFILE as _, 256)?;
-    limit(libc::RLIMIT_NPROC as _, MAX_TASKS)?;
-    limit(libc::RLIMIT_AS as _, memory_mib << 20)?;
+    limit(libc::RLIMIT_FSIZE as _, limits.file_bytes)?;
+    limit(libc::RLIMIT_NOFILE as _, limits.open_files)?;
+    limit(libc::RLIMIT_NPROC as _, limits.tasks)?;
+    if let Some(bytes) = limits.address_space {
+        limit(libc::RLIMIT_AS as _, bytes)?;
+    }
     drop_capabilities()?;
     let argv = [
         c"sh".as_ptr(),
@@ -337,13 +489,7 @@ fn become_shell(
     }
     seccomp::install(filter)?;
     // SAFETY: both arrays are null-terminated and hold live C strings.
-    unsafe {
-        libc::execve(
-            c"/bin/busybox".as_ptr(),
-            argv.as_ptr(),
-            environment.as_ptr(),
-        )
-    };
+    unsafe { libc::execve(shell.as_ptr(), argv.as_ptr(), environment.as_ptr()) };
     Err(io::Error::last_os_error())
 }
 
@@ -354,7 +500,8 @@ fn init(
     output: File,
     mut status: File,
     alive: File,
-    memory_mib: u64,
+    shell: &CStr,
+    limits: &Limits,
     filter: &[libc::sock_filter],
 ) -> ! {
     let result = (|| {
@@ -374,16 +521,16 @@ fn init(
         }
         change_root()?;
         // SAFETY: this process has one thread.
-        let shell = check(unsafe { libc::fork() })?;
-        if shell == 0 {
-            become_shell(command, &output, memory_mib, filter)?;
+        let child = check(unsafe { libc::fork() })?;
+        if child == 0 {
+            become_shell(command, &output, shell, limits, filter)?;
         }
         drop(output);
         drop_capabilities()?;
         loop {
             let mut raw = 0;
             // SAFETY: raw is live. Orphans are reaped along the way.
-            if check(unsafe { libc::waitpid(-1, &mut raw, 0) })? == shell {
+            if check(unsafe { libc::waitpid(-1, &mut raw, 0) })? == child {
                 return Ok(if libc::WIFSIGNALED(raw) {
                     128 + libc::WTERMSIG(raw)
                 } else {
@@ -525,18 +672,21 @@ pub fn run(options: &Options, request: &Request) -> Result<Outcome, Failure> {
     let command = CString::new(request.command.as_str()).expect("validated command");
     // Bound CPU here so the worker can spawn this process without forking.
     limit(libc::RLIMIT_CPU as _, 30).context("limit CPU time")?;
-    let listed;
+    let full = options.root.is_some();
     let applets = match &options.applets {
-        Some(names) => names,
-        None => {
-            listed = list_applets(&options.busybox)?;
-            &listed
-        }
+        Some(names) => names.clone(),
+        None if full => Vec::new(),
+        None => list_applets(&options.busybox)?,
     };
-    let filter = seccomp::program();
+    let filter = seccomp::program(full);
+    let limits = Limits::new(options);
+    let shell = if full { c"/bin/sh" } else { c"/bin/busybox" };
 
     isolate()?;
-    build_root(&options.busybox, applets, &request.files).context("build guest root")?;
+    if full {
+        raise_loopback().context("raise loopback")?;
+    }
+    let edits = build_root(options, &applets, &request.files).context("build guest root")?;
     let (output, output_writer) = pipe().context("create pipe")?;
     let (status, status_writer) = pipe().context("create pipe")?;
     let (alive, alive_writer) = pipe().context("create pipe")?;
@@ -549,7 +699,8 @@ pub fn run(options: &Options, request: &Request) -> Result<Outcome, Failure> {
             output_writer,
             status_writer,
             alive,
-            options.memory_mib,
+            shell,
+            &limits,
             &filter,
         );
     }
@@ -567,7 +718,10 @@ pub fn run(options: &Options, request: &Request) -> Result<Outcome, Failure> {
         })?;
     let mut files = Files::new();
     // Init's pivot_root moved this process to the guest root as well.
-    collect(Path::new("/work"), "", &mut files)?;
+    match edits {
+        Some(edits) => publish::edits(&edits)?,
+        None => collect(Path::new("/work"), "", &mut files)?,
+    }
     Ok(Outcome {
         output: captured,
         exit_code,

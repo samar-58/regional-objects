@@ -234,6 +234,8 @@ def main():
     parser.add_argument("--backend", choices=["sqlite", "log"], default="sqlite")
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/release")
     parser.add_argument("--guest", type=Path, default=ROOT / "guests/embedded/target/release/regional-embedded-guest")
+    parser.add_argument("--native", type=Path, metavar="BUSYBOX",
+                        help="use the native Linux guest from --bin-dir with this static BusyBox")
     args = parser.parse_args()
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="ro-jobs-recovery-") as directory:

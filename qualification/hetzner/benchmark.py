@@ -105,7 +105,7 @@ def run(args, trace):
 
     metadata = dict(backend=args.backend, gitHead=git("rev-parse", "HEAD"),
                     dirtyCheckout=bool(git("status", "--porcelain")), host=host_info())
-    adapter = embedded if args.backend == "unkernel" else control
+    adapter = control if args.backend == "container" else embedded
     rows = []
     error = None
     with (args.out / "outcomes.jsonl").open("xb") as stream:
@@ -143,7 +143,7 @@ def run(args, trace):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("backend", choices=["unkernel", "container"])
+    parser.add_argument("backend", choices=["unkernel", "native", "container"])
     parser.add_argument("--out", type=Path, required=True, help="new private directory")
     parser.add_argument("--count", type=int, default=10)
     parser.add_argument("--seed", type=int, default=1)
@@ -158,6 +158,9 @@ def main():
     parser.add_argument("--guest", type=Path,
                         default=ROOT / "guests/embedded/target/release/regional-embedded-guest")
     parser.add_argument("--bun-tools", type=Path, help="verified offline Bun directory for unkernel")
+    parser.add_argument("--bun-root", type=Path, help="exported Linux root with Bun for native")
+    parser.add_argument("--guest-cgroup", type=Path, help="delegated cgroup for native guests")
+    parser.add_argument("--busybox", type=Path, default=Path("/bin/busybox"))
     parser.add_argument("--image", default="oven/bun:1.3.1", help="local Docker image")
     parser.add_argument("--policy", choices=["warm", "stop"], default="warm")
     args = parser.parse_args()
@@ -165,6 +168,8 @@ def main():
         parser.error("use a new output directory under an existing parent")
     if args.backend == "unkernel" and not args.bun_tools:
         parser.error("unkernel requires --bun-tools")
+    if args.backend == "native" and not (args.bun_root and args.guest_cgroup):
+        parser.error("native requires --bun-root and --guest-cgroup")
     if args.slice and not re.fullmatch(r"robench[a-z0-9]+\.slice", args.slice):
         parser.error("expected a fresh slice such as robench123.slice")
     if not args.slice and (args.service_cgroup or args.host_usd_hour is not None):

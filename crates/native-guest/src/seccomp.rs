@@ -1,5 +1,6 @@
-//! Syscall allowlist for the untrusted shell. Everything else, including new
-//! kernel interfaces, returns ENOSYS. Sockets return EACCES.
+//! Syscall allowlist for the untrusted command. Everything else, including new
+//! kernel interfaces, returns ENOSYS. BusyBox gets no sockets. A full root may
+//! open local ones, which reach nothing outside the network namespace.
 use libc::*;
 use std::io;
 
@@ -186,6 +187,62 @@ const LEGACY: &[c_long] = &[
 #[cfg(not(target_arch = "x86_64"))]
 const LEGACY: &[c_long] = &[];
 
+/// Language runtimes need an event loop, worker threads and local sockets.
+const RUNTIME: &[c_long] = &[
+    SYS_bind,
+    SYS_listen,
+    SYS_accept,
+    SYS_accept4,
+    SYS_connect,
+    SYS_getsockname,
+    SYS_getpeername,
+    SYS_sendto,
+    SYS_recvfrom,
+    SYS_sendmsg,
+    SYS_recvmsg,
+    SYS_sendmmsg,
+    SYS_recvmmsg,
+    SYS_shutdown,
+    SYS_setsockopt,
+    SYS_getsockopt,
+    SYS_eventfd2,
+    SYS_signalfd4,
+    SYS_timerfd_create,
+    SYS_timerfd_settime,
+    SYS_timerfd_gettime,
+    SYS_inotify_init1,
+    SYS_inotify_add_watch,
+    SYS_inotify_rm_watch,
+    SYS_epoll_pwait2,
+    SYS_memfd_create,
+    SYS_membarrier,
+    SYS_getcpu,
+    SYS_sched_setaffinity,
+    SYS_sched_setscheduler,
+    SYS_sched_setparam,
+    SYS_sched_getattr,
+    SYS_sched_get_priority_max,
+    SYS_sched_get_priority_min,
+    SYS_msync,
+    SYS_mincore,
+    SYS_preadv2,
+    SYS_pwritev2,
+    SYS_splice,
+    SYS_tee,
+    SYS_sync_file_range,
+    SYS_readahead,
+    SYS_getxattr,
+    SYS_lgetxattr,
+    SYS_fgetxattr,
+    SYS_listxattr,
+    SYS_llistxattr,
+    SYS_flistxattr,
+    SYS_pidfd_open,
+    SYS_pidfd_send_signal,
+];
+
+const NAMES_MEMORY: u32 = 0x5356_4d41; // PR_SET_VMA
+
 fn op(code: u32, k: u32, jt: u8, jf: u8) -> sock_filter {
     sock_filter {
         code: code as u16,
@@ -195,7 +252,7 @@ fn op(code: u32, k: u32, jt: u8, jf: u8) -> sock_filter {
     }
 }
 
-pub fn program() -> Vec<sock_filter> {
+pub fn program(runtime: bool) -> Vec<sock_filter> {
     let load = BPF_LD | BPF_W | BPF_ABS;
     let equal = BPF_JMP | BPF_JEQ | BPF_K;
     let any_bit = BPF_JMP | BPF_JSET | BPF_K;
@@ -215,16 +272,31 @@ pub fn program() -> Vec<sock_filter> {
         op(any_bit, NAMESPACES, 0, 1),
         op(ret, deny(EPERM), 0, 0),
         op(ret, SECCOMP_RET_ALLOW, 0, 0),
-        op(equal, SYS_prctl as u32, 0, 4),
+        op(equal, SYS_prctl as u32, 0, 6),
         op(load, 16, 0, 0),
-        op(equal, PR_SET_NAME as u32, 0, 1),
+        op(equal, PR_SET_NAME as u32, 2, 0),
+        op(equal, PR_GET_NAME as u32, 1, 0),
+        op(equal, NAMES_MEMORY, 0, 1),
         op(ret, SECCOMP_RET_ALLOW, 0, 0),
         op(ret, deny(EPERM), 0, 0),
         op(equal, SYS_socket as u32, 1, 0),
-        op(equal, SYS_socketpair as u32, 0, 1),
-        op(ret, deny(EACCES), 0, 0),
+        op(equal, SYS_socketpair as u32, 0, 6),
     ];
-    for &number in ALLOWED.iter().chain(LEGACY) {
+    let local = if runtime {
+        SECCOMP_RET_ALLOW
+    } else {
+        deny(EACCES)
+    };
+    filter.extend([
+        op(load, 16, 0, 0),
+        op(equal, AF_UNIX as u32, 2, 0),
+        op(equal, AF_INET as u32, 1, 0),
+        op(equal, AF_INET6 as u32, 0, 1),
+        op(ret, local, 0, 0),
+        op(ret, deny(EACCES), 0, 0),
+    ]);
+    let extra = if runtime { RUNTIME } else { &[] };
+    for &number in ALLOWED.iter().chain(LEGACY).chain(extra) {
         filter.push(op(equal, number as u32, 0, 1));
         filter.push(op(ret, SECCOMP_RET_ALLOW, 0, 0));
     }

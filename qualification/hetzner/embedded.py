@@ -11,24 +11,36 @@ from repair import BUN, check
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "unkernel"))
 from bun_toolchain import PIN, verify
-from durable_node import child, wait_for
+from durable_node import child, digest, wait_for
 from jobs import JobsDrill, QUEUE, SOURCE, SCRATCH, TENANT, TERMINAL_STATUSES, is_digest
 from jobs_recovery import Processes
 
 
 @contextmanager
 def embedded(work, args, meter, metadata):
-    verify(args.bun_tools)
-    check(PIN["runtime"]["version"] == BUN, "unexpected Bun profile")
-    drill = JobsDrill(work, SimpleNamespace(backend="sqlite", guest=args.guest, bin_dir=args.bin_dir))
+    native = args.backend == "native"
+    if not native:
+        verify(args.bun_tools)
+        check(PIN["runtime"]["version"] == BUN, "unexpected Bun profile")
+    drill = JobsDrill(work, SimpleNamespace(backend="sqlite", guest=args.guest, bin_dir=args.bin_dir,
+                                            native=args.busybox if native else None))
     metadata.update({k: drill.report[k] for k in ("serverSha256", "workerSha256", "guestSha256")})
-    metadata.update(bunSha256=PIN["runtime"]["sha256"], debianSha256=PIN["debian"]["sha256"])
+    if native:
+        metadata.update(bunSha256=digest(args.bun_root / "usr/local/bin/bun"))
+    else:
+        metadata.update(bunSha256=PIN["runtime"]["sha256"], debianSha256=PIN["debian"]["sha256"])
     heartbeat = secrets.token_hex(32)
     drill.settings.update(
         REGIONAL_JOB_QUEUES=json.dumps([dict(name=QUEUE, tenant=TENANT, profile="bun")]),
         REGIONAL_HEARTBEAT_TOKEN=heartbeat,
         REGIONAL_LIMITS=json.dumps(dict(tenant_rps=500, tenant_burst=1000)))
-    drill.config["execution_profile"] = dict(name="bun", directory=str(args.bun_tools.resolve()))
+    if native:
+        del drill.config["busybox"]
+        drill.config["toolchain"] = dict(name="bun", root=str(args.bun_root.resolve()))
+        drill.config["linux_isolation"] = dict(cgroup_root=str(args.guest_cgroup), memory_mib=512,
+                                               pids_max=128, cpu_percent=400)
+    else:
+        drill.config["execution_profile"] = dict(name="bun", directory=str(args.bun_tools.resolve()))
     if sys.platform == "darwin":
         drill.config["macos_isolation"] = dict(rss_limit_mib=768)
     with Processes() as stack:
@@ -39,7 +51,7 @@ def embedded(work, args, meter, metadata):
             drill.upload("import-workspace", f"agent/{TENANT}/{name}")
         log = work / "worker.log"
         env = dict(REGIONAL_DB=drill.settings["REGIONAL_DB"], REGIONAL_MODEL="external",
-                   REGIONAL_WORKERS="1", REGIONAL_GUEST_MEMORY_MIB="192",
+                   REGIONAL_WORKERS="1", REGIONAL_GUEST_MEMORY_MIB="512" if native else "192",
                    REGIONAL_GUEST_CONFIG=str(work / "config.json"), REGIONAL_WORKSPACE_METRICS="1",
                    REGIONAL_HEARTBEAT_TOKEN=heartbeat,
                    REGIONAL_HEARTBEAT_URL=f"http://127.0.0.1:{drill.port}")
@@ -57,6 +69,10 @@ def embedded(work, args, meter, metadata):
               and info["writable"] == "fork" and is_digest(pin), "wrong worker configuration")
         metadata["image"] = pin
         yield Embedded(drill, pin, log, worker)
+        if native and b"workspace guest " in log.read_bytes():
+            # A native guest can finish between two samples. The worker reports
+            # each launch, and the policy above placed it below this slice.
+            meter.members.add("guest")
 
 
 class Embedded:

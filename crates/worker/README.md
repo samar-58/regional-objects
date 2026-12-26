@@ -213,7 +213,7 @@ Use an immutable, matching worker and runner. The policy and all three positive 
 
 ### Native Linux guest
 
-For short BusyBox commands with inline files, the [native guest](../native-guest/README.md) replaces the emulated machine with a kernel sandbox. It uses far less CPU per command and shares the host kernel. Set `native_linux` and `busybox` instead of `embedded_v8`. It accepts `linux_isolation` and rejects toolchains, preboot and `workspace_db`.
+The [native guest](../native-guest/README.md) replaces the emulated machine with a kernel sandbox. It uses far less CPU per command and shares the host kernel. Set `native_linux` with either `busybox` or a `toolchain` root instead of `embedded_v8`. It supports `workspace_db` and `linux_isolation`, and rejects preboot and browser previews.
 
 ### One database writer
 

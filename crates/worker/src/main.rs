@@ -1,6 +1,8 @@
 // Both deployable binaries use the same backend configuration.
 #[path = "../../server/src/backend.rs"]
 mod backend;
+#[cfg(target_os = "linux")]
+mod checkout;
 mod discovery;
 mod effects;
 #[cfg(feature = "github")]

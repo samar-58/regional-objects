@@ -146,7 +146,8 @@ class Meter:
             except (OSError, ValueError, KeyError):
                 self.errors.add("missing final counter")
         required = {"container": {"dockerd", "containerd", "container"},
-                    "unkernel": {"owner", "worker", "guest"}}.get(self.backend, set())
+                    "unkernel": {"owner", "worker", "guest"},
+                    "native": {"owner", "worker", "guest"}}.get(self.backend, set())
         if self.slice:
             self.errors.update(f"unobserved {role}" for role in required - self.members)
         report.update(members=sorted(self.members), errors=sorted(self.errors), valid=not self.errors)

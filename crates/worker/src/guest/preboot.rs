@@ -110,7 +110,7 @@ impl Spare {
         // Spawn on the long-lived scheduler thread. Linux parent-death signals
         // follow the thread that called fork, even after a handoff.
         let launch = config
-            .launch(tree, true, &|| Instant::now() >= until, &mut || false)
+            .launch(tree, None, true, &|| Instant::now() >= until, &mut || false)
             .ok()?;
         #[cfg(all(test, unix))]
         let pid = launch.process.child.id();

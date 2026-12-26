@@ -1,8 +1,8 @@
 # Native Linux guest
 
-Runs one offline shell command on the host's own Linux kernel, in a sandbox that exists only for that command. It speaks the same inline protocol as [`guest-shell`](../../guest-shell/README.md) and passes the same contract tests.
+Runs one offline command on the host's own Linux kernel, in a sandbox that exists only for that command. It works with small inline files and with durable workspaces, using BusyBox or a full Linux root that holds Bun, Node or Python.
 
-It exists because of cost. The embedded guest boots an emulated Linux for every command. This one asks the kernel for a private copy of its own. [Measurements](../../qualification/fleet/README.md#native-guest-on-linux)
+It exists because of cost. The embedded guest boots an emulated Linux for every command. This one asks the kernel for a private copy of its own. Measurements for [short commands](../../qualification/fleet/README.md#native-guest-on-linux) and [builds](../../qualification/native/README.md)
 
 ## Choose a guest
 
@@ -11,7 +11,8 @@ It exists because of cost. The embedded guest boots an emulated Linux for every 
 | Runs on | macOS and Linux | Linux on x86-64 or ARM64 |
 | Boundary | V8 and an emulated machine, then a syscall filter | Namespaces and a syscall filter |
 | Shares the host kernel with commands | No | Yes |
-| Durable workspaces, Bun, Node, Python | Yes | No, inline files only |
+| Durable workspaces, Bun, Node, Python | Yes, ARM64 programs under emulation | Yes, the host's own architecture |
+| Browser previews | Experimental | No |
 
 A kernel bug reachable through an allowed syscall could break the native boundary. This is the same kind of boundary containers rely on. Use it for commands from agents you operate. Neither guest is qualified for hostile tenants.
 
@@ -31,19 +32,55 @@ A kernel bug reachable through an allowed syscall could break the native boundar
 }
 ```
 
+### Add durable workspaces
+
+Set `workspace_db`. This needs Linux 6.6 or later. The worker keeps a private copy of each open workspace in `workspace_copies`, which defaults to a directory beside the database, and updates only what changed between commands. It keeps up to 64 of them and rebuilds any that go missing, so allow disk space for the workspaces in use. Copies are deleted when the worker stops, or by the next worker after a crash.
+
+### Use Bun, Node or Python
+
+Replace `busybox` with a `toolchain`. Its root is any installed Linux tree with `/bin/sh`, such as an exported container image.
+
+```sh
+id=$(docker create oven/bun:1.3.1)
+mkdir -p /opt/regional/roots/bun
+docker export "$id" | tar -x -C /opt/regional/roots/bun --exclude='dev/*'
+docker rm "$id"
+```
+
+```json
+{
+  "native_linux": "/opt/regional/bin/regional-native-guest",
+  "toolchain": {"name": "bun", "root": "/opt/regional/roots/bun"},
+  "workspace_db": "/var/lib/regional/artifacts.sqlite",
+  "linux_isolation": {
+    "cgroup_root": "/sys/fs/cgroup/regional",
+    "memory_mib": 512,
+    "pids_max": 128,
+    "cpu_percent": 400
+  },
+  "tenants": ["demo"]
+}
+```
+
+`linux_isolation` is required here, because nothing else limits how much memory these runtimes take. The worker hashes the whole root once at startup. Install it where the worker cannot write, and do not change it while a worker runs.
+
+## Before it accepts work
+
 The worker runs one command at startup and exits if the host cannot provide the sandbox. There is no unrestricted fallback. Docker's default profile blocks the namespaces this needs.
 
-Both binaries are part of the execution fingerprint. Drain active attempts before changing them or switching guests.
+Every binary and the whole toolchain root are part of the execution fingerprint. Drain active attempts before changing them or switching guests.
 
 ## What a command gets
 
-- An in-memory root with BusyBox, `/work`, `/tmp` and a few devices. No host files, environment or processes.
-- No network. Sockets are denied and the namespace has no route.
+- An in-memory root with BusyBox or the read-only toolchain, `/work`, `/tmp` and a few devices. No other host files, and no host environment or processes.
+- No network. BusyBox commands cannot open sockets. Toolchain commands can use loopback inside their own namespace, so tests can start a server.
 - An ordinary user with no capabilities and no way to gain them.
 - A syscall allowlist. New kernel interfaces are denied until someone adds them.
-- At most 64 processes, 64 KiB per file, 16 MiB in each of `/work` and `/tmp`, and 64 MiB of address space per process.
+- With BusyBox and inline files, at most 64 processes, 64 KiB per file, 16 MiB in each of `/work` and `/tmp`, and 64 MiB of address space per process. Toolchains get larger limits, bounded by the cgroup.
 
-Everything a command starts is killed when it ends, including background processes and when the worker dies. Add [`linux_isolation`](../worker/README.md#linux-guest-isolation) for a hard limit on the memory and CPU of the whole command.
+A durable workspace is mounted as a private layer over the read-only copy. When the command ends, only the paths it touched go back to the worker, which checks and saves them with the result. Links must be relative and stay below their own directory, as in the embedded guest. A command that leaves another kind of link, a socket or a device fails without saving anything.
+
+Everything a command starts is killed when it ends, including background processes and when the worker dies. With BusyBox, add [`linux_isolation`](../worker/README.md#linux-guest-isolation) for a hard limit on the memory and CPU of the whole command.
 
 ## Test it
 
