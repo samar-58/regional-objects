@@ -64,6 +64,29 @@ docker rm "$id"
 
 `linux_isolation` is required here, because nothing else limits how much memory these runtimes take. The worker hashes the whole root once at startup. Install it where the worker cannot write, and do not change it while a worker runs.
 
+### Install npm packages
+
+With a Bun or Node toolchain and durable workspaces, start the [package gateway](../registry/README.md) and add this to the configuration.
+
+```json
+"packages": {
+  "registry": "/run/regional/registry.sock",
+  "cache": "/var/lib/regional/packages"
+}
+```
+
+An agent can then run `npm install` or `bun add`. Its workspace saves `package.json` and the lockfile, but not `node_modules`.
+
+Before each command the worker looks for a lockfile. The first time it sees one, it installs the packages itself in a separate sandbox, from the manifests alone. Every agent with the same manifests, lockfile and toolchain then shares that copy, read-only. What one command changes in `node_modules` is gone when it ends.
+
+- **Lockfiles:** `bun.lock` with Bun, `package-lock.json` with Node. Workspaces in a monorepo are included.
+- **A broken lockfile** does not stop a command. Its output starts with `[packages were not installed]` and the reason, so an agent can fix it.
+- **Limits:** `install_seconds` defaults to 300. `cache_gib` defaults to 20, and the least recently used installations go first.
+- **Edits go to disk** in the cache directory instead of memory. A command is stopped if less than 1 GiB is free there.
+- **A project that already saved its own `node_modules`** keeps it, and nothing is shared.
+
+The toolchain root needs an `/etc/hosts` file, which exported container images have.
+
 ### Allow longer commands
 
 Commands stop after 20 seconds unless you set `command_seconds`, up to 3600. The worker renews its claim every 15 seconds while a long command runs, so a lost worker is still replaced within about 35 seconds. The retry starts the command again from its original files. Nothing resumes partway.
@@ -81,7 +104,7 @@ Every binary and the whole toolchain root are part of the execution fingerprint.
 ## What a command gets
 
 - An in-memory root with BusyBox or the read-only toolchain, `/work`, `/tmp` and a few devices. No other host files, and no host environment or processes.
-- No network. BusyBox commands cannot open sockets. Toolchain commands can use loopback inside their own namespace, so tests can start a server.
+- No network, apart from the package gateway if you configure one. BusyBox commands cannot open sockets. Toolchain commands can use loopback inside their own namespace, so tests can start a server.
 - An ordinary user with no capabilities and no way to gain them.
 - A syscall allowlist. New kernel interfaces are denied until someone adds them.
 - With BusyBox and inline files, at most 64 processes, 64 KiB per file, 16 MiB in each of `/work` and `/tmp`, and 64 MiB of address space per process. Toolchains get larger limits, bounded by the cgroup.

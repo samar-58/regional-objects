@@ -11,6 +11,8 @@ mod guest;
 mod heartbeat;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+mod packages;
 mod routing;
 mod runtime;
 mod schedule;

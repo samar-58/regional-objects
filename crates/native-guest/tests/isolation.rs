@@ -108,6 +108,18 @@ fn a_full_root_is_read_only_and_reaches_only_its_own_loopback() {
     assert_eq!(result["text"], "read-only\nhidden\nisolated\n\n");
 }
 
+/// A root can have other filesystems mounted inside it. Run by hand after
+/// `sudo mount -t tmpfs -o mode=777 none /opt/inner`.
+#[test]
+#[ignore = "needs a filesystem mounted at /opt/inner"]
+fn filesystems_mounted_inside_a_root_are_read_only_too() {
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap();
+    assert!(mounts.contains(" /opt/inner "), "nothing is mounted there");
+    let command = "ls -d /opt/inner; touch /opt/inner/x 2>/dev/null || echo read-only";
+    let result = run_with(command, &["--root=/"]);
+    assert_eq!(result["text"], "/opt/inner\nread-only\n");
+}
+
 #[test]
 fn nothing_from_the_host_is_visible() {
     let seen = text("cat /proc/self/environ | tr '\\0' '\\n'; ls /; ls /proc | grep -c '^[0-9]'; grep Cap /proc/self/status; grep Seccomp: /proc/self/status");

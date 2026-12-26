@@ -50,6 +50,21 @@ The runs differ by more than the two systems do, so call it a tie. Four jobs eac
 
 [long.py](long.py) checks that long commands survive a server restart, a lost worker, cancellation and a timeout.
 
+## Installing packages
+
+[packages.py](packages.py) starts 30 agents on a React and TypeScript project with one lockfile. Each type-checks, tests and bundles it, eight at a time. Docker runs one container per agent, and each installs its own packages from the registry.
+
+| 30 agents | Native | Docker |
+| --- | ---: | ---: |
+| Installs | 1 | 30 |
+| Disk used by packages | 77 MiB | 2,030 MiB |
+| Host CPU | 191 s | 222 s |
+| Time until all finished | 48.5 s | 60.5 s |
+
+One run on the same Azure machine. Most of the time is TypeScript, which costs both sides the same. Containers can share a download cache or a prepared image, which would narrow the gap. These did not. [Raw result](results/packages.json)
+
+The drill also kills the worker during an install, adds a package, repairs a broken lockfile, and checks that a command can reach nothing but package downloads. It uses the real registry, so it is not in CI.
+
 ## Opening a large project
 
 [scale.py](scale.py) runs a short job on a project of 5,000 files.
@@ -71,7 +86,6 @@ The first row is a single job. The others are medians of ten.
 - One small project on one machine. It says nothing about large builds.
 - The Docker control keeps its own records in SQLite, but has no replicated or shared storage. The native run used local SQLite too.
 - The native guest and Docker both share the host kernel. This is not a comparison with hosted sandboxes, which usually isolate more strongly.
-- Package installs need a network, which neither side had.
 
 ## Run it
 
