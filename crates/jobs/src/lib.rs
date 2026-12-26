@@ -68,6 +68,8 @@ pub struct Queue {
     #[serde(default = "default_wait")]
     pub queue_timeout_seconds: u32,
     pub image_digest: Option<String>,
+    /// Report the longer limit of a worker that sets `command_seconds`.
+    pub timeout_seconds: Option<u32>,
 }
 fn default_wait() -> u32 {
     60
@@ -88,6 +90,12 @@ impl Queue {
         {
             return Err("invalid queue deadline or image digest");
         }
+        if self
+            .timeout_seconds
+            .is_some_and(|n| !(1..=3600).contains(&n))
+        {
+            return Err("timeout_seconds must be 1..3600");
+        }
         let (timeout_seconds, memory_mib) = match self.profile.as_str() {
             "busybox" => (20, 64),
             name => {
@@ -100,7 +108,7 @@ impl Queue {
             }
         };
         Ok(Limits {
-            timeout_seconds,
+            timeout_seconds: self.timeout_seconds.unwrap_or(timeout_seconds),
             memory_mib,
             command_bytes: MAX_COMMAND,
             log_bytes: 4096,

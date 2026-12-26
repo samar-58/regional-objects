@@ -362,6 +362,46 @@ mod tests {
     }
 
     #[test]
+    fn renewals_extend_only_the_live_attempt_and_stop_at_the_longest_command() {
+        let renew = |attempt: u8, now: i64| json!({"op":"offline_renew","call_id":"build:1","attempt":attempt,"now":now});
+        let mut db = queued();
+        assert_eq!(send(&mut db, renew(1, 101))["renewed"], false);
+        send(&mut db, claim(0, 101));
+        assert_eq!(send(&mut db, renew(2, 110))["renewed"], false);
+        assert_eq!(send(&mut db, renew(1, 116))["expires_at"], 151);
+        // Late and early clocks can neither shorten the lease nor backdate it.
+        assert_eq!(send(&mut db, renew(1, 110))["expires_at"], 151);
+        assert_eq!(send(&mut db, renew(1, 100))["renewed"], false);
+        assert_eq!(send(&mut db, renew(1, 131))["expires_at"], 166);
+        assert_eq!(alarms::list(&db).unwrap().len(), 1);
+        assert_eq!(alarms::list(&db).unwrap()[0].1, 166);
+
+        // A worker lost after renewing is replaced on the renewed schedule.
+        assert_eq!(fire(&mut db, 166)["status"], "pending");
+        assert_eq!(send(&mut db, renew(1, 167))["renewed"], false);
+        assert_eq!(send(&mut db, finish(1))["accepted"], false);
+        assert_eq!(send(&mut db, claim(1, 168))["claimed"], true);
+        let mut now = 168;
+        while send(&mut db, renew(2, now + 15))["renewed"] == true {
+            now += 15;
+        }
+        assert_eq!(now, 168 + MAX_RENEWED);
+        assert_eq!(send(&mut db, finish(2))["workspace"], root(2, "e"));
+        assert_eq!(send(&mut db, renew(2, now))["renewed"], false);
+        assert!(alarms::list(&db).unwrap().is_empty());
+
+        let mut db = queued();
+        send(&mut db, claim(0, 101));
+        send(&mut db, renew(1, 116));
+        send(&mut db, json!({"op":"cancel","run_id":"build"}));
+        assert_eq!(send(&mut db, renew(1, 131))["renewed"], false);
+        assert!(alarms::list(&db).unwrap().is_empty());
+    }
+
+    // The last 15-second step inside the 3,700 seconds an attempt may be held.
+    const MAX_RENEWED: i64 = 3690;
+
+    #[test]
     fn cancellation_removes_the_live_alarm_in_each_phase() {
         for phase in 0..=2 {
             let mut db = queued();

@@ -89,6 +89,11 @@ pub enum Command {
         image_digest: Option<String>,
         now: i64,
     },
+    OfflineRenew {
+        call_id: String,
+        attempt: u8,
+        now: i64,
+    },
     OfflineExpire {
         call_id: String,
         attempt: u8,
@@ -1102,6 +1107,11 @@ impl State {
                     profile.as_deref(),
                 )
             }
+            Command::OfflineRenew {
+                call_id,
+                attempt,
+                now,
+            } => self.renew_offline(tx, &call_id, attempt, now),
             Command::OfflineExpire { call_id, attempt } => {
                 self.expire_offline(tx, &call_id, attempt)
             }

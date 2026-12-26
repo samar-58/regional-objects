@@ -5,7 +5,7 @@
 //! the command started when init exits. The shell runs the untrusted text.
 use crate::{
     protocol::{
-        valid_applet, Failure, Files, Options, Outcome, Request, MAX_FILES, MAX_FILE_BYTES,
+        valid_applet, Excerpt, Failure, Files, Options, Outcome, Request, MAX_FILES, MAX_FILE_BYTES,
     },
     publish, seccomp,
 };
@@ -569,6 +569,7 @@ fn supervise(
     deadline: Instant,
 ) -> Result<(Vec<u8>, String), Failure> {
     let (mut captured, mut report) = (Vec::new(), Vec::new());
+    let mut excerpt = options.root.is_some().then(Excerpt::default);
     let mut open = [true, true];
     let mut buffer = [0; 64 * 1024];
     while open != [false, false] {
@@ -593,7 +594,10 @@ fn supervise(
         if entries[0].revents != 0 {
             let n = output.read(&mut buffer).context("read output")?;
             open[0] = n != 0;
-            captured.extend_from_slice(&buffer[..n]);
+            match &mut excerpt {
+                Some(excerpt) => excerpt.push(&buffer[..n]),
+                None => captured.extend_from_slice(&buffer[..n]),
+            }
             if captured.len() > MAX_CAPTURE_BYTES {
                 return Err(Failure::run(
                     "output_limit",
@@ -607,6 +611,7 @@ fn supervise(
             report.extend_from_slice(&buffer[..n]);
         }
     }
+    let captured = excerpt.map_or(captured, Excerpt::into_bytes);
     Ok((captured, String::from_utf8_lossy(&report).into_owned()))
 }
 
@@ -671,7 +676,11 @@ pub fn run(options: &Options, request: &Request) -> Result<Outcome, Failure> {
     let deadline = Instant::now() + options.timeout;
     let command = CString::new(request.command.as_str()).expect("validated command");
     // Bound CPU here so the worker can spawn this process without forking.
-    limit(libc::RLIMIT_CPU as _, 30).context("limit CPU time")?;
+    // The wall clock is the real limit. A parallel build can use every core.
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get() as u64);
+    let seconds = options.timeout.as_secs() + 10;
+    let cpu = if seconds > 30 { seconds * cores } else { 30 };
+    limit(libc::RLIMIT_CPU as _, cpu).context("limit CPU time")?;
     let full = options.root.is_some();
     let applets = match &options.applets {
         Some(names) => names.clone(),

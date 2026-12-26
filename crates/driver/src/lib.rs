@@ -137,6 +137,12 @@ pub trait WorkspaceShell {
     fn supports_tree(&self) -> bool {
         false
     }
+
+    /// Longest time one command may take, including starting and stopping it.
+    /// Anything over 30 seconds makes the driver renew its lease meanwhile.
+    fn command_limit(&self) -> Duration {
+        Duration::from_secs(30)
+    }
     fn tree_tool(
         &mut self,
         _tool: &Value,
@@ -230,6 +236,24 @@ fn run_cancelled(runtime: &mut impl Runtime, id: &str) -> bool {
     find("calls", "call_id", id)
         .and_then(|c| find("runs", "run_id", c["run_id"].as_str()?))
         .is_some_and(|r| r["status"] == "cancelled")
+}
+
+/// The owner's lease lasts 35 seconds. Leave room for clock rounding and a
+/// slow reply before assuming that it might have expired.
+const LEASE_CERTAIN: Duration = Duration::from_secs(33);
+const RENEW_EVERY: Duration = Duration::from_secs(15);
+/// A command this short finishes within its first lease.
+const UNRENEWED: Duration = Duration::from_secs(30);
+
+fn unix_seconds() -> Result<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|t| t.as_secs())
+        .map_err(|e| e.to_string())
+}
+
+fn renewal(id: &str, attempt: &Value, now: u64) -> Value {
+    json!({"op":"offline_renew","call_id":id,"attempt":attempt,"now":now})
 }
 
 enum Interrupt {
@@ -326,10 +350,9 @@ impl<R: Runtime, M: Model> Driver<R, M> {
             return Err("missing offline grant".into());
         };
         let image = shell.image_digest();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| e.to_string())?
-            .as_secs();
+        let limit = shell.command_limit();
+        let mut held = Instant::now();
+        let now = unix_seconds()?;
         let runtime = &mut self.runtime;
         let root = &state["workspace"];
         let mut request = json!({"op":"offline_claim",
@@ -367,20 +390,44 @@ impl<R: Runtime, M: Model> Driver<R, M> {
             .ok_or("missing workspace digest")?;
         let command = claim["command"].as_str().ok_or("missing command")?;
         let start = Instant::now();
+        let deadline = self.timeout.max(limit);
         let mut stopped = false;
         let mut stop = || {
-            stopped = stopped
-                || start.elapsed() >= self.timeout
-                || !runtime.inspect().is_ok_and(|view| {
-                    view["version"] == 1
-                        && view["calls"].as_array().is_some_and(|calls| {
+            stopped = stopped || start.elapsed() >= deadline;
+            if stopped {
+                return true;
+            }
+            match runtime.inspect() {
+                // Renewals move the expiry. The attempt number identifies the claim.
+                Ok(view) => {
+                    stopped = view["version"] != 1
+                        || !view["calls"].as_array().is_some_and(|calls| {
                             calls.iter().any(|c| {
                                 c["call_id"] == id
                                     && c["status"] == "started"
-                                    && c["offline"] == *pin
+                                    && c["offline"]["attempt"] == pin["attempt"]
                             })
-                        })
-                });
+                        });
+                }
+                // A long command can outlast a server restart. Its result is
+                // fenced either way, so carry on while the lease is certain.
+                Err(_) => stopped = limit <= UNRENEWED,
+            }
+            if !stopped && limit > UNRENEWED && held.elapsed() >= RENEW_EVERY {
+                let sent = Instant::now();
+                stopped = match unix_seconds()
+                    .and_then(|now| send(runtime, renewal(id, &pin["attempt"], now)))
+                {
+                    Ok(Receipt::Fresh(reply)) if reply["renewed"] == true => {
+                        held = sent;
+                        false
+                    }
+                    Ok(Receipt::Fresh(_)) => true,
+                    _ => false,
+                };
+            }
+            // Stop before the owner can hand the call to another worker.
+            stopped = stopped || held.elapsed() >= LEASE_CERTAIN;
             stopped
         };
         if stop() {
