@@ -49,6 +49,13 @@ enum Engine {
         #[cfg(target_os = "linux")]
         linux_isolation: Option<LinuxIsolation>,
     },
+    /// Runs the shell on the host kernel in fresh namespaces.
+    #[cfg(target_os = "linux")]
+    Native {
+        native_linux: PathBuf,
+        busybox: PathBuf,
+        linux_isolation: Option<LinuxIsolation>,
+    },
 }
 
 #[derive(Clone, Deserialize)]
@@ -65,6 +72,23 @@ pub(super) struct LinuxIsolation {
     pub memory_mib: NonZeroU32,
     pub pids_max: NonZeroU32,
     pub cpu_percent: NonZeroU32,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxIsolation {
+    fn fingerprint(&self, hash: &mut Sha256Context) {
+        hash.update(b"linux-seccomp-cgroup-v1");
+        hash.update(&self.memory_mib.get().to_le_bytes());
+        hash.update(&self.pids_max.get().to_le_bytes());
+        hash.update(&self.cpu_percent.get().to_le_bytes());
+    }
+
+    fn reserve(&self, cmd: &mut Command) -> std::result::Result<crate::linux::Group, GuestError> {
+        crate::linux::Group::reserve(self, cmd).map_err(|e| {
+            eprintln!("guest isolation setup failed: {e}");
+            GuestError::Invalid("Linux guest isolation unavailable")
+        })
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -90,6 +114,8 @@ impl Config {
     pub fn profile(&self) -> &'static str {
         match &self.engine {
             Engine::Node { .. } => "inline",
+            #[cfg(target_os = "linux")]
+            Engine::Native { .. } => "inline",
             Engine::Embedded { .. } => self
                 .toolchain()
                 .map_or("busybox", |tool| tool.deployment.mount.profile.name()),
@@ -228,6 +254,18 @@ impl Config {
                     return Err("workspace_db must be an absolute file path".into());
                 }
             }
+            #[cfg(target_os = "linux")]
+            Engine::Native {
+                native_linux,
+                busybox,
+                linux_isolation,
+            } => {
+                absolute(native_linux)?;
+                absolute(busybox)?;
+                if let Some(policy) = linux_isolation {
+                    crate::linux::validate(policy).map_err(|e| format!("linux_isolation: {e}"))?;
+                }
+            }
         }
         config.validate_toolchain()?;
         for name in &config.tenants {
@@ -268,7 +306,33 @@ impl Config {
         config.image_digest = config
             .fingerprint()
             .map_err(|e| format!("offline guest deployment: {e}"))?;
+        #[cfg(target_os = "linux")]
+        config.probe_native()?;
         Ok(config)
+    }
+
+    /// Whether this host allows the native sandbox depends on its kernel policy.
+    /// Find out before claiming work instead of failing every command.
+    #[cfg(target_os = "linux")]
+    fn probe_native(&self) -> Result<()> {
+        if !matches!(self.engine, Engine::Native { .. }) {
+            return Ok(());
+        }
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let digest = regional_agent::workspace_digest(&BTreeMap::new());
+        let result = Shell::new(self, "probe", shutdown).execute(
+            "echo ready",
+            &json!({}),
+            &digest,
+            &mut || false,
+        )?;
+        if result.exit_code != 0 || result.text != "ready\n" {
+            return Err(format!(
+                "native_linux cannot start a sandbox on this host: {}",
+                result.text
+            ));
+        }
+        Ok(())
     }
 
     // Hash the installed bytes once per immutable deployment. Exclude absolute
@@ -349,16 +413,27 @@ impl Config {
                 }
                 #[cfg(target_os = "linux")]
                 if let Some(policy) = linux_isolation {
-                    hash.update(b"linux-seccomp-cgroup-v1");
-                    hash.update(&policy.memory_mib.get().to_le_bytes());
-                    hash.update(&policy.pids_max.get().to_le_bytes());
-                    hash.update(&policy.cpu_percent.get().to_le_bytes());
+                    policy.fingerprint(&mut hash);
                 }
                 // This executable embeds the SDK, Wasm and shared runner modules.
                 hash_file(&mut hash, "embedded_v8", embedded_v8)?;
                 return Ok(encode_hex(hash.finish().as_ref()));
             }
             Engine::Node { node, package_dir } => (node, package_dir),
+            #[cfg(target_os = "linux")]
+            Engine::Native {
+                native_linux,
+                busybox,
+                linux_isolation,
+            } => {
+                hash.update(b"linux-native-v1");
+                if let Some(policy) = linux_isolation {
+                    policy.fingerprint(&mut hash);
+                }
+                hash_file(&mut hash, "native_linux", native_linux)?;
+                hash_file(&mut hash, "busybox", busybox)?;
+                return Ok(encode_hex(hash.finish().as_ref()));
+            }
         };
         hash_file(&mut hash, "node", node)?;
         let mut names = vec![
@@ -520,10 +595,7 @@ impl Config {
                 }
                 #[cfg(target_os = "linux")]
                 if let Some(policy) = linux_isolation {
-                    group = Some(crate::linux::Group::reserve(policy, &mut cmd).map_err(|e| {
-                        eprintln!("guest isolation setup failed: {e}");
-                        GuestError::Invalid("Linux guest isolation unavailable")
-                    })?);
+                    group = Some(policy.reserve(&mut cmd)?);
                 }
                 if let Some(policy) = macos_isolation {
                     cmd.arg("--macos-sandbox");
@@ -531,6 +603,22 @@ impl Config {
                 }
                 if self.baseline_only() {
                     cmd.arg("--wasm-baseline-only");
+                }
+                cmd
+            }
+            #[cfg(target_os = "linux")]
+            Engine::Native {
+                native_linux,
+                busybox,
+                linux_isolation,
+            } => {
+                if preboot {
+                    return Err("the native guest has nothing to preboot".into());
+                }
+                let mut cmd = Command::new(native_linux);
+                cmd.arg(format!("--busybox={}", busybox.display()));
+                if let Some(policy) = linux_isolation {
+                    group = Some(policy.reserve(&mut cmd)?);
                 }
                 cmd
             }

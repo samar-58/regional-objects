@@ -211,6 +211,10 @@ The child joins its group before exec, drops inherited worker descriptors and re
 
 Use an immutable, matching worker and runner. The policy and all three positive limits enter the execution fingerprint. The cgroup path can vary between machines. Drain active calls before changing limits. A missing controller or invalid root fails startup. A failed reservation, detected guest OOM kill or denied task creation returns exit 125 and discards private edits. Setup errors never trigger an unrestricted fallback. Omitting the setting retains the existing execution path.
 
+### Native Linux guest
+
+For short BusyBox commands with inline files, the [native guest](../native-guest/README.md) replaces the emulated machine with a kernel sandbox. It uses far less CPU per command and shares the host kernel. Set `native_linux` and `busybox` instead of `embedded_v8`. It accepts `linux_isolation` and rejects toolchains, preboot and `workspace_db`.
+
 ### Single-use BusyBox preboot
 
 Set `preboot_idle_ms` from 1 to 10,000 on an embedded BusyBox configuration to keep one booted guest ready after a command. The worker rejects it with the Node SDK host, a developer toolchain or a non-Unix host.

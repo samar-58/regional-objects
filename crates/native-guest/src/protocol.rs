@@ -1,0 +1,231 @@
+//! The request, result and limits of `guest-shell/src/protocol.mjs`.
+use serde::Deserialize;
+use serde_json::json;
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+
+pub const MAX_FILES: usize = 64;
+pub const MAX_FILE_BYTES: usize = 4096;
+pub const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
+const MAX_COMMAND_BYTES: usize = 4096;
+const MAX_TEXT_BYTES: usize = 4096;
+
+pub type Files = BTreeMap<String, String>;
+
+#[derive(Debug)]
+pub struct Failure {
+    pub code: &'static str,
+    pub message: String,
+    pub exit: u8,
+}
+
+impl Failure {
+    pub fn request(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            exit: 2,
+        }
+    }
+
+    pub fn run(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            exit: 3,
+        }
+    }
+
+    pub fn encode(&self) -> String {
+        json!({"error": self.code, "message": self.message}).to_string()
+    }
+}
+
+pub struct Options {
+    pub timeout: Duration,
+    pub memory_mib: u64,
+    pub busybox: PathBuf,
+}
+
+impl Options {
+    pub fn parse(args: impl Iterator<Item = String>) -> Result<Self, Failure> {
+        let mut options = Self {
+            timeout: Duration::from_secs(20),
+            memory_mib: 64,
+            busybox: "/bin/busybox".into(),
+        };
+        for arg in args {
+            let number = |low: u64, high: u64| {
+                arg.split_once('=')
+                    .and_then(|(_, n)| n.parse().ok())
+                    .filter(|n| (low..=high).contains(n))
+                    .ok_or_else(|| {
+                        Failure::request(
+                            "invalid_request",
+                            format!("{arg:?} must be {low}..{high}"),
+                        )
+                    })
+            };
+            match arg.split_once('=').map_or(arg.as_str(), |(name, _)| name) {
+                "--timeout-ms" => options.timeout = Duration::from_millis(number(100, 600_000)?),
+                "--memory-mib" => options.memory_mib = number(32, 512)?,
+                "--busybox" => options.busybox = arg["--busybox=".len()..].into(),
+                // These tune or restrict the emulated guest. Isolation here is
+                // always on and there is no translator to disable.
+                "--no-jit" | "--linux-sandbox" if !arg.contains('=') => {}
+                _ => {
+                    return Err(Failure::request(
+                        "invalid_request",
+                        format!("unknown argument {arg:?}"),
+                    ))
+                }
+            }
+        }
+        Ok(options)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub command: String,
+    pub files: Files,
+}
+
+impl Request {
+    pub fn parse(bytes: &[u8]) -> Result<Self, Failure> {
+        let invalid = |message: &str| Failure::request("invalid_request", message);
+        if bytes.len() > MAX_REQUEST_BYTES {
+            return Err(invalid("request is too large"));
+        }
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| Failure::request("encoding", "request is not valid UTF-8"))?;
+        let request: Self = serde_json::from_str(text)
+            .map_err(|_| invalid("request must be one object with a command and text files"))?;
+        if request.command.trim().is_empty() {
+            return Err(invalid("command must be a non-empty string"));
+        }
+        if request.command.contains('\0') {
+            return Err(invalid("command contains a NUL byte"));
+        }
+        if request.command.len() > MAX_COMMAND_BYTES {
+            return Err(invalid("command is too long"));
+        }
+        validate(&request.files).map_err(|(code, message)| Failure::request(code, message))?;
+        Ok(request)
+    }
+}
+
+fn valid_path(path: &str) -> bool {
+    path.len() <= 240
+        && path.split('/').all(|s| {
+            (1..=64).contains(&s.len())
+                && s != "."
+                && s != ".."
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+}
+
+pub fn validate(files: &Files) -> Result<(), (&'static str, String)> {
+    if files.len() > MAX_FILES {
+        return Err(("file_limit", format!("more than {MAX_FILES} files")));
+    }
+    for (path, text) in files {
+        if !valid_path(path) {
+            return Err(("path", format!("{path:?} is not a valid file key")));
+        }
+        if text.len() > MAX_FILE_BYTES {
+            return Err((
+                "file_limit",
+                format!("{path} exceeds {MAX_FILE_BYTES} bytes"),
+            ));
+        }
+        for (i, _) in path.match_indices('/') {
+            if files.contains_key(&path[..i]) {
+                return Err((
+                    "path",
+                    format!("{} is both a file and a directory", &path[..i]),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub struct Outcome {
+    pub output: Vec<u8>,
+    pub exit_code: u8,
+    pub files: Files,
+}
+
+impl Outcome {
+    pub fn encode(self) -> Result<String, Failure> {
+        validate(&self.files).map_err(|(code, message)| Failure::run(code, message))?;
+        let text = String::from_utf8_lossy(&self.output);
+        let mut end = text.len().min(MAX_TEXT_BYTES);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        Ok(
+            json!({"text": &text[..end], "exit_code": self.exit_code, "files": self.files})
+                .to_string(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options(args: &[&str]) -> Result<Options, Failure> {
+        Options::parse(args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn arguments_are_bounded_and_unknown_ones_are_rejected() {
+        let parsed = options(&["--timeout-ms=1500", "--memory-mib=128", "--busybox=/b"]).unwrap();
+        assert_eq!(parsed.timeout, Duration::from_millis(1500));
+        assert_eq!((parsed.memory_mib, parsed.busybox), (128, "/b".into()));
+        for bad in [
+            "--timeout-ms=99",
+            "--timeout-ms",
+            "--memory-mib=513",
+            "--net=on",
+            "--tree",
+            "--no-jit=1",
+        ] {
+            assert_eq!(options(&[bad]).err().unwrap().exit, 2, "{bad}");
+        }
+    }
+
+    #[test]
+    fn requests_follow_the_shared_grammar() {
+        let code = |s: &str| Request::parse(s.as_bytes()).err().map(|f| f.code);
+        assert_eq!(code(r#"{"command":"ls","files":{"a/b":"x"}}"#), None);
+        for (request, expected) in [
+            (r#"{"command":" ","files":{}}"#, "invalid_request"),
+            (r#"{"command":"a\u0000b","files":{}}"#, "invalid_request"),
+            (
+                r#"{"command":"ls","files":{},"cwd":"/"}"#,
+                "invalid_request",
+            ),
+            (r#"{"command":"ls","files":{"a/../b":""}}"#, "path"),
+            (r#"{"command":"ls","files":{"a":"","a/b":""}}"#, "path"),
+            (r#"{"command":"ls","files":{"":""}}"#, "path"),
+        ] {
+            assert_eq!(code(request), Some(expected), "{request}");
+        }
+    }
+
+    #[test]
+    fn output_is_cut_on_a_character_boundary() {
+        let outcome = Outcome {
+            output: [b"a".as_slice(), "é".repeat(3000).as_bytes()].concat(),
+            exit_code: 7,
+            files: Files::new(),
+        };
+        let value: serde_json::Value = serde_json::from_str(&outcome.encode().unwrap()).unwrap();
+        assert_eq!(value["text"].as_str().unwrap().len(), 4095);
+        assert_eq!(value["exit_code"], 7);
+    }
+}

@@ -184,14 +184,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--bin-dir", type=Path, help="use existing binaries instead of building")
     parser.add_argument("--pause", type=float, default=1.2, help="seconds between steps (default 1.2)")
+    parser.add_argument("--native", type=Path, metavar="BUSYBOX",
+                        help="use the native Linux guest from --bin-dir with this static BusyBox")
     args = parser.parse_args()
     node, guest = shutil.which("node"), ROOT / "guest-shell"
-    if not node or not (guest / "node_modules/unkernel").is_dir():
+    if args.native:
+        if not args.bin_dir:
+            parser.error("--native requires --bin-dir")
+        engine = {"native_linux": str((args.bin_dir / "regional-native-guest").resolve(strict=True)),
+                  "busybox": str(args.native.resolve(strict=True))}
+    elif not node or not (guest / "node_modules/unkernel").is_dir():
         raise SystemExit("Install Node 24.6 or later, then run npm ci --ignore-scripts --prefix guest-shell")
+    else:
+        engine = {"node": node, "package_dir": str(guest)}
     os.umask(0o077)
     bins = binaries(args.bin_dir)
     with tempfile.TemporaryDirectory(prefix="ro-crash-") as directory:
-        demo(Path(directory), bins, {"node": node, "package_dir": str(guest)}, Screen(max(0, args.pause)))
+        demo(Path(directory), bins, engine, Screen(max(0, args.pause)))
 
 
 if __name__ == "__main__":
