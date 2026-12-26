@@ -215,6 +215,38 @@ fn put_busybox(busybox: &File, applets: &[String]) -> io::Result<()> {
     Ok(())
 }
 
+/// Make a mount and everything mounted below it read-only. An ordinary remount
+/// would leave the inner ones writable.
+fn read_only_tree(path: &str) -> io::Result<()> {
+    #[repr(C)]
+    struct Attributes {
+        set: u64,
+        clear: u64,
+        propagation: u64,
+        namespace: u64,
+    }
+    let attributes = Attributes {
+        set: libc::MOUNT_ATTR_RDONLY | libc::MOUNT_ATTR_NOSUID | libc::MOUNT_ATTR_NODEV,
+        clear: 0,
+        propagation: 0,
+        namespace: 0,
+    };
+    let path = CString::new(path).expect("static mount text");
+    // SAFETY: the path is terminated and the kernel copies the attributes,
+    // whose size is passed along.
+    check(unsafe {
+        libc::syscall(
+            libc::SYS_mount_setattr,
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::AT_RECURSIVE,
+            &attributes,
+            std::mem::size_of::<Attributes>(),
+        )
+    } as libc::c_int)
+    .map(drop)
+}
+
 /// Expose the installed root read-only. The guest supplies its own versions of
 /// the directories a running system changes.
 fn put_root(root: &File) -> io::Result<()> {
@@ -237,13 +269,10 @@ fn put_root(root: &File) -> io::Result<()> {
             symlink(fs::read_link(entry.path())?, target)?;
         } else if kind.is_dir() {
             fs::create_dir(&target)?;
-            mount(&format!("{source}/{name}"), &target, "", libc::MS_BIND, "")?;
-            let flags = libc::MS_REMOUNT
-                | libc::MS_BIND
-                | libc::MS_RDONLY
-                | libc::MS_NOSUID
-                | libc::MS_NODEV;
-            mount("", &target, "", flags, "")?;
+            let source = format!("{source}/{name}");
+            // Linux refuses to share a directory without what is mounted in it.
+            mount(&source, &target, "", libc::MS_BIND | libc::MS_REC, "")?;
+            read_only_tree(&target)?;
         }
     }
     Ok(())
