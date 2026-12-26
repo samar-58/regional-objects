@@ -1,5 +1,5 @@
 //! Small results derived from one published snapshot. The slot owns the
-//! lifetime and invalidates both entries together with the local revision.
+//! lifetime and invalidates every entry together with the local revision.
 
 use std::sync::{Arc, Weak};
 
@@ -27,6 +27,7 @@ impl Worker {
 #[derive(Default)]
 pub(crate) struct ReadCache {
     inspection: Option<(Weak<dyn Handler>, Value)>,
+    run: Option<(String, Value)>,
     receipt: Option<Stored>,
 }
 
@@ -47,6 +48,24 @@ impl CachedRead<Value> for Inspection<'_> {
     fn remember(&self, reads: &mut ReadCache, value: &Value) {
         if remaining_budget(8 * 1024, value).is_some() {
             reads.inspection = Some((Arc::downgrade(self.0), value.clone()));
+        }
+    }
+}
+
+/// One agent run by ID. Clients poll this while a command executes.
+pub(super) struct Run<'a>(pub &'a str);
+
+impl CachedRead<Option<Value>> for Run<'_> {
+    fn lookup(&self, reads: &ReadCache) -> Option<Option<Value>> {
+        let (id, value) = reads.run.as_ref()?;
+        (id == self.0).then(|| Some(value.clone()))
+    }
+
+    fn remember(&self, reads: &mut ReadCache, value: &Option<Value>) {
+        if let Some(value) = value {
+            if remaining_budget(8 * 1024, value).is_some() {
+                reads.run = Some((self.0.to_owned(), value.clone()));
+            }
         }
     }
 }
