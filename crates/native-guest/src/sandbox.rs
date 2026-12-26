@@ -7,7 +7,7 @@ use crate::{
     protocol::{
         valid_applet, Excerpt, Failure, Files, Options, Outcome, Request, MAX_FILES, MAX_FILE_BYTES,
     },
-    publish, seccomp,
+    publish, registry, seccomp,
 };
 use std::{
     collections::HashSet,
@@ -249,23 +249,35 @@ fn put_root(root: &File) -> io::Result<()> {
 
 /// Layer private, in-memory edits over the read-only checkout. The returned
 /// directory holds `upper` and `mounted`, and stays outside the guest's root.
-fn put_checkout(checkout: &File, full: bool) -> io::Result<File> {
-    let size = if full { "512m" } else { "64m" };
+fn put_checkout(
+    checkout: &File,
+    packages: Option<&File>,
+    edits: Option<File>,
+    full: bool,
+) -> io::Result<File> {
     let private = libc::MS_NOSUID | libc::MS_NODEV;
-    let options = format!("size={size},nr_inodes=70000,mode=700");
-    mount("edits", ROOT, "tmpfs", private, &options)?;
-    for dir in ["upper", "work", "mounted"] {
-        fs::create_dir(format!("{ROOT}/{dir}"))?;
-    }
-    let edits = directory(Path::new(ROOT))?;
+    let edits = match edits {
+        Some(edits) => edits,
+        None => {
+            let size = if full { "512m" } else { "64m" };
+            let options = format!("size={size},nr_inodes=70000,mode=700");
+            mount("edits", ROOT, "tmpfs", private, &options)?;
+            directory(Path::new(ROOT))?
+        }
+    };
     let layer = descriptor(&edits);
-    let options = format!(
-        "userxattr,xino=off,lowerdir={},upperdir={layer}/upper,workdir={layer}/work",
-        descriptor(checkout)
-    );
+    for dir in ["upper", "work", "mounted"] {
+        fs::create_dir(format!("{layer}/{dir}"))?;
+    }
+    let mut lower = descriptor(checkout);
+    if let Some(packages) = packages {
+        lower = format!("{lower}:{}", descriptor(packages));
+    }
+    let options =
+        format!("userxattr,xino=off,lowerdir={lower},upperdir={layer}/upper,workdir={layer}/work");
     mount(
         "work",
-        &format!("{ROOT}/mounted"),
+        &format!("{layer}/mounted"),
         "overlay",
         private,
         &options,
@@ -287,10 +299,17 @@ fn build_root(options: &Options, applets: &[String], files: &Files) -> io::Resul
         None => (Some(File::open(&options.busybox)?), None),
     };
     let checkout = options.checkout.as_deref().map(directory).transpose()?;
+    let packages = options.packages.as_deref().map(directory).transpose()?;
+    let kept = options.edits.as_deref().map(directory).transpose()?;
     let private = libc::MS_NOSUID | libc::MS_NODEV;
     mount("", "/", "", libc::MS_REC | libc::MS_PRIVATE, "")?;
     let edits = match &checkout {
-        Some(checkout) => Some(put_checkout(checkout, root.is_some())?),
+        Some(checkout) => Some(put_checkout(
+            checkout,
+            packages.as_ref(),
+            kept,
+            root.is_some(),
+        )?),
         None => None,
     };
     mount(
@@ -439,14 +458,18 @@ fn change_root() -> io::Result<()> {
     mount("", "/", "", read_only, "")
 }
 
+/// Everything the shell's process needs, prepared before the first fork.
+struct Plan<'a> {
+    command: &'a CStr,
+    shell: &'a CStr,
+    limits: Limits,
+    environment: Vec<&'static CStr>,
+    filter: Vec<libc::sock_filter>,
+}
+
 /// Runs in the shell's process. Only returns on failure.
-fn become_shell(
-    command: &CStr,
-    output: &File,
-    shell: &CStr,
-    limits: &Limits,
-    filter: &[libc::sock_filter],
-) -> io::Result<()> {
+fn become_shell(plan: &Plan, output: &File) -> io::Result<()> {
+    let Plan { limits, .. } = plan;
     std::env::set_current_dir("/work")?;
     let null_device = File::open("/dev/null")?;
     // SAFETY: plain descriptor and signal calls on live values.
@@ -480,30 +503,24 @@ fn become_shell(
         c"-c".as_ptr(),
         c"eval \"$1\"".as_ptr(),
         c"sh".as_ptr(),
-        command.as_ptr(),
+        plan.command.as_ptr(),
         null(),
     ];
-    let mut environment = [null(); ENVIRONMENT.len() + 1];
-    for (slot, value) in environment.iter_mut().zip(ENVIRONMENT) {
-        *slot = value.as_ptr();
-    }
-    seccomp::install(filter)?;
+    let environment: Vec<_> = plan
+        .environment
+        .iter()
+        .map(|value| value.as_ptr())
+        .chain([null()])
+        .collect();
+    seccomp::install(&plan.filter)?;
     // SAFETY: both arrays are null-terminated and hold live C strings.
-    unsafe { libc::execve(shell.as_ptr(), argv.as_ptr(), environment.as_ptr()) };
+    unsafe { libc::execve(plan.shell.as_ptr(), argv.as_ptr(), environment.as_ptr()) };
     Err(io::Error::last_os_error())
 }
 
 /// PID 1 of the command. Never returns. An 'E' record reports failed setup and
 /// an 'X' record carries the shell's exit code.
-fn init(
-    command: &CStr,
-    output: File,
-    mut status: File,
-    alive: File,
-    shell: &CStr,
-    limits: &Limits,
-    filter: &[libc::sock_filter],
-) -> ! {
+fn init(plan: &Plan, output: File, mut status: File, alive: File) -> ! {
     let result = (|| {
         // SAFETY: plain process controls and a live poll entry.
         unsafe {
@@ -523,7 +540,7 @@ fn init(
         // SAFETY: this process has one thread.
         let child = check(unsafe { libc::fork() })?;
         if child == 0 {
-            become_shell(command, &output, shell, limits, filter)?;
+            become_shell(plan, &output)?;
         }
         drop(output);
         drop_capabilities()?;
@@ -687,13 +704,31 @@ pub fn run(options: &Options, request: &Request) -> Result<Outcome, Failure> {
         None if full => Vec::new(),
         None => list_applets(&options.busybox)?,
     };
-    let filter = seccomp::program(full);
-    let limits = Limits::new(options);
-    let shell = if full { c"/bin/sh" } else { c"/bin/busybox" };
+    let mut environment = ENVIRONMENT.to_vec();
+    if options.registry.is_some() {
+        environment.extend(registry::ENVIRONMENT);
+    }
+    let plan = Plan {
+        command: &command,
+        shell: if full { c"/bin/sh" } else { c"/bin/busybox" },
+        limits: Limits::new(options),
+        environment,
+        filter: seccomp::program(full),
+    };
 
+    // Reach the gateway while the host's filesystem is still visible.
+    let gateway = options
+        .registry
+        .as_deref()
+        .map(registry::connect)
+        .transpose()
+        .context("reach the package gateway")?;
     isolate()?;
     if full {
         raise_loopback().context("raise loopback")?;
+    }
+    if let Some(gateway) = &gateway {
+        registry::offer(gateway).context("offer the package gateway a listener")?;
     }
     let edits = build_root(options, &applets, &request.files).context("build guest root")?;
     let (output, output_writer) = pipe().context("create pipe")?;
@@ -703,15 +738,7 @@ pub fn run(options: &Options, request: &Request) -> Result<Outcome, Failure> {
     let child = check(unsafe { libc::fork() }).context("start guest")?;
     if child == 0 {
         drop(alive_writer);
-        init(
-            &command,
-            output_writer,
-            status_writer,
-            alive,
-            shell,
-            &limits,
-            &filter,
-        );
+        init(&plan, output_writer, status_writer, alive);
     }
     let guest = Guest(child);
     drop((output_writer, status_writer));
@@ -728,7 +755,8 @@ pub fn run(options: &Options, request: &Request) -> Result<Outcome, Failure> {
     let mut files = Files::new();
     // Init's pivot_root moved this process to the guest root as well.
     match edits {
-        Some(edits) => publish::edits(&edits)?,
+        Some(_) if options.keep_edits => {}
+        Some(edits) => publish::edits(&edits, options.registry.is_some())?,
         None => collect(Path::new("/work"), "", &mut files)?,
     }
     Ok(Outcome {

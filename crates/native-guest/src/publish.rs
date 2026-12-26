@@ -29,6 +29,7 @@ fn failed(step: &str, error: impl std::fmt::Display) -> Failure {
 /// The worker's private view of the attempt, starting from the pinned input.
 struct Workspace {
     replies: StdinLock<'static>,
+    skip_packages: bool,
 }
 
 impl Workspace {
@@ -134,6 +135,11 @@ impl Workspace {
             }
         }
         for name in names(edited)?.intersection(&merged) {
+            // Rebuilt from the lockfile when needed. A project that already
+            // saved its own copy keeps managing it.
+            if self.skip_packages && name == "node_modules" && !old.contains_key(name) {
+                continue;
+            }
             let child = format!("{path}/{name}");
             let meta = fs::symlink_metadata(format!("{WORK}{child}"))
                 .map_err(|e| failed("inspect output", e))?;
@@ -195,7 +201,7 @@ fn names(dir: &Path) -> Result<BTreeSet<String>, Failure> {
         .collect()
 }
 
-pub fn edits(upper: &File) -> Result<(), Failure> {
+pub fn edits(upper: &File, skip_packages: bool) -> Result<(), Failure> {
     // The layer has no path in the guest root. Reach it by descriptor.
     // SAFETY: the descriptor stays open for this call.
     if unsafe { libc::fchdir(upper.as_raw_fd()) } != 0 {
@@ -203,6 +209,7 @@ pub fn edits(upper: &File) -> Result<(), Failure> {
     }
     let mut workspace = Workspace {
         replies: io::stdin().lock(),
+        skip_packages,
     };
     workspace.sync("", Path::new("."), true)
 }

@@ -50,6 +50,14 @@ pub struct Options {
     pub root: Option<PathBuf>,
     /// A read-only checkout of the workspace. Edits return over the pipe.
     pub checkout: Option<PathBuf>,
+    /// Installed packages to show below the checkout.
+    pub packages: Option<PathBuf>,
+    /// An empty host directory for edits, instead of memory.
+    pub edits: Option<PathBuf>,
+    /// Leave the edits there for the caller and publish nothing.
+    pub keep_edits: bool,
+    /// The package gateway's socket. Installed packages are then never saved.
+    pub registry: Option<PathBuf>,
 }
 
 impl Options {
@@ -61,6 +69,10 @@ impl Options {
             applets: None,
             root: None,
             checkout: None,
+            packages: None,
+            edits: None,
+            keep_edits: false,
+            registry: None,
         };
         let mut tree = false;
         for arg in args {
@@ -82,6 +94,10 @@ impl Options {
                 "--busybox" if !value.is_empty() => options.busybox = value.into(),
                 "--root" if !value.is_empty() => options.root = Some(value.into()),
                 "--checkout" if !value.is_empty() => options.checkout = Some(value.into()),
+                "--packages" if !value.is_empty() => options.packages = Some(value.into()),
+                "--edits" if !value.is_empty() => options.edits = Some(value.into()),
+                "--keep-edits" if !arg.contains('=') => options.keep_edits = true,
+                "--registry" if !value.is_empty() => options.registry = Some(value.into()),
                 "--tree" if !arg.contains('=') => tree = true,
                 "--applets" => {
                     let names: Vec<_> = value.split(',').collect();
@@ -105,6 +121,17 @@ impl Options {
             return Err(Failure::request(
                 "invalid_request",
                 "--tree and --checkout must be used together",
+            ));
+        }
+        let mounted = options.root.is_some() && options.checkout.is_some();
+        let needs_mount = options.packages.is_some()
+            || options.edits.is_some()
+            || options.registry.is_some()
+            || options.keep_edits;
+        if needs_mount && !mounted || options.keep_edits && options.edits.is_none() {
+            return Err(Failure::request(
+                "invalid_request",
+                "packages require a toolchain and a mounted workspace",
             ));
         }
         Ok(options)
@@ -284,6 +311,9 @@ mod tests {
             "--tree",
             "--checkout=/c",
             "--root",
+            "--registry=/r",
+            "--packages=/p",
+            "--keep-edits",
             "--no-jit=1",
             "--busybox",
             "--applets",
