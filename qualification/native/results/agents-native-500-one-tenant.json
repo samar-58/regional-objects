@@ -1,0 +1,20 @@
+{
+  "backend": "native",
+  "tenants": 1,
+  "work": "bun test and bundle",
+  "agents": 500,
+  "average_think_seconds": 10,
+  "builds": 1980,
+  "seconds": 55.0,
+  "latency": {
+    "samples": 1980,
+    "median_ms": 178.0,
+    "p95_ms": 441.3,
+    "max_ms": 1033.6
+  },
+  "host_cpu_ms_per_build": 69.3,
+  "host_cores_used": 2.49,
+  "waiting_memory_mib": 125,
+  "waiting_cores": 0.008,
+  "working_memory_mib": 301
+}

@@ -293,7 +293,7 @@ fn run() -> Result<()> {
     let pause = env::var_os("REGIONAL_PAUSE_FILE").map(PathBuf::from);
     let mode = Mode::load()?;
     let dispatch = routing::Dispatch::load()?;
-    let mut scheduler = schedule::Schedule::load(&dispatch)?;
+    let mut scheduler = schedule::Schedule::load(&dispatch, parallel)?;
     #[cfg(feature = "github")]
     let github = github::load()?;
     #[cfg(not(feature = "github"))]
@@ -360,7 +360,7 @@ fn run() -> Result<()> {
                                 ..tools
                             };
                             let shutdown = stop.clone();
-                            let finish = discovery.track(&mut active, tenant, key.clone());
+                            let finish = discovery.track(&mut active, key.clone());
                             scope.spawn(move || {
                                 let progress = turn(runtime, &key, mode, tools, shutdown)
                                     .unwrap_or_else(|e| {

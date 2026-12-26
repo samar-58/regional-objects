@@ -14,6 +14,7 @@ The [CI workflow](../.github/workflows/rust.yml) runs the Rust workspace, the Li
 | 10,000 sleeping agents use 22 MiB, and one wakes in about 0.4 s | [Sleeping agents](../qualification/fleet/README.md) |
 | The native Linux guest saves the same files as the embedded one, and a Bun repair uses less CPU than Docker | [Native builds](../qualification/native/README.md) |
 | 100,000 sleeping objects need no running process | [Density report](../qualification/density/REPORT.md) |
+| A command longer than its lease survives a server restart, and a lost worker is replaced in about 35 seconds | [Long command drill](../qualification/native/long.py) |
 | A backup restores onto a fresh disk | [Workspace recovery](../qualification/unkernel/workspace-recovery.md) |
 
 Most measurements come from one Apple M2 laptop with other work running. Treat them as evidence for that setup.
@@ -22,7 +23,7 @@ Most measurements come from one Apple M2 laptop with other work running. Treat t
 
 - **A command can run twice.** Only one result is saved. Commands in the default sandbox have no network, so a repeat has no outside effect. A model or provider call with an uncertain outcome is marked unknown and waits for an operator.
 - **Recovery takes about 35 seconds.** A dead worker's lease has to expire before the retry starts. A command gets two attempts.
-- **Commands are short.** Each one has a 20-second budget and no internet access. Results are capped at 4 KiB of text.
+- **Commands are offline.** They have no internet access, and results are capped at 4 KiB of text. Each has a 20-second budget. The native Linux guest can [allow up to an hour](../crates/native-guest/README.md#allow-longer-commands).
 - **One trusted operator.** The personal launcher uses a single token that can replace every workspace, with no memory limit per guest. Hostile tenants are out of scope.
 - **Browser previews are experimental.** They are off by default, and a blank page can still pass.
 

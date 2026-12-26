@@ -77,7 +77,7 @@ impl Options {
             };
             let (name, value) = arg.split_once('=').unwrap_or((&arg, ""));
             match name {
-                "--timeout-ms" => options.timeout = Duration::from_millis(number(100, 600_000)?),
+                "--timeout-ms" => options.timeout = Duration::from_millis(number(100, 3_600_000)?),
                 "--memory-mib" => options.memory_mib = number(32, 512)?,
                 "--busybox" if !value.is_empty() => options.busybox = value.into(),
                 "--root" if !value.is_empty() => options.root = Some(value.into()),
@@ -189,6 +189,54 @@ pub fn validate(files: &Files) -> Result<(), (&'static str, String)> {
     Ok(())
 }
 
+/// Output of a command that may run for a long time. Keeps the start and the
+/// end, where a build or test reports what went wrong.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+pub struct Excerpt {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    total: usize,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Excerpt {
+    const HEAD: usize = 1024;
+    const TAIL: usize = MAX_TEXT_BYTES;
+
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.total += bytes.len();
+        let room = (Self::HEAD - self.head.len()).min(bytes.len());
+        self.head.extend_from_slice(&bytes[..room]);
+        self.tail.extend_from_slice(&bytes[room..]);
+        if self.tail.len() > 16 * Self::TAIL {
+            self.tail.drain(..self.tail.len() - Self::TAIL);
+        }
+    }
+
+    pub fn into_bytes(mut self) -> Vec<u8> {
+        if self.total <= MAX_TEXT_BYTES {
+            self.head.extend_from_slice(&self.tail);
+            return self.head;
+        }
+        let head = String::from_utf8_lossy(&self.head).into_owned();
+        let note = format!("\n[output shortened from {} bytes]\n", self.total);
+        // Replacing invalid bytes can lengthen the text, so measure it after.
+        let tail = String::from_utf8_lossy(&self.tail);
+        let mut start = tail
+            .len()
+            .saturating_sub(MAX_TEXT_BYTES - head.len().min(MAX_TEXT_BYTES / 2) - note.len());
+        while !tail.is_char_boundary(start) {
+            start += 1;
+        }
+        let mut end = head.len().min(MAX_TEXT_BYTES / 2);
+        while !head.is_char_boundary(end) {
+            end -= 1;
+        }
+        [&head[..end], &note, &tail[start..]].concat().into_bytes()
+    }
+}
+
 pub struct Outcome {
     pub output: Vec<u8>,
     pub exit_code: u8,
@@ -262,6 +310,29 @@ mod tests {
             (r#"{"command":"ls","files":{"":""}}"#, "path"),
         ] {
             assert_eq!(code(request), Some(expected), "{request}");
+        }
+    }
+
+    #[test]
+    fn long_output_keeps_its_start_and_end_within_the_limit() {
+        let mut short = Excerpt::default();
+        short.push(&[b'a'; 1000]);
+        short.push(&[b'b'; 3096]);
+        assert_eq!(
+            short.into_bytes(),
+            [[b'a'; 1000].as_slice(), &[b'b'; 3096]].concat()
+        );
+        for filler in ["é".as_bytes(), b"\xff", b"x"] {
+            let mut long = Excerpt::default();
+            long.push(b"first line\n");
+            for _ in 0..200_000 {
+                long.push(filler);
+            }
+            long.push(b"\nlast line\n");
+            let text = String::from_utf8(long.into_bytes()).unwrap();
+            assert!(text.len() <= MAX_TEXT_BYTES && text.len() > 3500);
+            assert!(text.starts_with("first line\n") && text.ends_with("\nlast line\n"));
+            assert!(text.contains("[output shortened from "));
         }
     }
 

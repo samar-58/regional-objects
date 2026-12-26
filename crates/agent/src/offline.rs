@@ -3,7 +3,10 @@
 use super::*;
 use regional_handler::alarms;
 
-const LEASE_SECONDS: i64 = 35; // The worker kills a guest after 30 seconds.
+// A worker stops a guest before its lease can expire. Long commands renew it,
+// so a lost worker is noticed equally soon however long the command may run.
+const LEASE_SECONDS: i64 = 35;
+const MAX_HELD_SECONDS: i64 = 3700; // Longest command, plus time to publish it.
 const MAX_ATTEMPTS: u8 = 2;
 
 #[derive(Serialize, Deserialize)]
@@ -16,6 +19,9 @@ pub(super) struct Attempt {
     image_digest: String,
     base_digest: String,
     expires_at: i64,
+    /// When the attempt was claimed. Recorded by the first renewal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claimed_at: Option<i64>,
 }
 
 fn alarm_name(id: &str, attempt: u8) -> String {
@@ -212,6 +218,7 @@ impl State {
             image_digest,
             base_digest,
             expires_at,
+            claimed_at: None,
         };
         let receipt = json!({"claimed":true,"kind":"sandbox","call_id":id,
             "run_id":call.run_id,"command":command,"offline":pin});
@@ -221,6 +228,39 @@ impl State {
         self.calls[c].offline = Some(pin);
         self.calls[c].status = Started;
         Ok(receipt)
+    }
+
+    /// Extend a live attempt's lease. Another attempt, a cancellation or a
+    /// finished call refuses it, and the caller must stop its guest.
+    pub(super) fn renew_offline(
+        &mut self,
+        tx: &Transaction,
+        id: &str,
+        attempt: u8,
+        now: i64,
+    ) -> Result<Value, String> {
+        let refused = Ok(json!({"renewed":false}));
+        let Ok((r, c)) = self.call(id) else {
+            return refused;
+        };
+        let active = self.runs[r].status == Active && self.calls[c].status == Started;
+        let Some(pin) = self.calls[c]
+            .offline
+            .as_mut()
+            .filter(|pin| active && pin.attempt == attempt)
+        else {
+            return refused;
+        };
+        let claimed_at = pin.claimed_at.unwrap_or(pin.expires_at - LEASE_SECONDS);
+        if !(claimed_at..=claimed_at + MAX_HELD_SECONDS).contains(&now) {
+            return refused;
+        }
+        pin.claimed_at = Some(claimed_at);
+        // A delayed renewal never shortens a lease.
+        pin.expires_at = pin.expires_at.max(now + LEASE_SECONDS);
+        let expiry = json!({"op":"offline_expire","call_id":id,"attempt":attempt});
+        alarms::schedule(tx, &alarm_name(id, attempt), pin.expires_at, &expiry)?;
+        Ok(json!({"renewed":true,"expires_at":pin.expires_at}))
     }
 
     pub(super) fn expire_offline(

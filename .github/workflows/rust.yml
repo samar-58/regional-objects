@@ -49,6 +49,7 @@ jobs:
           python3 -B qualification/native/parity.py --bin-dir target/debug --native /bin/busybox
           python3 -B qualification/unkernel/jobs.py --bin-dir target/debug --backend log --native /bin/busybox
           python3 -B qualification/unkernel/jobs_recovery.py --bin-dir target/debug --native /bin/busybox
+          python3 -B qualification/native/long.py --bin-dir target/debug --native /bin/busybox
 
   verify:
     runs-on: ubuntu-latest

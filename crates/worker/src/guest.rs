@@ -58,6 +58,8 @@ enum Engine {
         workspace_db: Option<PathBuf>,
         /// Holds copies of open workspaces. Defaults to a sibling of the database.
         workspace_copies: Option<PathBuf>,
+        /// Wall time for one command, 20 seconds unless set.
+        command_seconds: Option<NonZeroU32>,
         linux_isolation: Option<LinuxIsolation>,
         #[serde(skip)]
         checkouts: Option<Arc<crate::checkout::Checkouts>>,
@@ -166,6 +168,24 @@ impl Config {
                 .toolchain()
                 .map_or("busybox", |tool| tool.deployment.mount.profile.name()),
         }
+    }
+
+    /// Wall time the guest itself allows a command.
+    fn command_seconds(&self) -> u64 {
+        #[cfg(target_os = "linux")]
+        if let Engine::Native {
+            command_seconds: Some(seconds),
+            ..
+        } = &self.engine
+        {
+            return seconds.get().into();
+        }
+        20
+    }
+
+    /// Wall time for a whole guest, with room to start it and save its edits.
+    fn guest_limit(&self) -> Duration {
+        Duration::from_secs(self.command_seconds() + 10)
     }
 
     pub fn memory_mib(&self) -> u32 {
@@ -317,9 +337,13 @@ impl Config {
                 system,
                 workspace_db,
                 workspace_copies,
+                command_seconds,
                 linux_isolation,
                 ..
             } => {
+                if command_seconds.is_some_and(|n| n.get() > 3600) {
+                    return Err("command_seconds must be 1..3600".into());
+                }
                 absolute(native_linux)?;
                 match system {
                     System::Busybox(busybox) => {
@@ -580,10 +604,15 @@ impl Config {
             Engine::Native {
                 native_linux,
                 system,
+                command_seconds,
                 linux_isolation,
                 ..
             } => {
                 hash.update(b"linux-native-v1");
+                if let Some(seconds) = command_seconds {
+                    hash.update(b"command-seconds");
+                    hash.update(&seconds.get().to_be_bytes());
+                }
                 if let Some(policy) = linux_isolation {
                     policy.fingerprint(&mut hash);
                 }
@@ -850,6 +879,10 @@ impl Config {
         if preboot {
             cmd.arg("--preboot");
         }
+        #[cfg(target_os = "linux")]
+        if matches!(self.engine, Engine::Native { .. }) {
+            cmd.arg(format!("--timeout-ms={}", self.command_seconds() * 1000));
+        }
         if self.disable_jit {
             cmd.arg("--no-jit");
         }
@@ -924,7 +957,8 @@ impl Shell {
         deadline: Instant,
         stop: &mut dyn FnMut() -> bool,
     ) -> std::result::Result<std::process::ExitStatus, GuestError> {
-        let mut next_inspection = Instant::now();
+        let started = Instant::now();
+        let mut next_inspection = started;
         let interval = Duration::from_millis(if rss_limit.is_some() { 20 } else { 100 });
         let mut recheck = Duration::ZERO;
         loop {
@@ -950,7 +984,10 @@ impl Shell {
                 if stop() {
                     return Err("guest stopped or timed out".into());
                 }
-                next_inspection = Instant::now() + Duration::from_millis(100);
+                // Each check reads the owner. Ask a long command less often.
+                let pause = (started.elapsed() / 20)
+                    .clamp(Duration::from_millis(100), Duration::from_secs(1));
+                next_inspection = Instant::now() + pause;
             }
             // A result normally closes the pipe just before process exit. Wake
             // promptly, but keep supervising a child that closes stdout early.
@@ -973,7 +1010,7 @@ impl Shell {
         // A maximum-size UTF-8 workspace may expand sixfold under JSON escaping.
         const MAX_WIRE: u64 = 2 * 1024 * 1024;
         let preparation = Instant::now();
-        let deadline = preparation + Duration::from_secs(30);
+        let deadline = preparation + self.config.guest_limit();
         let expired = || self.shutdown.load(Ordering::Acquire) || Instant::now() >= deadline;
         let mounted = workspace.is_some();
         let (tree, checkout) = match workspace {
@@ -1096,6 +1133,10 @@ impl Shell {
 impl WorkspaceShell for Shell {
     fn supports_tree(&self) -> bool {
         self.config.cache.is_some()
+    }
+
+    fn command_limit(&self) -> Duration {
+        self.config.guest_limit()
     }
 
     fn tree_tool(

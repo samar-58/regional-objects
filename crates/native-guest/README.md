@@ -64,6 +64,14 @@ docker rm "$id"
 
 `linux_isolation` is required here, because nothing else limits how much memory these runtimes take. The worker hashes the whole root once at startup. Install it where the worker cannot write, and do not change it while a worker runs.
 
+### Allow longer commands
+
+Commands stop after 20 seconds unless you set `command_seconds`, up to 3600. The worker renews its claim every 15 seconds while a long command runs, so a lost worker is still replaced within about 35 seconds. The retry starts the command again from its original files. Nothing resumes partway.
+
+A long command keeps running while the server restarts, as long as it is back within about 15 seconds. Upgrade servers before workers that use this, because an older server refuses renewals.
+
+With a toolchain, long output is shortened to its start and end, where builds and tests report failures. Redirect it to a file in the workspace to keep all of it.
+
 ## Before it accepts work
 
 The worker runs one command at startup and exits if the host cannot provide the sandbox. There is no unrestricted fallback. Docker's default profile blocks the namespaces this needs.

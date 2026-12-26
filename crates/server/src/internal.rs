@@ -81,6 +81,18 @@ async fn send(
         }
         // Allow receipt lookup after arbitrary delay, but don't arm a new
         // 35-second lease from a remote clock outside the launch margin.
+        if kind == "agent" && body.command["op"] == "offline_renew" {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| ApiError::internal("invalid owner clock"))?
+                .as_secs();
+            let sent = body.command["now"].as_u64();
+            if sent.is_none_or(|t| now.abs_diff(t) > 4) {
+                return Err(ApiError::bad_request(
+                    "offline renewal time outside owner clock tolerance",
+                ));
+            }
+        }
         if kind == "agent" && body.command["op"] == "offline_claim" {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)

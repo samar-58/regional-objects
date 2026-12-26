@@ -17,6 +17,7 @@ const RECONCILE: Duration = Duration::from_millis(500);
 
 // The per-turn reply is sent before the wakeup. Using JoinHandle::is_finished
 // here could miss a completion if the scheduler runs before thread teardown.
+// Keyed by object, so a tenant can have several turns and an object only one.
 pub type Active = HashMap<String, (String, Receiver<bool>)>;
 
 pub struct Discovery {
@@ -44,10 +45,10 @@ impl Discovery {
         }
     }
 
-    pub fn track(&self, active: &mut Active, tenant: String, key: String) -> impl FnOnce(bool) {
+    pub fn track(&self, active: &mut Active, key: String) -> impl FnOnce(bool) {
         let notify = self.notify.clone();
         let (done, reply) = mpsc::sync_channel(1);
-        active.insert(tenant, (key, reply));
+        active.insert(key.clone(), (key, reply));
         move |progress| {
             let _ = done.send(progress);
             let _ = notify.try_send(());
@@ -95,16 +96,16 @@ mod tests {
         let mut active = Active::new();
         let mut d = Discovery::new();
         assert!(d.begin(&mut active));
-        let a = d.track(&mut active, "a".into(), "agent/a/done".into());
-        let b = d.track(&mut active, "b".into(), "agent/b/blocked".into());
-        let c = d.track(&mut active, "c".into(), "agent/c/active".into());
+        let a = d.track(&mut active, "agent/a/done".into());
+        let b = d.track(&mut active, "agent/b/blocked".into());
+        let c = d.track(&mut active, "agent/c/active".into());
         a(true);
         b(false);
         d.wake.try_recv().unwrap();
         assert!(d.wake.try_recv().is_err());
         d.begin(&mut active);
         assert_eq!(active.len(), 1);
-        assert!(active.contains_key("c"));
+        assert!(active.contains_key("agent/c/active"));
         assert!(d.eligible("agent/a/done"));
         assert!(!d.eligible("agent/b/blocked"));
         assert!(d.eligible("agent/b/other"));
