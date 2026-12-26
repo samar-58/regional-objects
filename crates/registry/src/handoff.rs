@@ -53,7 +53,10 @@ async fn attend(registry: Arc<Registry>, mut control: UnixStream) -> io::Result<
     };
     listener.set_nonblocking(true)?;
     let listener = tokio::net::TcpListener::from_std(listener)?;
-    control.write_all(b"K").await?;
+    let listener = registry.identity.listen(listener)?;
+    let introduction = registry.identity.introduction.as_bytes();
+    control.write_u32(introduction.len() as u32).await?;
+    control.write_all(introduction).await?;
     let mut end = [0];
     tokio::select! {
         result = axum::serve(listener, registry.router()) => result,
@@ -117,7 +120,7 @@ fn receive(control: &UnixStream) -> io::Result<TcpListener> {
             &mut length,
         )
     };
-    if status != 0 || accepting != 1 {
+    if status != 0 || accepting == 0 {
         return Err(invalid());
     }
     let listener = TcpListener::from(descriptor);

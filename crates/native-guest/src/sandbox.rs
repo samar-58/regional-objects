@@ -7,7 +7,9 @@ use crate::{
     protocol::{
         valid_applet, Excerpt, Failure, Files, Options, Outcome, Request, MAX_FILES, MAX_FILE_BYTES,
     },
-    publish, registry, seccomp,
+    publish,
+    registry::{self, Introduction},
+    seccomp,
 };
 use std::{
     collections::HashSet,
@@ -291,7 +293,12 @@ fn put_checkout(
 const ROOT: &str = "/tmp";
 
 /// Build the guest's filesystem. Returns the layer of workspace edits, if any.
-fn build_root(options: &Options, applets: &[String], files: &Files) -> io::Result<Option<File>> {
+fn build_root(
+    options: &Options,
+    applets: &[String],
+    files: &Files,
+    registry: Option<Introduction>,
+) -> io::Result<Option<File>> {
     // Bind sources must belong to this mount namespace. Open them all before
     // the new root covers /tmp, in case one was installed there.
     let (busybox, root) = match &options.root {
@@ -324,6 +331,14 @@ fn build_root(options: &Options, applets: &[String], files: &Files) -> io::Resul
     }
     if let Some(root) = &root {
         put_root(root)?;
+    }
+    if let Some(registry) = registry {
+        registry.write(ROOT)?;
+        let source = format!("{ROOT}{}", registry::HOSTS);
+        let target = format!("{ROOT}/etc/hosts");
+        mount(&source, &target, "", libc::MS_BIND, "").map_err(|e| {
+            io::Error::other(format!("the toolchain root needs an /etc/hosts file: {e}"))
+        })?;
     }
     let mut tree = fs::DirBuilder::new();
     tree.recursive(true).mode(0o755);
@@ -727,10 +742,13 @@ pub fn run(options: &Options, request: &Request) -> Result<Outcome, Failure> {
     if full {
         raise_loopback().context("raise loopback")?;
     }
-    if let Some(gateway) = &gateway {
-        registry::offer(gateway).context("offer the package gateway a listener")?;
-    }
-    let edits = build_root(options, &applets, &request.files).context("build guest root")?;
+    let introduction = gateway
+        .as_ref()
+        .map(registry::offer)
+        .transpose()
+        .context("offer the package gateway a listener")?;
+    let edits =
+        build_root(options, &applets, &request.files, introduction).context("build guest root")?;
     let (output, output_writer) = pipe().context("create pipe")?;
     let (status, status_writer) = pipe().context("create pipe")?;
     let (alive, alive_writer) = pipe().context("create pipe")?;

@@ -1,12 +1,15 @@
 //! Read-only access to one npm registry for sandboxes that have no network.
 //!
 //! A sandbox passes this process a listening socket from its own network
-//! namespace. Requests on it can only download package metadata and archives,
-//! so a command that uses it is still safe to run again.
+//! namespace and resolves the registry's name to it. Package managers therefore
+//! work, and write their lockfiles, as they would anywhere else. Requests can
+//! only download metadata and archives, so a command that makes them is still
+//! safe to run again.
 #![cfg(unix)]
 mod cache;
 mod handoff;
 mod path;
+mod tls;
 
 use axum::{
     body::Body,
@@ -21,8 +24,6 @@ use path::Kind;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 
-/// Where a sandbox listens. Metadata links point back here.
-pub const INSIDE: &str = "http://127.0.0.1:4873/";
 const MAX_METADATA: u64 = 128 << 20;
 const MAX_ARCHIVE: u64 = 512 << 20;
 /// How long a package's list of versions is reused before asking again.
@@ -42,6 +43,7 @@ pub struct Registry {
     client: reqwest::Client,
     cache: Cache,
     downloads: Semaphore,
+    identity: tls::Identity,
 }
 
 impl Registry {
@@ -49,6 +51,19 @@ impl Registry {
         if !config.upstream.starts_with("https://") && !config.upstream.starts_with("http://") {
             return Err("the upstream registry must be an HTTP URL".into());
         }
+        let host = config
+            .upstream
+            .split('/')
+            .nth(2)
+            .and_then(|host| host.split(':').next())
+            .filter(|host| !host.is_empty())
+            .ok_or("the upstream registry has no host name")?;
+        let mut names = vec![host.to_owned()];
+        if host == "registry.npmjs.org" {
+            // The same registry under the name in many yarn lockfiles.
+            names.push("registry.yarnpkg.com".into());
+        }
+        let identity = tls::Identity::new(names)?;
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(30))
@@ -62,6 +77,7 @@ impl Registry {
             cache: Cache::open(config.cache, config.cache_bytes)
                 .map_err(|e| format!("package cache: {e}"))?,
             downloads: Semaphore::new(32),
+            identity,
         }))
     }
 
@@ -145,13 +161,8 @@ impl Registry {
             }
             text.extend_from_slice(&chunk);
         }
-        let text = String::from_utf8(text)
-            .map_err(|_| Failure::Upstream("metadata is not UTF-8".into()))?
-            .replace(&self.upstream, INSIDE);
         let mut file = self.cache.create().await.map_err(Failure::storage)?;
-        file.write(text.as_bytes())
-            .await
-            .map_err(Failure::storage)?;
+        file.write(&text).await.map_err(Failure::storage)?;
         self.cache
             .publish(file, key)
             .await
@@ -209,16 +220,19 @@ async fn respond(
             .get(header::ACCEPT)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.contains(ABBREVIATED));
+
     // Finish the download even if this client leaves, so the next one hits.
     let task = tokio::spawn(async move {
         let path = registry.fetch(&request, abbreviated).await?;
+
         let file = tokio::fs::File::open(path)
             .await
             .map_err(Failure::storage)?;
         let length = file.metadata().await.map_err(Failure::storage)?.len();
-        Ok::<_, Failure>((file, length, request.kind))
+        let stream = tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024);
+        Ok::<_, Failure>((Body::from_stream(stream), length, request.kind))
     });
-    let (file, length, kind) = match task.await {
+    let (body, length, kind) = match task.await {
         Ok(Ok(found)) => found,
         Ok(Err(failure)) => return failure.into_response(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -226,7 +240,7 @@ async fn respond(
     let body = if method == Method::HEAD {
         Body::empty()
     } else {
-        Body::from_stream(tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024))
+        body
     };
     let mut response = Response::new(body);
     let content = match kind {

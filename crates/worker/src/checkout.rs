@@ -7,7 +7,7 @@ use std::{
     collections::HashMap,
     fs::{self, DirBuilder, File},
     io,
-    os::unix::fs::DirBuilderExt,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -30,24 +30,22 @@ impl Copy {
 
     fn discard(&mut self) {
         if let Some((path, _)) = self.held.take() {
-            if let Err(e) = fs::remove_dir_all(&path) {
+            if let Err(e) = remove(&path) {
                 eprintln!("worker could not remove a workspace copy: {e}");
             }
         }
     }
 }
 
-pub struct Checkouts {
+/// A private directory that lasts as long as this process.
+pub struct Scratch {
     dir: PathBuf,
-    // Held for the life of this process so a later one can tell it is stale.
+    // Lets a later process tell that this one is gone.
     _lock: File,
-    next: AtomicU64,
-    copies: Mutex<HashMap<String, Arc<Mutex<Copy>>>>,
 }
 
-impl Checkouts {
-    /// Use a private directory below `parent` and remove those left by workers
-    /// that are gone.
+impl Scratch {
+    /// Create one below `parent` and remove those left by workers that are gone.
     pub fn open(parent: &Path) -> io::Result<Self> {
         let private = |path: &Path| DirBuilder::new().mode(0o700).create(path);
         match private(parent) {
@@ -61,7 +59,7 @@ impl Checkouts {
                 continue;
             };
             if lock.try_lock().is_ok() {
-                fs::remove_dir_all(path)?;
+                remove(&path)?;
             }
         }
         let mut random = [0; 8];
@@ -72,9 +70,51 @@ impl Checkouts {
         let lock = File::create(&staged)?;
         lock.try_lock().map_err(io::Error::other)?;
         fs::rename(staged, dir.join("lock"))?;
+        Ok(Self { dir, _lock: lock })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = remove(&self.dir);
+    }
+}
+
+/// Remove a tree even if a command took away its owner's access to parts of it.
+pub fn remove(dir: &Path) -> io::Result<()> {
+    fn reopen(dir: &Path) -> io::Result<()> {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                reopen(&entry.path())?;
+            }
+        }
+        Ok(())
+    }
+    match fs::remove_dir_all(dir) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            reopen(dir)?;
+            fs::remove_dir_all(dir)
+        }
+        result => result,
+    }
+}
+
+pub struct Checkouts {
+    scratch: Scratch,
+    next: AtomicU64,
+    copies: Mutex<HashMap<String, Arc<Mutex<Copy>>>>,
+}
+
+impl Checkouts {
+    pub fn open(parent: &Path) -> io::Result<Self> {
         Ok(Self {
-            dir,
-            _lock: lock,
+            scratch: Scratch::open(parent)?,
             next: AtomicU64::new(0),
             copies: Mutex::default(),
         })
@@ -82,7 +122,7 @@ impl Checkouts {
 
     /// An input with no files, for checking that a sandbox can start.
     pub fn empty(&self) -> io::Result<PathBuf> {
-        let path = self.dir.join("empty");
+        let path = self.scratch.path().join("empty");
         match DirBuilder::new().mode(0o755).create(&path) {
             Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
             _ => Ok(path),
@@ -135,7 +175,8 @@ impl Checkouts {
         }
         copy.discard();
         let path = self
-            .dir
+            .scratch
+            .path()
             .join(self.next.fetch_add(1, Ordering::Relaxed).to_string());
         DirBuilder::new()
             .mode(0o755)
@@ -147,12 +188,6 @@ impl Checkouts {
             return Err(e);
         }
         Ok(copy)
-    }
-}
-
-impl Drop for Checkouts {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -225,7 +260,7 @@ mod tests {
         File::create(dead.join("lock")).unwrap();
         let other = Checkouts::open(&parent).unwrap();
         assert!(!dead.exists());
-        assert!(copies.dir.exists());
+        assert!(copies.scratch.path().exists());
         drop((copies, other));
         assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
     }

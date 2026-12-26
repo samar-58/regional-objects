@@ -63,6 +63,9 @@ enum Engine {
         linux_isolation: Option<LinuxIsolation>,
         #[serde(skip)]
         checkouts: Option<Arc<crate::checkout::Checkouts>>,
+        packages: Option<crate::packages::Settings>,
+        #[serde(skip)]
+        installed: Option<Arc<crate::packages::Packages>>,
     },
 }
 
@@ -186,6 +189,19 @@ impl Config {
     /// Wall time for a whole guest, with room to start it and save its edits.
     fn guest_limit(&self) -> Duration {
         Duration::from_secs(self.command_seconds() + 10)
+    }
+
+    /// The same, including an install that the command may have to wait for.
+    fn turn_limit(&self) -> Duration {
+        #[cfg(target_os = "linux")]
+        if let Engine::Native {
+            packages: Some(settings),
+            ..
+        } = &self.engine
+        {
+            return self.guest_limit() + Duration::from_secs(settings.install_seconds() + 10);
+        }
+        self.guest_limit()
     }
 
     pub fn memory_mib(&self) -> u32 {
@@ -339,8 +355,19 @@ impl Config {
                 workspace_copies,
                 command_seconds,
                 linux_isolation,
+                packages,
                 ..
             } => {
+                if let Some(settings) = packages {
+                    settings.validate()?;
+                    let System::Root(Root {
+                        name: Profile::Bun | Profile::Node,
+                        ..
+                    }) = system
+                    else {
+                        return Err("packages require a bun or node toolchain".into());
+                    };
+                }
                 if command_seconds.is_some_and(|n| n.get() > 3600) {
                     return Err("command_seconds must be 1..3600".into());
                 }
@@ -412,6 +439,8 @@ impl Config {
                 workspace_db,
                 workspace_copies,
                 checkouts,
+                packages,
+                installed,
                 ..
             },
         ) = (config.cache.is_some(), &mut config.engine)
@@ -424,6 +453,11 @@ impl Config {
             let opened = crate::checkout::Checkouts::open(&parent)
                 .map_err(|e| format!("workspace_copies: {e}"))?;
             *checkouts = Some(Arc::new(opened));
+            if let Some(settings) = packages {
+                let opened = crate::packages::Packages::open(settings)
+                    .map_err(|e| format!("packages cache: {e}"))?;
+                *installed = Some(Arc::new(opened));
+            }
         }
         if config.cache.is_none() && config.toolchain().is_some() {
             return Err("offline toolchain requires workspace storage".into());
@@ -450,7 +484,12 @@ impl Config {
     /// Find out before claiming work instead of failing every command.
     #[cfg(target_os = "linux")]
     fn probe_native(&self) -> Result<()> {
-        let Engine::Native { checkouts, .. } = &self.engine else {
+        let Engine::Native {
+            checkouts,
+            installed,
+            ..
+        } = &self.engine
+        else {
             return Ok(());
         };
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -460,11 +499,21 @@ impl Config {
             (Some(checkouts), Some(cache)) => {
                 let empty = checkouts.empty().map_err(|e| e.to_string())?;
                 let mut tree = Tree::empty(cache.open(&shell.key)?);
-                shell.run(
-                    request,
-                    Some(Mounted::new(&mut tree, Some(&empty))),
-                    &mut || false,
-                )
+                let edits = installed
+                    .as_ref()
+                    .map(|packages| packages.edits())
+                    .transpose()
+                    .map_err(|e| e.to_string())?;
+                let mounts = Mounts {
+                    checkout: Some(&empty),
+                    edits: edits.as_ref().map(|edits| edits.path()),
+                    ..Mounts::default()
+                };
+                let mounted = Mounted {
+                    tree: &mut tree,
+                    mounts,
+                };
+                shell.run(request, Some(mounted), &mut || false)
             }
             _ => shell.run(request, None, &mut || false),
         };
@@ -606,9 +655,13 @@ impl Config {
                 system,
                 command_seconds,
                 linux_isolation,
+                packages,
                 ..
             } => {
                 hash.update(b"linux-native-v1");
+                if packages.is_some() {
+                    hash.update(b"npm-packages-v1");
+                }
                 if let Some(seconds) = command_seconds {
                     hash.update(b"command-seconds");
                     hash.update(&seconds.get().to_be_bytes());
@@ -753,27 +806,31 @@ struct Launch {
 /// input from a host copy and returns only the edits.
 struct Mounted<'a> {
     tree: &'a mut Tree,
-    checkout: Option<&'a std::path::Path>,
+    mounts: Mounts<'a>,
 }
 
-impl<'a> Mounted<'a> {
-    fn new(tree: &'a mut Tree, checkout: Option<&'a std::path::Path>) -> Self {
-        Self { tree, checkout }
-    }
+#[derive(Clone, Copy, Default)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct Mounts<'a> {
+    checkout: Option<&'a std::path::Path>,
+    packages: Option<&'a std::path::Path>,
+    edits: Option<&'a std::path::Path>,
+    /// Run an install for this long and leave its files in `edits`.
+    install_seconds: Option<u64>,
 }
 
 impl Config {
     fn launch(
         &self,
         tree: bool,
-        checkout: Option<&std::path::Path>,
+        mounts: Mounts<'_>,
         preboot: bool,
         expired: &dyn Fn() -> bool,
         stop: &mut dyn FnMut() -> bool,
     ) -> std::result::Result<Launch, GuestError> {
         // Only the native Linux guest reads a host copy.
         #[cfg(not(target_os = "linux"))]
-        let _ = checkout;
+        let _ = mounts;
         #[cfg(target_os = "linux")]
         let mut group = None;
         let mut rss_limit = None;
@@ -820,6 +877,7 @@ impl Config {
                 native_linux,
                 system,
                 linux_isolation,
+                packages,
                 ..
             } => {
                 if preboot {
@@ -837,8 +895,20 @@ impl Config {
                         .arg(format!("--applets={}", busybox.applets)),
                     System::Root(root) => cmd.arg(path("--root=", &root.root)),
                 };
-                if let Some(checkout) = checkout {
-                    cmd.arg(path("--checkout=", checkout));
+                for (flag, value) in [
+                    ("--checkout=", mounts.checkout),
+                    ("--packages=", mounts.packages),
+                    ("--edits=", mounts.edits),
+                ] {
+                    if let Some(value) = value {
+                        cmd.arg(path(flag, value));
+                    }
+                }
+                if let (Some(settings), Some(_)) = (packages, mounts.edits) {
+                    cmd.arg(path("--registry=", &settings.registry));
+                }
+                if mounts.install_seconds.is_some() {
+                    cmd.arg("--keep-edits");
                 }
                 if let Some(policy) = linux_isolation {
                     group = Some(policy.reserve(&mut cmd)?);
@@ -881,7 +951,8 @@ impl Config {
         }
         #[cfg(target_os = "linux")]
         if matches!(self.engine, Engine::Native { .. }) {
-            cmd.arg(format!("--timeout-ms={}", self.command_seconds() * 1000));
+            let seconds = mounts.install_seconds.unwrap_or(self.command_seconds());
+            cmd.arg(format!("--timeout-ms={}", seconds * 1000));
         }
         if self.disable_jit {
             cmd.arg("--no-jit");
@@ -1010,13 +1081,16 @@ impl Shell {
         // A maximum-size UTF-8 workspace may expand sixfold under JSON escaping.
         const MAX_WIRE: u64 = 2 * 1024 * 1024;
         let preparation = Instant::now();
-        let deadline = preparation + self.config.guest_limit();
-        let expired = || self.shutdown.load(Ordering::Acquire) || Instant::now() >= deadline;
         let mounted = workspace.is_some();
-        let (tree, checkout) = match workspace {
-            Some(Mounted { tree, checkout }) => (Some(tree), checkout),
-            None => (None, None),
+        let (tree, mounts) = match workspace {
+            Some(Mounted { tree, mounts }) => (Some(tree), mounts),
+            None => (None, Mounts::default()),
         };
+        let limit = mounts
+            .install_seconds
+            .map(|seconds| Duration::from_secs(seconds + 10));
+        let deadline = preparation + limit.unwrap_or(self.config.guest_limit());
+        let expired = || self.shutdown.load(Ordering::Acquire) || Instant::now() >= deadline;
         let warm = self.ticket.as_mut().and_then(|ticket| ticket.take(mounted));
         let Launch {
             mut process,
@@ -1031,9 +1105,7 @@ impl Shell {
                 }
                 launch
             }
-            None => self
-                .config
-                .launch(mounted, checkout, false, &expired, stop)?,
+            None => self.config.launch(mounted, mounts, false, &expired, stop)?,
         };
         let indexed = images.as_ref().map_or(0, |i| i.indexed_bytes());
         let child = &mut process.child;
@@ -1130,13 +1202,112 @@ impl Shell {
     }
 }
 
+/// Tell the caller about a problem without losing the end of the output.
+fn with_note(note: &str, text: &str) -> String {
+    const LIMIT: usize = 4096;
+    let mut start = (note.len() + text.len()).saturating_sub(LIMIT);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("{note}{}", &text[start..])
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct Shared {
+    lease: Option<crate::packages::Lease>,
+    edits: Option<crate::packages::Edits>,
+    note: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+impl Shell {
+    /// Find or install the packages this revision's lockfile asks for. A broken
+    /// lockfile still lets the command run, since it may be there to fix it.
+    fn shared_packages(
+        &mut self,
+        tree: &mut Tree,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Shared> {
+        use crate::packages::{Inputs, Outcome};
+        let Engine::Native {
+            system: System::Root(root),
+            packages: Some(settings),
+            installed: Some(installed),
+            ..
+        } = &self.config.engine
+        else {
+            return Ok(Shared::default());
+        };
+        let (profile, seconds) = (root.name, settings.install_seconds());
+        let installed = installed.clone();
+        let failed = |e: std::io::Error| format!("package cache unavailable: {e}");
+        let mut shared = Shared {
+            edits: Some(installed.edits().map_err(failed)?),
+            ..Shared::default()
+        };
+        let Some(inputs) = Inputs::find(tree, profile).unwrap_or(None) else {
+            return Ok(shared);
+        };
+        let start = Instant::now();
+        let mut ran = false;
+        let key = inputs.key(self.config.image_digest());
+        let command = json!({"command":inputs.command,"files":{}}).to_string();
+        let store = self.config.cache.clone().ok_or("missing workspace cache")?;
+        let scope = self.key.clone();
+        let outcome = installed
+            .prepare(&key, &inputs, stop, &mut |project, output, stop| {
+                ran = true;
+                // An install returns files on disk, never workspace edits.
+                let mut nothing = store
+                    .open(&scope)
+                    .map(Tree::empty)
+                    .map_err(|e| e.to_string())?;
+                let mounted = Mounted {
+                    tree: &mut nothing,
+                    mounts: Mounts {
+                        checkout: Some(project),
+                        edits: Some(output.path()),
+                        install_seconds: Some(seconds),
+                        ..Mounts::default()
+                    },
+                };
+                let mut stop = || output.disk_is_low() || stop();
+                match self.run(command.clone().into_bytes(), Some(mounted), &mut stop) {
+                    Ok(out) if out.exit_code == 0 => Ok(()),
+                    Ok(out) => Err(out.text),
+                    Err(GuestError::Invalid(reason)) => Err(reason.into()),
+                    Err(GuestError::Interrupted) => Err("the installer was interrupted".into()),
+                }
+            })
+            .map_err(failed)?;
+        match outcome {
+            Outcome::Ready(lease) => shared.lease = Some(lease),
+            Outcome::Stopped => return Err("stopped while installing packages".into()),
+            Outcome::Failed(reason) => {
+                let mut end = reason.len().min(1024);
+                while !reason.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let reason = reason[..end].trim_end();
+                shared.note = Some(format!("[packages were not installed]\n{reason}\n\n"));
+            }
+        }
+        if env::var_os("REGIONAL_WORKSPACE_METRICS").is_some() {
+            let ms = start.elapsed().as_millis();
+            eprintln!("workspace packages {}", json!({"installed":ran,"ms":ms}));
+        }
+        Ok(shared)
+    }
+}
+
 impl WorkspaceShell for Shell {
     fn supports_tree(&self) -> bool {
         self.config.cache.is_some()
     }
 
     fn command_limit(&self) -> Duration {
-        self.config.guest_limit()
+        self.config.turn_limit()
     }
 
     fn tree_tool(
@@ -1187,13 +1358,39 @@ impl WorkspaceShell for Shell {
             let checkout = copy.as_ref().map(|copy| copy.path().to_owned());
             #[cfg(not(target_os = "linux"))]
             let checkout: Option<PathBuf> = None;
-            match self.run(
-                data,
-                Some(Mounted::new(&mut tree, checkout.as_deref())),
-                stop,
-            ) {
+            #[cfg(target_os = "linux")]
+            let shared = self.shared_packages(&mut tree, stop)?;
+            #[cfg(target_os = "linux")]
+            let (packages, edits, note) = (
+                shared.lease.as_ref().map(|lease| lease.path()),
+                shared.edits.as_ref().map(|edits| edits.path()),
+                shared.note.as_deref(),
+            );
+            #[cfg(not(target_os = "linux"))]
+            let (packages, edits, note) = (None, None, None::<&str>);
+            let mounted = Mounted {
+                tree: &mut tree,
+                mounts: Mounts {
+                    checkout: checkout.as_deref(),
+                    packages,
+                    edits,
+                    install_seconds: None,
+                },
+            };
+            #[cfg(target_os = "linux")]
+            let result = self.run(data, Some(mounted), &mut || {
+                let full = shared.edits.as_ref().is_some_and(|e| e.disk_is_low());
+                full || stop()
+            });
+            #[cfg(not(target_os = "linux"))]
+            let result = self.run(data, Some(mounted), stop);
+            match result {
                 Ok(out) if out.files.is_empty() => {
-                    json!({"text":out.text,"exit_code":out.exit_code})
+                    let text = match note {
+                        Some(note) => with_note(note, &out.text),
+                        None => out.text,
+                    };
+                    json!({"text":text,"exit_code":out.exit_code})
                 }
                 Err(GuestError::Interrupted) => return Err("offline runner unavailable".into()),
                 _ if self.shutdown.load(Ordering::Acquire) => {

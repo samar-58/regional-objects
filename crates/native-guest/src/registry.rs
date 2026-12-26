@@ -1,7 +1,9 @@
 //! Give the package gateway a listener inside this command's own network
-//! namespace. The command can reach that one address and nothing else.
+//! namespace, and point the registry's name at it. The command can reach that
+//! one service and nothing else.
 use std::{
     ffi::CStr,
+    fs,
     io::{self, Read},
     mem,
     net::TcpListener,
@@ -10,19 +12,53 @@ use std::{
     time::Duration,
 };
 
-const ADDRESS: &str = "127.0.0.1:4873";
+const ADDRESS: &str = "127.0.0.1:443";
+/// Paths in the guest root.
+pub const HOSTS: &str = "/run/hosts";
+const AUTHORITY: &str = "/run/registry.pem";
 
-/// Send every package manager to the listener, and keep their own caches out
+/// Trust the gateway's certificate, and keep package managers' own caches out
 /// of the workspace.
-pub const ENVIRONMENT: [&CStr; 7] = [
-    c"npm_config_registry=http://127.0.0.1:4873/",
+pub const ENVIRONMENT: [&CStr; 6] = [
+    c"NODE_EXTRA_CA_CERTS=/run/registry.pem",
     c"npm_config_cache=/tmp/.npm",
     c"npm_config_audit=false",
     c"npm_config_fund=false",
     c"npm_config_update_notifier=false",
-    c"BUN_CONFIG_REGISTRY=http://127.0.0.1:4873/",
     c"BUN_INSTALL_CACHE_DIR=/tmp/.bun",
 ];
+
+/// What the gateway says about itself.
+pub struct Introduction {
+    hosts: String,
+    authority: String,
+}
+
+impl Introduction {
+    fn parse(text: &str) -> io::Result<Self> {
+        let invalid = || io::Error::other("unexpected introduction");
+        let (names, authority) = text.split_once("\n\n").ok_or_else(invalid)?;
+        let mut hosts = String::from("127.0.0.1 localhost\n::1 localhost\n");
+        for name in names.lines() {
+            let valid = |b: u8| b.is_ascii_alphanumeric() || b".-".contains(&b);
+            if name.is_empty() || !name.bytes().all(valid) {
+                return Err(invalid());
+            }
+            hosts.push_str(&format!("127.0.0.1 {name}\n"));
+        }
+        Ok(Self {
+            hosts,
+            authority: authority.to_owned(),
+        })
+    }
+
+    /// Write both files below the guest root, before it becomes read-only.
+    pub fn write(&self, root: &str) -> io::Result<()> {
+        fs::create_dir_all(format!("{root}/run"))?;
+        fs::write(format!("{root}{HOSTS}"), &self.hosts)?;
+        fs::write(format!("{root}{AUTHORITY}"), &self.authority)
+    }
+}
 
 /// The gateway serves this command for as long as the connection stays open.
 pub fn connect(socket: &Path) -> io::Result<UnixStream> {
@@ -31,7 +67,7 @@ pub fn connect(socket: &Path) -> io::Result<UnixStream> {
     Ok(gateway)
 }
 
-pub fn offer(mut gateway: &UnixStream) -> io::Result<()> {
+pub fn offer(mut gateway: &UnixStream) -> io::Result<Introduction> {
     let listener = TcpListener::bind(ADDRESS)?;
     let byte = b"L";
     let mut data = libc::iovec {
@@ -62,10 +98,13 @@ pub fn offer(mut gateway: &UnixStream) -> io::Result<()> {
     if sent != 1 {
         return Err(io::Error::last_os_error());
     }
-    let mut reply = [0];
-    gateway.read_exact(&mut reply)?;
-    if reply != *b"K" {
-        return Err(io::Error::other("unexpected reply"));
+    let mut length = [0; 4];
+    gateway.read_exact(&mut length)?;
+    let length = u32::from_be_bytes(length) as usize;
+    if length > 64 * 1024 {
+        return Err(io::Error::other("introduction is too large"));
     }
-    Ok(())
+    let mut text = vec![0; length];
+    gateway.read_exact(&mut text)?;
+    Introduction::parse(&String::from_utf8_lossy(&text))
 }
