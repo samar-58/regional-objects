@@ -53,12 +53,51 @@ enum Engine {
     #[cfg(target_os = "linux")]
     Native {
         native_linux: PathBuf,
-        busybox: PathBuf,
+        #[serde(flatten)]
+        system: System,
+        workspace_db: Option<PathBuf>,
+        /// Holds copies of open workspaces. Defaults to a sibling of the database.
+        workspace_copies: Option<PathBuf>,
         linux_isolation: Option<LinuxIsolation>,
-        /// The command names in this BusyBox, listed once at startup.
         #[serde(skip)]
-        applets: String,
+        checkouts: Option<Arc<crate::checkout::Checkouts>>,
     },
+}
+
+/// What a native command finds outside its workspace.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Deserialize)]
+enum System {
+    #[serde(rename = "busybox")]
+    Busybox(Busybox),
+    /// An installed Linux root, such as an exported container image.
+    #[serde(rename = "toolchain")]
+    Root(Root),
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Deserialize)]
+#[serde(from = "PathBuf")]
+struct Busybox {
+    path: PathBuf,
+    /// Its command names, listed once at startup.
+    applets: String,
+}
+
+#[cfg(target_os = "linux")]
+impl From<PathBuf> for Busybox {
+    fn from(path: PathBuf) -> Self {
+        let applets = String::new();
+        Self { path, applets }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Root {
+    name: Profile,
+    root: PathBuf,
 }
 
 #[derive(Clone, Deserialize)]
@@ -118,7 +157,11 @@ impl Config {
         match &self.engine {
             Engine::Node { .. } => "inline",
             #[cfg(target_os = "linux")]
-            Engine::Native { .. } => "inline",
+            Engine::Native { system, .. } => match system {
+                System::Root(root) => root.name.name(),
+                System::Busybox(_) if self.cache.is_some() => "busybox",
+                System::Busybox(_) => "inline",
+            },
             Engine::Embedded { .. } => self
                 .toolchain()
                 .map_or("busybox", |tool| tool.deployment.mount.profile.name()),
@@ -126,6 +169,15 @@ impl Config {
     }
 
     pub fn memory_mib(&self) -> u32 {
+        #[cfg(target_os = "linux")]
+        if let Engine::Native {
+            system: System::Root(_),
+            linux_isolation: Some(policy),
+            ..
+        } = &self.engine
+        {
+            return policy.memory_mib.get();
+        }
         // Inline and BusyBox use the default in guest-shell/src/runner.mjs.
         self.toolchain()
             .map_or(64, |tool| tool.deployment.memory_mib)
@@ -204,6 +256,8 @@ impl Config {
     pub fn database(&self) -> Option<&std::path::Path> {
         match &self.engine {
             Engine::Embedded { workspace_db, .. } => workspace_db.as_deref(),
+            #[cfg(target_os = "linux")]
+            Engine::Native { workspace_db, .. } => workspace_db.as_deref(),
             _ => None,
         }
     }
@@ -260,21 +314,45 @@ impl Config {
             #[cfg(target_os = "linux")]
             Engine::Native {
                 native_linux,
-                busybox,
+                system,
+                workspace_db,
+                workspace_copies,
                 linux_isolation,
-                applets,
+                ..
             } => {
                 absolute(native_linux)?;
-                absolute(busybox)?;
-                let listed = Command::new(&*busybox)
-                    .arg("--list")
-                    .env_clear()
-                    .output()
-                    .map_err(|e| format!("busybox: {e}"))?;
-                *applets = String::from_utf8_lossy(&listed.stdout)
-                    .lines()
-                    .collect::<Vec<_>>()
-                    .join(",");
+                match system {
+                    System::Busybox(busybox) => {
+                        absolute(&mut busybox.path)?;
+                        let listed = Command::new(&busybox.path)
+                            .arg("--list")
+                            .env_clear()
+                            .output()
+                            .map_err(|e| format!("busybox: {e}"))?;
+                        busybox.applets = String::from_utf8_lossy(&listed.stdout)
+                            .lines()
+                            .collect::<Vec<_>>()
+                            .join(",");
+                    }
+                    System::Root(Root { name, root }) => {
+                        if *name == Profile::Chromium {
+                            return Err("native_linux does not support the browser profile".into());
+                        }
+                        if !root.is_absolute() || !root.is_dir() {
+                            return Err("toolchain root must be an absolute directory".into());
+                        }
+                        *root = root.canonicalize().map_err(|e| e.to_string())?;
+                        // Nothing else bounds what a language runtime allocates.
+                        if linux_isolation.is_none() {
+                            return Err("a native toolchain requires linux_isolation".into());
+                        }
+                    }
+                }
+                for path in [&*workspace_db, &*workspace_copies].into_iter().flatten() {
+                    if !path.is_absolute() {
+                        return Err("workspace paths must be absolute".into());
+                    }
+                }
                 if let Some(policy) = linux_isolation {
                     crate::linux::validate(policy).map_err(|e| format!("linux_isolation: {e}"))?;
                 }
@@ -300,8 +378,28 @@ impl Config {
             Some(other) => other.cache.clone(),
             None => ArtifactCache::configured(config.database().map(ToOwned::to_owned))?,
         };
-        if config.cache.is_some() && !matches!(config.engine, Engine::Embedded { .. }) {
-            return Err("tree workspaces require embedded_v8".into());
+        if config.cache.is_some() && matches!(config.engine, Engine::Node { .. }) {
+            return Err("tree workspaces require embedded_v8 or native_linux".into());
+        }
+        #[cfg(target_os = "linux")]
+        if let (
+            true,
+            Engine::Native {
+                workspace_db,
+                workspace_copies,
+                checkouts,
+                ..
+            },
+        ) = (config.cache.is_some(), &mut config.engine)
+        {
+            let parent = match (workspace_copies, workspace_db) {
+                (Some(path), _) => path.clone(),
+                (None, Some(path)) => path.with_extension("copies"),
+                (None, None) => return Err("native workspaces require workspace_copies".into()),
+            };
+            let opened = crate::checkout::Checkouts::open(&parent)
+                .map_err(|e| format!("workspace_copies: {e}"))?;
+            *checkouts = Some(Arc::new(opened));
         }
         if config.cache.is_none() && config.toolchain().is_some() {
             return Err("offline toolchain requires workspace storage".into());
@@ -328,24 +426,30 @@ impl Config {
     /// Find out before claiming work instead of failing every command.
     #[cfg(target_os = "linux")]
     fn probe_native(&self) -> Result<()> {
-        if !matches!(self.engine, Engine::Native { .. }) {
+        let Engine::Native { checkouts, .. } = &self.engine else {
             return Ok(());
-        }
+        };
         let shutdown = Arc::new(AtomicBool::new(false));
-        let digest = regional_agent::workspace_digest(&BTreeMap::new());
-        let result = Shell::new(self, "probe", shutdown).execute(
-            "echo ready",
-            &json!({}),
-            &digest,
-            &mut || false,
-        )?;
-        if result.exit_code != 0 || result.text != "ready\n" {
-            return Err(format!(
-                "native_linux cannot start a sandbox on this host: {}",
-                result.text
-            ));
+        let mut shell = Shell::new(self, "agent/probe/startup", shutdown);
+        let request = br#"{"command":"echo ready","files":{}}"#.to_vec();
+        let ready = match (checkouts, &self.cache) {
+            (Some(checkouts), Some(cache)) => {
+                let empty = checkouts.empty().map_err(|e| e.to_string())?;
+                let mut tree = Tree::empty(cache.open(&shell.key)?);
+                shell.run(
+                    request,
+                    Some(Mounted::new(&mut tree, Some(&empty))),
+                    &mut || false,
+                )
+            }
+            _ => shell.run(request, None, &mut || false),
+        };
+        match ready {
+            Ok(output) if output.exit_code == 0 && output.text == "ready\n" => Ok(()),
+            _ => Err("native_linux cannot start a sandbox on this host. \
+                 Run it by hand with a request on stdin to see why"
+                .into()),
         }
-        Ok(())
     }
 
     // Hash the installed bytes once per immutable deployment. Exclude absolute
@@ -385,6 +489,45 @@ impl Config {
                 return Err(std::io::Error::other(
                     "guest deployment changed during startup",
                 ));
+            }
+            Ok(())
+        }
+        #[cfg(target_os = "linux")]
+        fn hash_root(
+            hash: &mut Sha256Context,
+            root: &std::path::Path,
+            prefix: &str,
+        ) -> std::io::Result<()> {
+            use std::os::unix::fs::PermissionsExt;
+            let mut names = Vec::new();
+            for entry in fs::read_dir(root.join(prefix))? {
+                let name = entry?.file_name().into_string();
+                names.push(name.map_err(|_| std::io::Error::other("root name is not UTF-8"))?);
+            }
+            names.sort();
+            for name in names {
+                let name = if prefix.is_empty() {
+                    name
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                let path = root.join(&name);
+                let meta = path.symlink_metadata()?;
+                hash.update(&meta.permissions().mode().to_be_bytes());
+                if meta.is_file() {
+                    hash_file(hash, &name, &path)?;
+                    continue;
+                }
+                hash.update(&(name.len() as u64).to_be_bytes());
+                hash.update(name.as_bytes());
+                if meta.is_symlink() {
+                    let target = fs::read_link(&path)?.into_os_string().into_encoded_bytes();
+                    hash.update(&(target.len() as u64).to_be_bytes());
+                    hash.update(&target);
+                } else if meta.is_dir() {
+                    hash_root(hash, root, &name)?;
+                    hash.update(b"end");
+                }
             }
             Ok(())
         }
@@ -436,7 +579,7 @@ impl Config {
             #[cfg(target_os = "linux")]
             Engine::Native {
                 native_linux,
-                busybox,
+                system,
                 linux_isolation,
                 ..
             } => {
@@ -445,7 +588,13 @@ impl Config {
                     policy.fingerprint(&mut hash);
                 }
                 hash_file(&mut hash, "native_linux", native_linux)?;
-                hash_file(&mut hash, "busybox", busybox)?;
+                match system {
+                    System::Busybox(busybox) => hash_file(&mut hash, "busybox", &busybox.path)?,
+                    System::Root(root) => {
+                        hash.update(root.name.name().as_bytes());
+                        hash_root(&mut hash, &root.root, "")?;
+                    }
+                }
                 return Ok(encode_hex(hash.finish().as_ref()));
             }
         };
@@ -571,14 +720,31 @@ struct Launch {
     spawn: Duration,
 }
 
+/// A durable workspace attached to one command. The native guest reads its
+/// input from a host copy and returns only the edits.
+struct Mounted<'a> {
+    tree: &'a mut Tree,
+    checkout: Option<&'a std::path::Path>,
+}
+
+impl<'a> Mounted<'a> {
+    fn new(tree: &'a mut Tree, checkout: Option<&'a std::path::Path>) -> Self {
+        Self { tree, checkout }
+    }
+}
+
 impl Config {
     fn launch(
         &self,
         tree: bool,
+        checkout: Option<&std::path::Path>,
         preboot: bool,
         expired: &dyn Fn() -> bool,
         stop: &mut dyn FnMut() -> bool,
     ) -> std::result::Result<Launch, GuestError> {
+        // Only the native Linux guest reads a host copy.
+        #[cfg(not(target_os = "linux"))]
+        let _ = checkout;
         #[cfg(target_os = "linux")]
         let mut group = None;
         let mut rss_limit = None;
@@ -623,16 +789,28 @@ impl Config {
             #[cfg(target_os = "linux")]
             Engine::Native {
                 native_linux,
-                busybox,
+                system,
                 linux_isolation,
-                applets,
+                ..
             } => {
                 if preboot {
                     return Err("the native guest has nothing to preboot".into());
                 }
+                let path = |flag: &str, path: &std::path::Path| {
+                    let mut arg = std::ffi::OsString::from(flag);
+                    arg.push(path);
+                    arg
+                };
                 let mut cmd = Command::new(native_linux);
-                cmd.arg(format!("--busybox={}", busybox.display()))
-                    .arg(format!("--applets={applets}"));
+                match system {
+                    System::Busybox(busybox) => cmd
+                        .arg(path("--busybox=", &busybox.path))
+                        .arg(format!("--applets={}", busybox.applets)),
+                    System::Root(root) => cmd.arg(path("--root=", &root.root)),
+                };
+                if let Some(checkout) = checkout {
+                    cmd.arg(path("--checkout=", checkout));
+                }
                 if let Some(policy) = linux_isolation {
                     group = Some(policy.reserve(&mut cmd)?);
                 }
@@ -789,7 +967,7 @@ impl Shell {
     fn run(
         &mut self,
         request: Vec<u8>,
-        tree: Option<&mut Tree>,
+        workspace: Option<Mounted<'_>>,
         stop: &mut dyn FnMut() -> bool,
     ) -> std::result::Result<Output, GuestError> {
         // A maximum-size UTF-8 workspace may expand sixfold under JSON escaping.
@@ -797,7 +975,11 @@ impl Shell {
         let preparation = Instant::now();
         let deadline = preparation + Duration::from_secs(30);
         let expired = || self.shutdown.load(Ordering::Acquire) || Instant::now() >= deadline;
-        let mounted = tree.is_some();
+        let mounted = workspace.is_some();
+        let (tree, checkout) = match workspace {
+            Some(Mounted { tree, checkout }) => (Some(tree), checkout),
+            None => (None, None),
+        };
         let warm = self.ticket.as_mut().and_then(|ticket| ticket.take(mounted));
         let Launch {
             mut process,
@@ -812,7 +994,9 @@ impl Shell {
                 }
                 launch
             }
-            None => self.config.launch(mounted, false, &expired, stop)?,
+            None => self
+                .config
+                .launch(mounted, checkout, false, &expired, stop)?,
         };
         let indexed = images.as_ref().map_or(0, |i| i.indexed_bytes());
         let child = &mut process.child;
@@ -882,6 +1066,13 @@ impl Shell {
             if measure != result.timings.is_some() {
                 return Err("unexpected guest metrics".into());
             }
+            #[cfg(target_os = "linux")]
+            if matches!(self.config.engine, Engine::Native { .. })
+                && env::var_os("REGIONAL_WORKSPACE_METRICS").is_some()
+            {
+                let record = json!({"supervisedMs":start.elapsed().as_millis()});
+                eprintln!("workspace guest {record}");
+            }
             if let Some(timings) = &result.timings {
                 let mut record = json!(timings);
                 record["indexedBytes"] = json!(indexed);
@@ -936,7 +1127,30 @@ impl WorkspaceShell for Shell {
         let result = if let regional_agent::Tool::Exec { command } = tool {
             let data = serde_json::to_vec(&json!({"command":command,"files":{}}))
                 .map_err(|e| e.to_string())?;
-            match self.run(data, Some(&mut tree), stop) {
+            #[cfg(target_os = "linux")]
+            let slot = match &self.config.engine {
+                Engine::Native {
+                    checkouts: Some(checkouts),
+                    ..
+                } => Some((checkouts.clone(), checkouts.slot(&self.key))),
+                _ => None,
+            };
+            // Keep the copy still until the command and its edits are done.
+            #[cfg(target_os = "linux")]
+            let copy = slot
+                .as_ref()
+                .map(|(checkouts, slot)| checkouts.prepare(slot, cache, &self.key, digest))
+                .transpose()
+                .map_err(|e| format!("workspace copy unavailable: {e}"))?;
+            #[cfg(target_os = "linux")]
+            let checkout = copy.as_ref().map(|copy| copy.path().to_owned());
+            #[cfg(not(target_os = "linux"))]
+            let checkout: Option<PathBuf> = None;
+            match self.run(
+                data,
+                Some(Mounted::new(&mut tree, checkout.as_deref())),
+                stop,
+            ) {
                 Ok(out) if out.files.is_empty() => {
                     json!({"text":out.text,"exit_code":out.exit_code})
                 }

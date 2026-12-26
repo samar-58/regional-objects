@@ -260,7 +260,7 @@ fn put_checkout(checkout: &File, full: bool) -> io::Result<File> {
     let edits = directory(Path::new(ROOT))?;
     let layer = descriptor(&edits);
     let options = format!(
-        "userxattr,lowerdir={},upperdir={layer}/upper,workdir={layer}/work",
+        "userxattr,xino=off,lowerdir={},upperdir={layer}/upper,workdir={layer}/work",
         descriptor(checkout)
     );
     mount(

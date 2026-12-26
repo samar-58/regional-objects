@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, Metadata, OpenOptions},
-    io::{self, BufRead, BufReader, Read, Stdin, StdinLock, Write},
+    io::{self, BufRead, Read, StdinLock, Write},
     os::{
         fd::AsRawFd,
         unix::fs::{MetadataExt, OpenOptionsExt},
@@ -28,7 +28,7 @@ fn failed(step: &str, error: impl std::fmt::Display) -> Failure {
 
 /// The worker's private view of the attempt, starting from the pinned input.
 struct Workspace {
-    replies: BufReader<StdinLock<'static>>,
+    replies: StdinLock<'static>,
 }
 
 impl Workspace {
@@ -201,9 +201,8 @@ pub fn edits(upper: &File) -> Result<(), Failure> {
     if unsafe { libc::fchdir(upper.as_raw_fd()) } != 0 {
         return Err(failed("open edits", io::Error::last_os_error()));
     }
-    let stdin: Stdin = io::stdin();
     let mut workspace = Workspace {
-        replies: BufReader::new(stdin.lock()),
+        replies: io::stdin().lock(),
     };
     workspace.sync("", Path::new("."), true)
 }

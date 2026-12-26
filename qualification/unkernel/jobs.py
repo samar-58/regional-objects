@@ -217,7 +217,8 @@ class JobsDrill(Drill):
 
     def __init__(self, work, args):
         bin_dir = args.bin_dir.resolve()
-        guest = args.guest.resolve(strict=True)
+        native = getattr(args, "native", None)
+        guest = None if native else args.guest.resolve(strict=True)
         server = bin_dir / "regional-server"
         worker = bin_dir / "regional-worker"
         require(server.is_file(), f"missing regional-server binary: {server}")
@@ -255,6 +256,14 @@ class JobsDrill(Drill):
             "tenants": [TENANT],
             "workspace_db": str(self.db),
         }
+        if native:
+            guest = bin_dir / "regional-native-guest"
+            self.config = {
+                "native_linux": str(guest),
+                "busybox": str(native.resolve(strict=True)),
+                "tenants": [TENANT],
+                "workspace_db": str(self.db),
+            }
         self.lib = None
         self.report = {
             "backend": args.backend,
@@ -812,6 +821,8 @@ def main():
     parser.add_argument("--backend", choices=["sqlite", "log"], default="sqlite")
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/release")
     parser.add_argument("--guest", type=Path, default=ROOT / "guests/embedded/target/release/regional-embedded-guest")
+    parser.add_argument("--native", type=Path, metavar="BUSYBOX",
+                        help="use the native Linux guest from --bin-dir with this static BusyBox")
     args = parser.parse_args()
     if args.bun_tools and args.backend != "sqlite":
         parser.error("--bun-tools exercises a local worker and requires --backend sqlite")

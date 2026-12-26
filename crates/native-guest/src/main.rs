@@ -48,6 +48,8 @@ fn execute() -> Result<String, Failure> {
         stdin.read_to_end(&mut input)
     }
     .map_err(|e| Failure::request("invalid_request", format!("unreadable request: {e}")))?;
+    // Publishing edits reads the replies from the same stream.
+    drop(stdin);
     let request = Request::parse(&input)?;
     sandbox::run(&options, &request)?.encode()
 }
