@@ -1,0 +1,20 @@
+{
+  "backend": "docker",
+  "tenants": 2,
+  "work": "3000 million rounds",
+  "agents": 2,
+  "average_think_seconds": 1.0,
+  "builds": 4,
+  "seconds": 60.0,
+  "latency": {
+    "samples": 4,
+    "median_ms": 28612.7,
+    "p95_ms": 33484.4,
+    "max_ms": 33484.4
+  },
+  "host_cpu_ms_per_build": 45482.5,
+  "host_cores_used": 3.03,
+  "waiting_memory_mib": 20,
+  "waiting_cores": 0.006,
+  "working_memory_mib": 56
+}

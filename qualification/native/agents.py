@@ -29,6 +29,11 @@ from repair import BUILD, FIXED, PROJECT  # noqa: E402
 from run import child, loopback_port, request, require, send, summary, wait_for  # noqa: E402
 
 FILES = {**PROJECT, "count.ts": FIXED}
+# The same amount of arithmetic however fast the machine is, on two threads.
+BURN = """const {{Worker,isMainThread}}=require("worker_threads");
+if(isMainThread){{for(let i=0;i<2;i++)new Worker(__filename).on("message",console.log)}}
+else{{let h=1;for(let i=0;i<{rounds}e6;i++)h=Math.imul(h^i,16777619)>>>0;require("worker_threads").parentPort.postMessage("sum "+h)}}
+"""
 
 
 def busy_seconds():
@@ -61,7 +66,11 @@ class Host:
         self.cpu, self.seconds = busy_seconds() - self.cpu, time.monotonic() - self.began
 
 
-def verified(text):
+def verified(text, burned=False):
+    if burned:
+        lines = text.split("\n")[:-1]
+        require(len(lines) == 2 and lines[0] == lines[1] and lines[0].startswith("sum "), f"wrong sum: {text[:300]}")
+        return
     require("4 pass" in text and "0 fail" in text and "dist/app.js" in text, f"wrong build: {text[:300]}")
 
 
@@ -74,10 +83,12 @@ def native(args, stack, work):
         (path / "cgroup.subtree_control").write_text("+cpu +memory +pids")
     tokens = [secrets.token_hex(32) for _ in range(args.agents)]
     tenants, internal = [f"t{i}" for i in range(args.agents)], secrets.token_hex(32)
+    if args.one_tenant:
+        tenants, tokens = ["t0"], tokens[:1]
     bins, port = args.bin_dir.resolve(strict=True), loopback_port()
     config = work / "guest.json"
     config.write_text(json.dumps({
-        "native_linux": str(bins / "regional-native-guest"), "tenants": tenants,
+        "native_linux": str(bins / "regional-native-guest"), "tenants": tenants, "command_seconds": 600,
         "toolchain": {"name": "bun", "root": str(args.bun_root.resolve(strict=True))},
         "linux_isolation": {"cgroup_root": str(group / "guests"), "memory_mib": 512,
                             "pids_max": 128, "cpu_percent": 400}}))
@@ -85,30 +96,33 @@ def native(args, stack, work):
     server = stack.enter_context(child([bins / "regional-server"], work, output=log, env={
         "REGIONAL_BIND": f"127.0.0.1:{port}", "REGIONAL_DB": str(work / "authority.sqlite"),
         "REGIONAL_WORKER_TOKEN": internal,
-        "REGIONAL_LIMITS": json.dumps(dict(global_slots=128, tenant_slots=8, tenant_rps=2000, tenant_burst=4000)),
+        "REGIONAL_LIMITS": json.dumps(dict(global_slots=128, tenant_slots=120, tenant_rps=2000, tenant_burst=4000)),
         "REGIONAL_CREDENTIALS": json.dumps([dict(tenant=t, token=k, external_tools=True)
                                             for t, k in zip(tenants, tokens)])}))
     wait_for("server", lambda: request(port, "/internal/v1/limits", internal), [("server", server)])
     stack.enter_context(child([bins / "regional-worker"], work, output=log, env={
         "REGIONAL_RUNTIME_URL": f"http://127.0.0.1:{port}", "REGIONAL_WORKER_TOKEN": internal,
         "REGIONAL_MODEL": "external", "REGIONAL_GUEST_CONFIG": str(config),
-        "REGIONAL_WORKERS": str(args.slots)}))
-    path = "/v1/agent/worker"
+        "REGIONAL_WORKERS": str(args.slots), "REGIONAL_TENANT_WORKERS": str(args.slots if args.one_tenant else 1)}))
+
+    def address(i):
+        return (tokens[0], f"/v1/agent/worker-{i}") if args.one_tenant else (tokens[i], "/v1/agent/worker")
 
     def run(i, name, tools):
-        send(port, tokens[i], path, name, {"op": "run_tools", "run_id": name, "tools": tools})
-        deadline = time.monotonic() + 120
-        while (state := request(port, f"{path}/runs/{name}", tokens[i]))["status"] == "active":
+        token, path = address(i)
+        send(port, token, path, name, {"op": "run_tools", "run_id": name, "tools": tools})
+        deadline = time.monotonic() + 600
+        while (state := request(port, f"{path}/runs/{name}", token))["status"] == "active":
             require(time.monotonic() < deadline, "a build timed out")
             time.sleep(0.05)
         require(state["status"] == "completed", f"run ended {state['status']}")
         return state["calls"][-1]["result"]["text"]
 
     def prepare(i):
-        run(i, "files", [{"op": "write_file", "path": p, "content": c} for p, c in FILES.items()]
+        run(i, "files", [{"op": "write_file", "path": p, "content": c} for p, c in args.files.items()]
             + [{"op": "exec", "command": "echo ready"}])
 
-    return prepare, lambda i, n: verified(run(i, f"build-{n}", [{"op": "exec", "command": BUILD}]))
+    return prepare, lambda i, n: verified(run(i, f"build-{n}", [{"op": "exec", "command": args.command}]), args.burn)
 
 
 def docker(args, stack, work):
@@ -122,7 +136,7 @@ def docker(args, stack, work):
     def prepare(i):
         folder = work / str(i)
         folder.mkdir(mode=0o755)
-        for path, content in FILES.items():
+        for path, content in args.files.items():
             (folder / path).write_text(content)
         subprocess.run(["docker", "run", "-d", "--name", names[i], "--pull=never", "--network=none",
                         "--user", f"{os.getuid()}:{os.getgid()}", "--read-only", "--cap-drop=ALL",
@@ -133,10 +147,10 @@ def docker(args, stack, work):
                        check=True, capture_output=True)
 
     def build(i, _):
-        done = subprocess.run(["docker", "exec", names[i], "/bin/sh", "-c", BUILD],
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+        done = subprocess.run(["docker", "exec", names[i], "/bin/sh", "-c", args.command],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=600)
         require(done.returncode == 0, f"build failed: {done.stdout[:300]}")
-        verified(done.stdout)
+        verified(done.stdout, args.burn)
 
     return prepare, build
 
@@ -151,7 +165,13 @@ def main():
     parser.add_argument("--bun-root", type=Path)
     parser.add_argument("--image", default="oven/bun:1.3.1")
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/release")
+    parser.add_argument("--one-tenant", action="store_true", help="give every native agent to the same tenant")
+    parser.add_argument("--burn", type=int, metavar="ROUNDS",
+                        help="replace the build with this many million rounds of arithmetic on two threads")
     args = parser.parse_args()
+    args.files, args.command = FILES, BUILD
+    if args.burn:
+        args.files, args.command = {"burn.js": BURN.format(rounds=args.burn)}, "bun burn.js"
     os.umask(0o022)
     before = used_mib()
     with tempfile.TemporaryDirectory(prefix="ro-agents-") as directory, ExitStack() as stack:
@@ -176,7 +196,8 @@ def main():
             timings = [t for each in pool.map(live, range(args.agents)) for t in each]
         average = sum(host.samples) / len(host.samples)
         print(json.dumps({
-            "backend": args.backend, "agents": args.agents, "average_think_seconds": args.think,
+            "backend": args.backend, "tenants": 1 if args.one_tenant else args.agents,
+            "work": f"{args.burn} million rounds" if args.burn else "bun test and bundle", "agents": args.agents, "average_think_seconds": args.think,
             "builds": len(timings), "seconds": round(host.seconds, 1), "latency": summary(timings),
             "host_cpu_ms_per_build": round(host.cpu * 1000 / len(timings), 1),
             "host_cores_used": round(host.cpu / host.seconds, 2),

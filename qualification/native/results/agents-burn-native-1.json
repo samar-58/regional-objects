@@ -1,0 +1,20 @@
+{
+  "backend": "native",
+  "tenants": 2,
+  "work": "3000 million rounds",
+  "agents": 2,
+  "average_think_seconds": 1.0,
+  "builds": 4,
+  "seconds": 64.8,
+  "latency": {
+    "samples": 4,
+    "median_ms": 30336.7,
+    "p95_ms": 36934.2,
+    "max_ms": 36934.2
+  },
+  "host_cpu_ms_per_build": 56077.5,
+  "host_cores_used": 3.46,
+  "waiting_memory_mib": -4,
+  "waiting_cores": 0.01,
+  "working_memory_mib": 21
+}

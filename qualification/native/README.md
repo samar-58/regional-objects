@@ -35,6 +35,21 @@ Same Azure machine as above, one 40-second run each. CPU and memory cover the wh
 
 Raw results: [native 100](results/agents-native-100.json), [Docker 100](results/agents-docker-100.json), [native 500](results/agents-native-500.json) and [Docker 500](results/agents-docker-500.json)
 
+Those native agents each had their own tenant. With all 500 in one tenant and `REGIONAL_TENANT_WORKERS=8`, 1,980 builds finished with a 178 ms median. [Raw result](results/agents-native-500-one-tenant.json)
+
+## Long, heavy work
+
+When a job is nearly all computation, the sandbox has little left to save. Two agents each ran the same fixed amount of arithmetic on two threads, about 30 seconds per job.
+
+| CPU per job | Run 1 | Run 2 |
+| --- | ---: | ---: |
+| Native | 56.1 s | 46.3 s |
+| Docker | 45.5 s | 51.6 s |
+
+The runs differ by more than the two systems do, so call it a tie. Four jobs each. Raw results: native [1](results/agents-burn-native-1.json) and [2](results/agents-burn-native-2.json), Docker [1](results/agents-burn-docker-1.json) and [2](results/agents-burn-docker-2.json)
+
+[long.py](long.py) checks that long commands survive a server restart, a lost worker, cancellation and a timeout.
+
 ## Opening a large project
 
 [scale.py](scale.py) runs a short job on a project of 5,000 files.
