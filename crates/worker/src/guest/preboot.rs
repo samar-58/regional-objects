@@ -12,6 +12,12 @@ use std::{
 
 const READY: &[u8] = b"{\"ready\":true}\n";
 const BOOT_LIMIT: Duration = Duration::from_secs(5);
+// Checkout arrives on the channel and wakes the monitor immediately. The
+// longer interval only applies while a ready child is idle, where checking
+// liveness and the memory limit every 20 ms adds wakeups without improving
+// request latency.
+const IDLE_POLL: Duration = Duration::from_millis(100);
+const BOOT_POLL: Duration = Duration::from_millis(1);
 
 fn metric(event: &str) {
     if env::var_os("REGIONAL_WORKSPACE_METRICS").is_some() {
@@ -202,13 +208,10 @@ fn monitor(mut launch: Launch, until: Instant, rx: mpsc::Receiver<bool>) -> Opti
             return ready.then_some(launch);
         }
         // Poll tightly while waiting for the child's ready greeting so a fast
-        // boot isn't penalized by up to 20 ms; once ready, rx.recv_timeout
-        // wakes immediately on checkout while still checking RSS/liveness.
-        let poll = if ready {
-            Duration::from_millis(20)
-        } else {
-            Duration::from_millis(1)
-        };
+        // boot isn't penalized. Once ready, checkout wakes immediately through
+        // the channel. The slower idle poll bounds liveness, RSS and TTL
+        // detection without burning a wakeup every 20 ms.
+        let poll = if ready { IDLE_POLL } else { BOOT_POLL };
         let wait = poll.min(deadline.saturating_duration_since(Instant::now()));
         match rx.recv_timeout(wait) {
             Ok(true) => checkout = true,
