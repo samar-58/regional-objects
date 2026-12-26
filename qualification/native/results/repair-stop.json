@@ -1,0 +1,87 @@
+{
+  "blockError": null,
+  "drainSeconds": 2.300000005561742e-06,
+  "manifestSha256": "d932cbbecc05549e7fb4f1b9bf5884a6399f0a9cdc850cba8c8ef5b0b28a504e",
+  "metadata": {
+    "backend": "container",
+    "dirtyCheckout": true,
+    "docker": "29.1.3",
+    "gitHead": "ddef8802b9efd45b8d51be9e75c31e8f1439d237",
+    "host": {
+      "architecture": "x86_64",
+      "kernel": "7.0.0-1027-azure",
+      "logicalCPUs": 4,
+      "memoryBytes": 16760279040,
+      "model": "AMD EPYC 7763 64-Core Processor",
+      "os": "Linux",
+      "python": "3.12.3"
+    },
+    "image": "sha256:9c5d3c92b234b4708198577d2f39aab7397a242a40da7c2f059e51b9dc62b408",
+    "platform": "linux/amd64",
+    "policy": "stop"
+  },
+  "resources": {
+    "cpuSeconds": 19.740586,
+    "errors": [],
+    "groups": [
+      {
+        "cpuUs": 9071539,
+        "group": "robenche215cc974ebd.slice",
+        "lifetimePeakBytes": 36675584,
+        "oomKills": 0,
+        "rbytes": 0,
+        "wbytes": 8933376
+      },
+      {
+        "cpuUs": 3072391,
+        "group": "docker.service",
+        "lifetimePeakBytes": 427069440,
+        "oomKills": 0,
+        "rbytes": 0,
+        "wbytes": 12533760
+      },
+      {
+        "cpuUs": 7596656,
+        "group": "containerd.service",
+        "lifetimePeakBytes": 467308544,
+        "oomKills": 0,
+        "rbytes": 0,
+        "wbytes": 28266496
+      }
+    ],
+    "hostBusySeconds": 20.75,
+    "hostMinusGroupsSeconds": 1.0094139999999996,
+    "hostStealSeconds": 0.0,
+    "maxGapMs": 101.54,
+    "members": [
+      "container",
+      "containerd",
+      "dockerd",
+      "driver"
+    ],
+    "memoryGiBSeconds": 20.714464520614214,
+    "samples": 257,
+    "valid": true,
+    "workspaceGrowthBytes": 389120
+  },
+  "startupSeconds": 0.10949854099999357,
+  "summary": {
+    "admittedJobs": 60,
+    "cpuSecondsPerVerified": 0.6580195333333333,
+    "distinctBundles": 1,
+    "launchesObserved": 60,
+    "memoryGiBSecondsPerVerified": 0.6904821506871405,
+    "observationSeconds": 25.6451450510001,
+    "offered": 30,
+    "outcomes": {
+      "verified": 30
+    },
+    "p95ExcludingWaitMs": 24705.734,
+    "qualityPassed": true,
+    "started": 30,
+    "terminalJobsObserved": 60,
+    "verified": 30,
+    "verifiedPerServerHour": 4211.323421459387
+  },
+  "version": 1
+}

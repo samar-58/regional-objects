@@ -1,0 +1,72 @@
+{
+  "blockError": null,
+  "drainSeconds": 0.006436932000042361,
+  "manifestSha256": "d932cbbecc05549e7fb4f1b9bf5884a6399f0a9cdc850cba8c8ef5b0b28a504e",
+  "metadata": {
+    "backend": "native",
+    "bunSha256": "e2bbbaebeac6411bbd6ecd0237ce7bb6fb5f9df64d8e4c52b1cbbbdd89b2680c",
+    "dirtyCheckout": true,
+    "gitHead": "ddef8802b9efd45b8d51be9e75c31e8f1439d237",
+    "guestSha256": "3507ab4c80715bd6cfc02e61f01430fa180e9eb24c19c6c885c13c4b65b9fbf1",
+    "host": {
+      "architecture": "x86_64",
+      "kernel": "7.0.0-1027-azure",
+      "logicalCPUs": 4,
+      "memoryBytes": 16760279040,
+      "model": "AMD EPYC 7763 64-Core Processor",
+      "os": "Linux",
+      "python": "3.12.3"
+    },
+    "image": "347e2915dc006154deca2597ba9d114f8aaf8a15b24bf501c425ff49aac81bbd",
+    "serverSha256": "9cb7c632df4510bfd2f811d3f463d76bde7b780326465e9c15871c88c4d194fd",
+    "workerSha256": "2222ae086e9aeb163f677d414a03bca364425cf84206295a07e3e659bdd520ef"
+  },
+  "resources": {
+    "cpuSeconds": 4.153772,
+    "errors": [],
+    "groups": [
+      {
+        "cpuUs": 4153772,
+        "group": "robenchf00b214c36f8.slice",
+        "lifetimePeakBytes": 51204096,
+        "oomKills": 0,
+        "rbytes": 0,
+        "wbytes": 39403520
+      }
+    ],
+    "hostBusySeconds": 4.17999999999995,
+    "hostMinusGroupsSeconds": 0.026227999999949958,
+    "hostStealSeconds": 0.0,
+    "maxGapMs": 100.73,
+    "members": [
+      "driver",
+      "guest",
+      "owner",
+      "worker"
+    ],
+    "memoryGiBSeconds": 0.22943827226314945,
+    "samples": 76,
+    "valid": true,
+    "workspaceGrowthBytes": 5320704
+  },
+  "startupSeconds": 1.1096632660000978,
+  "summary": {
+    "admittedJobs": 60,
+    "cpuSecondsPerVerified": 0.13845906666666666,
+    "distinctBundles": 1,
+    "launchesObserved": 60,
+    "memoryGiBSecondsPerVerified": 0.007647942408771648,
+    "observationSeconds": 7.468199441000024,
+    "offered": 30,
+    "outcomes": {
+      "verified": 30
+    },
+    "p95ExcludingWaitMs": 6134.807,
+    "qualityPassed": true,
+    "started": 30,
+    "terminalJobsObserved": 60,
+    "verified": 30,
+    "verifiedPerServerHour": 14461.31706219382
+  },
+  "version": 1
+}

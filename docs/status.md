@@ -12,6 +12,7 @@ The [CI workflow](../.github/workflows/rust.yml) runs the Rust workspace, the Li
 | Receipts, approvals and files survive killing the server and worker | [Smoke test](../ops/demo/README.md) |
 | The replicated log keeps accepting writes with two of three local replicas | [Commit-path results](../qualification/v2-commit/README.md) |
 | 10,000 sleeping agents use 22 MiB, and one wakes in about 0.4 s | [Sleeping agents](../qualification/fleet/README.md) |
+| The native Linux guest saves the same files as the embedded one, and a Bun repair uses less CPU than Docker | [Native builds](../qualification/native/README.md) |
 | 100,000 sleeping objects need no running process | [Density report](../qualification/density/REPORT.md) |
 | A backup restores onto a fresh disk | [Workspace recovery](../qualification/unkernel/workspace-recovery.md) |
 
