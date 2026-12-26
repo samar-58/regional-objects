@@ -47,6 +47,14 @@ def processes():
     return {int(p): (int(q), int(r)) for p, q, r in (row.split() for row in rows if row.strip())}
 
 
+def cpu_ms(*pids):
+    """CPU used by these processes and every child they have waited for. Linux only."""
+    if platform.system() != "Linux":
+        return None
+    fields = [Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split() for pid in pids]
+    return sum(int(n) for f in fields for n in f[11:15]) * 1000 / os.sysconf("SC_CLK_TCK")
+
+
 def wait_run(port, token, i, run, timeout, interval):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -72,17 +80,23 @@ def main():
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/release")
     parser.add_argument("--guest", type=Path,
                         default=ROOT / "guests/embedded/target/release/regional-embedded-guest")
+    parser.add_argument("--native", type=Path, metavar="BUSYBOX",
+                        help="use the native Linux guest from --bin-dir with this static BusyBox")
     args = parser.parse_args()
     require(0 < args.wakes <= args.agents, "wakes must be between 1 and the number of agents")
-    bins, guest = args.bin_dir.resolve(strict=True), args.guest.resolve(strict=True)
+    bins = args.bin_dir.resolve(strict=True)
+    if args.native:
+        engine = {"native_linux": str(bins / "regional-native-guest"),
+                  "busybox": str(args.native.resolve(strict=True))}
+    else:
+        engine = {"embedded_v8": str(args.guest.resolve(strict=True)), "wasm_baseline_only": True}
     token, internal = secrets.token_hex(32), secrets.token_hex(32)
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="ro-fleet-") as directory, ExitStack() as stack:
         work = Path(directory)
         db = work / "authority.sqlite"
         config = work / "guest.json"
-        config.write_text(json.dumps({"embedded_v8": str(guest), "tenants": [TENANT],
-                                      "wasm_baseline_only": True}))
+        config.write_text(json.dumps({**engine, "tenants": [TENANT]}))
         log = stack.enter_context((work / "log").open("wb"))
 
         def start(processes_stack):
@@ -127,6 +141,7 @@ def main():
                 "worker_rss_mib": round(table[worker.pid][1] / 1024, 1), "sandboxes": 0}
 
         timings = []
+        cpu = cpu_ms(server.pid, worker.pid)
         for i in random.Random(args.seed).sample(range(args.agents), args.wakes):
             start_time = time.monotonic()
             send(port, token, path(i), "wake", {"op": "run_tools", "run_id": "wake", "tools": [
@@ -136,11 +151,13 @@ def main():
             require(state["calls"][0]["result"]["text"] == secret(i), f"agent {i} read the wrong memory")
             require(request(port, path(i), token)["files"] == {"memory.txt": secret(i) + "awake\n"},
                     f"agent {i} did not save its edit")
+        spent = cpu_ms(server.pid, worker.pid)
         print(json.dumps({
-            "agents": args.agents, "host": f"{platform.system()} {platform.machine()}",
+            "agents": args.agents, "guest": "native" if args.native else "embedded", "host": f"{platform.system()} {platform.machine()}",
             "create_seconds": round(created, 1), "database_mib": round(size / 2**20, 1),
             "kib_per_agent": round(size / 1024 / args.agents, 1),
             "restart_ready_seconds": round(ready, 2), "idle": idle, "wake": summary(timings),
+            "cpu_ms_per_wake": None if cpu is None else round((spent - cpu) / len(timings), 1),
             "wake_timings_ms": [round(t, 1) for t in timings]}, indent=2))
 
 

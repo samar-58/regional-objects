@@ -1,0 +1,17 @@
+{
+  "guest": "native",
+  "host": "Linux x86_64",
+  "cpus": 4,
+  "writer": "server",
+  "tenants": 32,
+  "seconds": 30.2,
+  "commands": 3505,
+  "commands_per_second": 116.1,
+  "latency": {
+    "samples": 3505,
+    "median_ms": 272.5,
+    "p95_ms": 383.9,
+    "max_ms": 500.5
+  },
+  "cpu_ms_per_command": 27.8
+}

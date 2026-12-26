@@ -47,8 +47,15 @@ pub fn enter() -> io::Result<()> {
         SYS_madvise,
         SYS_brk,
         SYS_futex,
+        // V8 workers may still be starting when the filter lands. glibc
+        // registers rseq in each new thread and aborts if that is denied.
+        SYS_rseq,
         SYS_sched_yield,
         SYS_sched_getaffinity,
+        // V8's mutexes read their thread's priority. A denied read is logged
+        // to stderr, where it can follow the guest's JSON error.
+        SYS_sched_getparam,
+        SYS_sched_getscheduler,
         SYS_gettid,
         SYS_getpid,
         SYS_clock_gettime,

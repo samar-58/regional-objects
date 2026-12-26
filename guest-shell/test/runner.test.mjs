@@ -101,12 +101,12 @@ test("request rejections exit 2 before any guest runs", async () => {
     const r = await invoke(input);
     assert.equal(r.code, 2, `${code}: ${r.stderr}`);
     assert.equal(r.stdout, "");
-    assert.equal(r.error?.error, code);
+    assert.equal(r.error?.error, code, r.stderr);
     assert.ok(performance.now() - t0 < 5000);
   }
   const r = await invoke({ command: "ls", files: {} }, { args: ["--net=on"] });
-  assert.equal(r.code, 2);
-  assert.equal(r.error?.error, "invalid_request");
+  assert.equal(r.code, 2, r.stderr);
+  assert.equal(r.error?.error, "invalid_request", r.stderr);
 });
 
 const runFailures = [

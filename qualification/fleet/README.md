@@ -22,6 +22,29 @@ Raw results: [10,000](results/10k-m2.json) and [100,000](results/100k-m2.json)
 
 The 100,000 run was uneven. Its first 50 wakes had a median near 390 ms, then a slow stretch raised the overall figures. The cause is unknown. The database was 4.6 GiB on a machine with 8 GiB of memory, and other work ran on the machine while the agents were being created. Each size was run once.
 
+## Native guest on Linux
+
+The [native guest](../../crates/native-guest/README.md) uses the kernel's own isolation instead of booting an emulated Linux for each command. Both guests ran the same commands on an Azure `Standard_D4as_v4` with 4 vCPUs, 16 GiB of RAM and Ubuntu 24.04.
+
+| Measure | Embedded guest | Native guest |
+| --- | ---: | ---: |
+| Wake one of 10,000 agents, run and save, median | 423 ms | 30 ms |
+| The same at p95 | 438 ms | 40 ms |
+| CPU per wake, server and worker included | 412 ms | 13.5 ms |
+| Saved commands per second, 32 busy tenants | 5.0 | 116 |
+
+Each wake result is one run. The throughput runs lasted 30 seconds. A shorter 10-second run reached 141 commands per second, so expect some decline as agents collect history.
+
+Raw results: [embedded wakes](results/10k-azure-embedded.json), [native wakes](results/10k-azure-native.json), [embedded throughput](results/throughput-azure-embedded.json) and [native throughput](results/throughput-azure-native.json)
+
+```sh
+cargo build --release --locked -p regional-server -p regional-worker -p regional-native-guest
+python3 qualification/fleet/run.py --agents 10000 --wakes 300 --native /bin/busybox
+python3 qualification/fleet/throughput.py --tenants 32 --seconds 30 --remote --native /bin/busybox
+```
+
+The native guest shares the host kernel, so the two are not equal security boundaries. These are short BusyBox commands on small files. They say nothing about builds, other runtimes or hosted sandboxes.
+
 ## What this does not show
 
 - Agents woke one at a time over loopback, with no model calls. It says nothing about many agents waking together.

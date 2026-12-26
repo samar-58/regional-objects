@@ -104,8 +104,7 @@ mod tests {
                 rx.recv().unwrap();
                 denied(fs::File::open("/etc/hosts"));
             });
-            // spawn can return before glibc finishes registering rseq in the
-            // new thread. Install the process-wide filter only after startup.
+            // Test an established thread here. The startup race has its own test.
             ready.recv().unwrap();
             (tx, thread)
         };
@@ -128,5 +127,38 @@ mod tests {
         denied(TcpStream::connect(endpoint));
         denied(TcpListener::bind("127.0.0.1:0"));
         denied(Command::new("/usr/bin/true").status());
+    }
+
+    // JsRuntime starts V8's workers just before main installs the filter, so
+    // it can land while glibc is still initializing them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn threads_can_finish_starting_under_the_filter() {
+        const CHILD: &str = "REGIONAL_SANDBOX_STARTUP_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let threads: Vec<_> = (0..16).map(|_| std::thread::spawn(|| ())).collect();
+            super::enter_linux().unwrap();
+            for thread in threads {
+                thread.join().unwrap();
+            }
+            return;
+        }
+        // The filter is permanent, so each attempt needs a new process.
+        for attempt in 0..100 {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "isolation::tests::threads_can_finish_starting_under_the_filter",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "attempt {attempt}: {:?}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 }

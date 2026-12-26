@@ -1,10 +1,14 @@
 //! Watch only the open authority's WAL, never its private SQLite workspaces.
-//! A write may predate COMMIT or be rolled back. Delay and coalesce the hint,
-//! then query the published index. Reconciliation covers missed events.
+//! SQLite writes the WAL, syncs it, and only then publishes the commit in the
+//! WAL index. A sync can take many milliseconds, so wait for the index to change
+//! before sending one hint. Reconciliation covers missed events.
 use std::{
     fs::File,
     io,
-    os::fd::{AsRawFd, FromRawFd},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::fs::FileExt,
+    },
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -12,25 +16,61 @@ use std::{
         Arc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
+/// The first copy of the header in the WAL index. It holds a change counter and
+/// the last committed frame. https://www.sqlite.org/walformat.html
+type Published = [u8; 48];
+
+fn published(index: &File) -> io::Result<Published> {
+    let mut header = [0; 48];
+    index.read_exact_at(&mut header, 0)?;
+    Ok(header)
+}
+
+/// Wait for a commit newer than `seen`. A rolled back write never publishes one.
+fn commit(index: &File, seen: &Published, stop: &AtomicBool) -> io::Result<Option<Published>> {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut pause = Duration::from_micros(250);
+    loop {
+        let current = published(index)?;
+        if current != *seen {
+            return Ok(Some(current));
+        }
+        if Instant::now() >= deadline || stop.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(4));
+    }
+}
+
 pub fn watch(db: &Path, notify: SyncSender<()>, stop: Arc<AtomicBool>) -> io::Result<()> {
-    let mut path = db.canonicalize()?.into_os_string();
-    path.push("-wal");
-    let mut events = subscribe(Path::new(&path))?;
+    let sibling = |suffix| -> io::Result<_> {
+        let mut path = db.canonicalize()?.into_os_string();
+        path.push(suffix);
+        Ok(path)
+    };
+    let mut events = subscribe(Path::new(&sibling("-wal")?))?;
+    let index = File::open(sibling("-shm")?)?;
+    let mut seen = published(&index)?;
     thread::Builder::new()
         .name("worker-wal".into())
         .spawn(move || {
             while !stop.load(Ordering::Acquire) {
-                match events() {
-                    Ok(true) => {
-                        thread::sleep(Duration::from_millis(1));
+                let change = events().and_then(|written| match written {
+                    true => commit(&index, &seen, &stop),
+                    false => Ok(None),
+                });
+                match change {
+                    Ok(Some(current)) => {
+                        seen = current;
                         if matches!(notify.try_send(()), Err(TrySendError::Disconnected(_))) {
                             break;
                         }
                     }
-                    Ok(false) => {}
+                    Ok(None) => {}
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                     Err(err) => {
                         eprintln!("worker WAL hints stopped: {err}");
@@ -133,6 +173,30 @@ mod tests {
     use regional_runtime::{Config, Runtime};
     use serde_json::json;
     use std::sync::mpsc::sync_channel;
+
+    #[test]
+    fn a_slow_sync_delays_the_hint_until_the_commit_is_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("authority.sqlite");
+        let file = |suffix: &str, bytes: &[u8]| {
+            std::fs::write(dir.path().join(format!("authority.sqlite{suffix}")), bytes).unwrap();
+        };
+        file("", b"");
+        file("-wal", b"");
+        file("-shm", &[0; 48]);
+        let (notify, wake) = sync_channel(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        watch(&path, notify, stop.clone()).unwrap();
+        file("-wal", b"frames");
+        assert!(wake.recv_timeout(Duration::from_millis(50)).is_err());
+        let index = File::options()
+            .write(true)
+            .open(dir.path().join("authority.sqlite-shm"))
+            .unwrap();
+        index.write_all_at(&[1; 48], 0).unwrap();
+        wake.recv_timeout(Duration::from_millis(400)).unwrap();
+        stop.store(true, Ordering::Release);
+    }
 
     #[test]
     fn independent_writer_wakes_discovery_but_read_only_scans_do_not() {

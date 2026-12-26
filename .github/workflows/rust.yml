@@ -69,6 +69,10 @@ jobs:
           cargo check --locked -p regional-worker --no-default-features
           cargo check --locked -p regional-server --no-default-features
           RO_TEST_BACKEND=log cargo test --locked -p regional-runtime --features replicated-log --test runtime scoped_ticks
+      - name: Allow the native guest to create its sandbox
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q busybox-static
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
       - run: cargo test --workspace --all-features --locked
       - name: Test backup and tenant recovery
@@ -103,5 +107,8 @@ jobs:
           node --check profiles/chromium/preview.mjs
           node --test profiles/chromium/preview.test.mjs
           npm test --prefix guest-shell
+          cargo build --locked -p regional-native-guest
+          REGIONAL_TEST_GUEST_BIN="$PWD/target/debug/regional-native-guest" node --test guest-shell/test/runner.test.mjs
           python3 -B ops/demo/external_agent.py
           python3 -B ops/demo/crash.py --pause 0
+          python3 -B ops/demo/crash.py --pause 0 --bin-dir target/debug --native /bin/busybox

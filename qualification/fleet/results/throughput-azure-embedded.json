@@ -1,0 +1,17 @@
+{
+  "guest": "embedded",
+  "host": "Linux x86_64",
+  "cpus": 4,
+  "writer": "server",
+  "tenants": 32,
+  "seconds": 32.7,
+  "commands": 165,
+  "commands_per_second": 5.0,
+  "latency": {
+    "samples": 165,
+    "median_ms": 6289.9,
+    "p95_ms": 7346.6,
+    "max_ms": 7621.2
+  },
+  "cpu_ms_per_command": 731.5
+}
