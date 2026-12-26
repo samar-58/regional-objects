@@ -1,0 +1,16 @@
+{
+  "agents": 30,
+  "installs_for_all_agents": 1,
+  "packages_mib_per_install": 77.0,
+  "first_install_seconds": 2.0,
+  "all_agents_checked_seconds": 48.5,
+  "all_agents_host_cpu_seconds": 191.0,
+  "recovered_from_lost_install_seconds": 38.2,
+  "one_test_run_ms": 108,
+  "npm_cache_mib": 61.6,
+  "docker": {
+    "seconds": 60.5,
+    "host_cpu_seconds": 222.4,
+    "packages_mib": 2030
+  }
+}
