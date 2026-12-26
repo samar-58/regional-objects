@@ -30,6 +30,8 @@ def main():
     parser.add_argument("--guest", type=Path,
                         default=ROOT / "guests/embedded/target/release/regional-embedded-guest")
     parser.add_argument("--native", type=Path, metavar="BUSYBOX")
+    parser.add_argument("--remote", action="store_true",
+                        help="save through the server so one process owns every database write")
     args = parser.parse_args()
     bins = args.bin_dir.resolve(strict=True)
     engine = ({"native_linux": str(bins / "regional-native-guest"), "busybox": str(args.native.resolve(strict=True))}
@@ -50,7 +52,9 @@ def main():
                                                 for t, k in tokens.items()])}))
         wait_for("server", lambda: request(port, "/internal/v1/limits", internal), [("server", server)])
         worker = stack.enter_context(child([bins / "regional-worker"], work, output=log, env={
-            "REGIONAL_DB": db, "REGIONAL_MODEL": "external", "REGIONAL_GUEST_CONFIG": str(config),
+            **({"REGIONAL_RUNTIME_URL": f"http://127.0.0.1:{port}", "REGIONAL_WORKER_TOKEN": internal}
+               if args.remote else {"REGIONAL_DB": db}),
+            "REGIONAL_MODEL": "external", "REGIONAL_GUEST_CONFIG": str(config),
             "REGIONAL_WORKERS": str(min(64, args.tenants))}))
 
         def command(tenant, n):
@@ -84,7 +88,7 @@ def main():
         timings = [t for r in results for t in r]
         print(json.dumps({
             "guest": "native" if args.native else "embedded", "host": f"{platform.system()} {platform.machine()}",
-            "cpus": os.cpu_count(), "tenants": args.tenants, "seconds": round(elapsed, 1),
+            "cpus": os.cpu_count(), "writer": "server" if args.remote else "server and worker", "tenants": args.tenants, "seconds": round(elapsed, 1),
             "commands": len(timings), "commands_per_second": round(len(timings) / elapsed, 1),
             "latency": summary(timings),
             "cpu_ms_per_command": None if cpu is None else round((spent - cpu) / len(timings), 1)}, indent=2))
