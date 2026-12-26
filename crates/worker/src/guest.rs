@@ -55,6 +55,9 @@ enum Engine {
         native_linux: PathBuf,
         busybox: PathBuf,
         linux_isolation: Option<LinuxIsolation>,
+        /// The command names in this BusyBox, listed once at startup.
+        #[serde(skip)]
+        applets: String,
     },
 }
 
@@ -259,9 +262,19 @@ impl Config {
                 native_linux,
                 busybox,
                 linux_isolation,
+                applets,
             } => {
                 absolute(native_linux)?;
                 absolute(busybox)?;
+                let listed = Command::new(&*busybox)
+                    .arg("--list")
+                    .env_clear()
+                    .output()
+                    .map_err(|e| format!("busybox: {e}"))?;
+                *applets = String::from_utf8_lossy(&listed.stdout)
+                    .lines()
+                    .collect::<Vec<_>>()
+                    .join(",");
                 if let Some(policy) = linux_isolation {
                     crate::linux::validate(policy).map_err(|e| format!("linux_isolation: {e}"))?;
                 }
@@ -425,6 +438,7 @@ impl Config {
                 native_linux,
                 busybox,
                 linux_isolation,
+                ..
             } => {
                 hash.update(b"linux-native-v1");
                 if let Some(policy) = linux_isolation {
@@ -611,12 +625,14 @@ impl Config {
                 native_linux,
                 busybox,
                 linux_isolation,
+                applets,
             } => {
                 if preboot {
                     return Err("the native guest has nothing to preboot".into());
                 }
                 let mut cmd = Command::new(native_linux);
-                cmd.arg(format!("--busybox={}", busybox.display()));
+                cmd.arg(format!("--busybox={}", busybox.display()))
+                    .arg(format!("--applets={applets}"));
                 if let Some(policy) = linux_isolation {
                     group = Some(policy.reserve(&mut cmd)?);
                 }
@@ -664,8 +680,14 @@ impl Config {
         if measure {
             cmd.arg("--node-metrics");
         }
+        // The native guest limits its own CPU time. Without a hook here the
+        // standard library can spawn it without copying this process.
+        #[cfg(target_os = "linux")]
+        let limits_itself = matches!(self.engine, Engine::Native { .. });
+        #[cfg(not(target_os = "linux"))]
+        let limits_itself = false;
         #[cfg(unix)]
-        {
+        if !limits_itself {
             use std::os::unix::process::CommandExt;
             // Also bound a CPU-bound guest orphaned by abrupt worker death.
             unsafe {

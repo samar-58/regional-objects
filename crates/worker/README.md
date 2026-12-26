@@ -215,6 +215,10 @@ Use an immutable, matching worker and runner. The policy and all three positive 
 
 For short BusyBox commands with inline files, the [native guest](../native-guest/README.md) replaces the emulated machine with a kernel sandbox. It uses far less CPU per command and shares the host kernel. Set `native_linux` and `busybox` instead of `embedded_v8`. It accepts `linux_isolation` and rejects toolchains, preboot and `workspace_db`.
 
+### One database writer
+
+A worker given `REGIONAL_DB` writes to the same SQLite file as the server. Under load the two processes wait on each other's lock. Set `REGIONAL_RUNTIME_URL` and `REGIONAL_WORKER_TOKEN` instead, even on one machine, so the server commits everything and can group concurrent saves. On a 4-core VM with 16 busy tenants this raised throughput from 75 to 106 commands per second.
+
 ### Single-use BusyBox preboot
 
 Set `preboot_idle_ms` from 1 to 10,000 on an embedded BusyBox configuration to keep one booted guest ready after a command. The worker rejects it with the Node SDK host, a developer toolchain or a non-Unix host.

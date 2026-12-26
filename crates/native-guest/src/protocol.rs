@@ -44,6 +44,8 @@ pub struct Options {
     pub timeout: Duration,
     pub memory_mib: u64,
     pub busybox: PathBuf,
+    /// BusyBox command names. Listed from the binary when the caller has none.
+    pub applets: Option<Vec<String>>,
 }
 
 impl Options {
@@ -52,6 +54,7 @@ impl Options {
             timeout: Duration::from_secs(20),
             memory_mib: 64,
             busybox: "/bin/busybox".into(),
+            applets: None,
         };
         for arg in args {
             let number = |low: u64, high: u64| {
@@ -65,10 +68,18 @@ impl Options {
                         )
                     })
             };
-            match arg.split_once('=').map_or(arg.as_str(), |(name, _)| name) {
+            let (name, value) = arg.split_once('=').unwrap_or((&arg, ""));
+            match name {
                 "--timeout-ms" => options.timeout = Duration::from_millis(number(100, 600_000)?),
                 "--memory-mib" => options.memory_mib = number(32, 512)?,
-                "--busybox" => options.busybox = arg["--busybox=".len()..].into(),
+                "--busybox" if !value.is_empty() => options.busybox = value.into(),
+                "--applets" => {
+                    let names: Vec<_> = value.split(',').collect();
+                    if !names.iter().all(|name| valid_applet(name)) {
+                        return Err(Failure::request("invalid_request", "invalid applet name"));
+                    }
+                    options.applets = Some(names.into_iter().map(str::to_owned).collect());
+                }
                 // These tune or restrict the emulated guest. Isolation here is
                 // always on and there is no translator to disable.
                 "--no-jit" | "--linux-sandbox" if !arg.contains('=') => {}
@@ -82,6 +93,16 @@ impl Options {
         }
         Ok(options)
     }
+}
+
+/// Each name becomes a link in the guest's /bin.
+pub fn valid_applet(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-[".contains(&b))
 }
 
 #[derive(Debug, Deserialize)]
@@ -186,6 +207,8 @@ mod tests {
         let parsed = options(&["--timeout-ms=1500", "--memory-mib=128", "--busybox=/b"]).unwrap();
         assert_eq!(parsed.timeout, Duration::from_millis(1500));
         assert_eq!((parsed.memory_mib, parsed.busybox), (128, "/b".into()));
+        let parsed = options(&["--applets=sh,[,[["]).unwrap();
+        assert_eq!(parsed.applets.unwrap(), ["sh", "[", "[["]);
         for bad in [
             "--timeout-ms=99",
             "--timeout-ms",
@@ -193,6 +216,10 @@ mod tests {
             "--net=on",
             "--tree",
             "--no-jit=1",
+            "--busybox",
+            "--applets",
+            "--applets=",
+            "--applets=sh,../x",
         ] {
             assert_eq!(options(&[bad]).err().unwrap().exit, 2, "{bad}");
         }

@@ -4,7 +4,9 @@
 //! process is PID 1 of the command's namespace, so the kernel kills everything
 //! the command started when init exits. The shell runs the untrusted text.
 use crate::{
-    protocol::{Failure, Files, Options, Outcome, Request, MAX_FILES, MAX_FILE_BYTES},
+    protocol::{
+        valid_applet, Failure, Files, Options, Outcome, Request, MAX_FILES, MAX_FILE_BYTES,
+    },
     seccomp,
 };
 use std::{
@@ -133,7 +135,7 @@ fn isolate() -> Result<(), Failure> {
 
 /// Build the whole filesystem in memory over /tmp, which only this mount
 /// namespace can see. Init makes it the root before any untrusted code runs.
-fn build_root(busybox: &Path, applets: &str, files: &Files) -> io::Result<()> {
+fn build_root(busybox: &Path, applets: &[String], files: &Files) -> io::Result<()> {
     // Bind sources must belong to this mount namespace. Open this one before
     // the new root covers /tmp, in case it was installed there.
     let busybox = File::open(busybox)?;
@@ -191,7 +193,7 @@ fn build_root(busybox: &Path, applets: &str, files: &Files) -> io::Result<()> {
         "/tmp/bin/busybox",
         libc::MS_RDONLY | libc::MS_NODEV,
     )?;
-    for name in applets.lines().filter(|n| *n != "busybox") {
+    for name in applets.iter().filter(|n| *n != "busybox") {
         symlink("busybox", format!("/tmp/bin/{name}"))?;
     }
     for name in DEVICES {
@@ -505,19 +507,36 @@ fn collect(dir: &Path, prefix: &str, files: &mut Files) -> Result<(), Failure> {
     Ok(())
 }
 
-pub fn run(options: &Options, request: &Request) -> Result<Outcome, Failure> {
-    let deadline = Instant::now() + options.timeout;
-    let command = CString::new(request.command.as_str()).expect("validated command");
-    let listed = Command::new(&options.busybox)
+fn list_applets(busybox: &Path) -> Result<Vec<String>, Failure> {
+    let listed = Command::new(busybox)
         .arg("--list")
         .env_clear()
         .output()
         .context("list BusyBox commands")?;
-    let applets = String::from_utf8_lossy(&listed.stdout);
+    Ok(String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .filter(|name| valid_applet(name))
+        .map(str::to_owned)
+        .collect())
+}
+
+pub fn run(options: &Options, request: &Request) -> Result<Outcome, Failure> {
+    let deadline = Instant::now() + options.timeout;
+    let command = CString::new(request.command.as_str()).expect("validated command");
+    // Bound CPU here so the worker can spawn this process without forking.
+    limit(libc::RLIMIT_CPU as _, 30).context("limit CPU time")?;
+    let listed;
+    let applets = match &options.applets {
+        Some(names) => names,
+        None => {
+            listed = list_applets(&options.busybox)?;
+            &listed
+        }
+    };
     let filter = seccomp::program();
 
     isolate()?;
-    build_root(&options.busybox, &applets, &request.files).context("build guest root")?;
+    build_root(&options.busybox, applets, &request.files).context("build guest root")?;
     let (output, output_writer) = pipe().context("create pipe")?;
     let (status, status_writer) = pipe().context("create pipe")?;
     let (alive, alive_writer) = pipe().context("create pipe")?;
