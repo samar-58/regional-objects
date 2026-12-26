@@ -26,7 +26,11 @@ fn start(command: &str, args: &[&str]) -> Child {
 }
 
 fn run(command: &str) -> Value {
-    let output = start(command, &[]).wait_with_output().unwrap();
+    run_with(command, &[])
+}
+
+fn run_with(command: &str, args: &[&str]) -> Value {
+    let output = start(command, args).wait_with_output().unwrap();
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{command}: {error}");
     serde_json::from_slice(&output.stdout).unwrap()
@@ -74,12 +78,34 @@ fn escapes_are_denied() {
         "ls /proc/1/root/",
         "ls /proc/1/fd",
         "nsenter -t 1 -m true",
-        "hostname changed",
+        // Some versions of this tool ignore a refused call, so check the name.
+        "hostname changed; grep -q changed /proc/sys/kernel/hostname",
         "su -c true",
     ] {
-        let result = text(&format!("({attempt}) </dev/null >/dev/null 2>&1; echo $?"));
-        assert_ne!(result, "0\n", "{attempt} succeeded");
+        // A full root offers more tools and syscalls. This one is the host's own.
+        for args in [&[][..], &["--root=/"]] {
+            let command = format!("({attempt}) </dev/null >/dev/null 2>&1; echo $?");
+            let result = run_with(&command, args);
+            assert_ne!(result["text"], "0\n", "{attempt} succeeded with {args:?}");
+        }
     }
+}
+
+#[test]
+fn a_full_root_is_read_only_and_reaches_only_its_own_loopback() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let command = format!(
+        "touch /usr/x /etc/x /x 2>/dev/null || echo read-only
+         ls -d /home /root /run 2>/dev/null || echo hidden
+         (exec 3<>/dev/tcp/127.0.0.1/{port}) 2>/dev/null || echo isolated
+         echo $SECRET"
+    );
+    // Bash provides /dev/tcp. The host test above proves the port is open.
+    std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let script = format!("bash -c '{command}'");
+    let result = run_with(&script, &["--root=/"]);
+    assert_eq!(result["text"], "read-only\nhidden\nisolated\n\n");
 }
 
 #[test]

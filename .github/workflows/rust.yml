@@ -41,6 +41,14 @@ jobs:
           cargo build --locked -p regional-worker -p regional-server -p regional-replica --features regional-worker/log,regional-server/log
           python3 -B qualification/unkernel/jobs.py --bin-dir target/debug --backend sqlite --sdk
           python3 -B qualification/unkernel/jobs.py --bin-dir target/debug --backend log --sdk
+      - name: Compare the native guest's durable workspaces with the embedded guest
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q busybox-static
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          cargo build --locked -p regional-native-guest
+          python3 -B qualification/native/parity.py --bin-dir target/debug --native /bin/busybox
+          python3 -B qualification/unkernel/jobs.py --bin-dir target/debug --backend log --native /bin/busybox
+          python3 -B qualification/unkernel/jobs_recovery.py --bin-dir target/debug --native /bin/busybox
 
   verify:
     runs-on: ubuntu-latest

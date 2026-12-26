@@ -65,7 +65,7 @@ impl Checkouts {
             }
         }
         let mut random = [0; 8];
-        getrandom::fill(&mut random).map_err(io::Error::other)?;
+        getrandom::fill(&mut random).map_err(|e| io::Error::other(e.to_string()))?;
         let dir = parent.join(format!("{:016x}", u64::from_ne_bytes(random)));
         private(&dir)?;
         let staged = dir.join("starting");
