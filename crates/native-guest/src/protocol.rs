@@ -46,6 +46,10 @@ pub struct Options {
     pub busybox: PathBuf,
     /// BusyBox command names. Listed from the binary when the caller has none.
     pub applets: Option<Vec<String>>,
+    /// A complete Linux root to run in instead of BusyBox.
+    pub root: Option<PathBuf>,
+    /// A read-only checkout of the workspace. Edits return over the pipe.
+    pub checkout: Option<PathBuf>,
 }
 
 impl Options {
@@ -55,7 +59,10 @@ impl Options {
             memory_mib: 64,
             busybox: "/bin/busybox".into(),
             applets: None,
+            root: None,
+            checkout: None,
         };
+        let mut tree = false;
         for arg in args {
             let number = |low: u64, high: u64| {
                 arg.split_once('=')
@@ -73,6 +80,9 @@ impl Options {
                 "--timeout-ms" => options.timeout = Duration::from_millis(number(100, 600_000)?),
                 "--memory-mib" => options.memory_mib = number(32, 512)?,
                 "--busybox" if !value.is_empty() => options.busybox = value.into(),
+                "--root" if !value.is_empty() => options.root = Some(value.into()),
+                "--checkout" if !value.is_empty() => options.checkout = Some(value.into()),
+                "--tree" if !arg.contains('=') => tree = true,
                 "--applets" => {
                     let names: Vec<_> = value.split(',').collect();
                     if !names.iter().all(|name| valid_applet(name)) {
@@ -90,6 +100,12 @@ impl Options {
                     ))
                 }
             }
+        }
+        if tree != options.checkout.is_some() {
+            return Err(Failure::request(
+                "invalid_request",
+                "--tree and --checkout must be used together",
+            ));
         }
         Ok(options)
     }
@@ -207,6 +223,9 @@ mod tests {
         let parsed = options(&["--timeout-ms=1500", "--memory-mib=128", "--busybox=/b"]).unwrap();
         assert_eq!(parsed.timeout, Duration::from_millis(1500));
         assert_eq!((parsed.memory_mib, parsed.busybox), (128, "/b".into()));
+        let parsed = options(&["--tree", "--checkout=/c", "--root=/r"]).unwrap();
+        assert_eq!(parsed.checkout, Some("/c".into()));
+        assert_eq!(parsed.root, Some("/r".into()));
         let parsed = options(&["--applets=sh,[,[["]).unwrap();
         assert_eq!(parsed.applets.unwrap(), ["sh", "[", "[["]);
         for bad in [
@@ -215,6 +234,8 @@ mod tests {
             "--memory-mib=513",
             "--net=on",
             "--tree",
+            "--checkout=/c",
+            "--root",
             "--no-jit=1",
             "--busybox",
             "--applets",
