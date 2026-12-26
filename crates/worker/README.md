@@ -219,6 +219,10 @@ The [native guest](../native-guest/README.md) replaces the emulated machine with
 
 A worker given `REGIONAL_DB` writes to the same SQLite file as the server. Under load the two processes wait on each other's lock. Set `REGIONAL_RUNTIME_URL` and `REGIONAL_WORKER_TOKEN` instead, even on one machine, so the server commits everything and can group concurrent saves. On a 4-core VM with 16 busy tenants this raised throughput from 75 to 106 commands per second.
 
+### Several agents for one tenant
+
+A tenant has one running turn per worker process by default, so its agents take turns. Set `REGIONAL_TENANT_WORKERS`, up to `REGIONAL_WORKERS`, to let them run together. Every waiting tenant is still offered a slot before one tenant gets another. Long commands hold their slot until they finish, so leave room for other tenants. One agent still runs one command at a time.
+
 ### Single-use BusyBox preboot
 
 Set `preboot_idle_ms` from 1 to 10,000 on an embedded BusyBox configuration to keep one booted guest ready after a command. The worker rejects it with the Node SDK host, a developer toolchain or a non-Unix host.

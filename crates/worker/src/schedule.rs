@@ -6,10 +6,25 @@ use std::{
     ffi::OsStr,
 };
 
-#[derive(Default)]
 pub struct Schedule<'a> {
     tenants: VecDeque<Tenant>,
     memory: Option<GuestMemory<'a>>,
+    /// Turns one tenant may have running in this process.
+    per_tenant: usize,
+}
+
+impl Default for Schedule<'_> {
+    fn default() -> Self {
+        Self {
+            tenants: VecDeque::new(),
+            memory: None,
+            per_tenant: 1,
+        }
+    }
+}
+
+fn tenant(key: &str) -> &str {
+    key.split('/').nth(1).unwrap_or_default()
 }
 
 #[derive(Clone, Copy)]
@@ -22,7 +37,7 @@ impl GuestMemory<'_> {
     fn cost(&self, key: &str) -> u32 {
         // Match the grant checked by turn(). A granted turn can observe
         // different work by the time it claims, so reserve for its whole life.
-        let tenant = key.split('/').nth(1).unwrap_or_default();
+        let tenant = tenant(key);
         self.dispatch
             .select(key)
             .and_then(|tools| tools.guest)
@@ -37,11 +52,19 @@ struct Tenant {
 }
 
 impl<'a> Schedule<'a> {
-    pub fn load(dispatch: &'a Dispatch) -> Result<Self> {
-        Self::configured(
+    pub fn load(dispatch: &'a Dispatch, parallel: usize) -> Result<Self> {
+        let mut schedule = Self::configured(
             dispatch,
             env::var_os("REGIONAL_GUEST_MEMORY_MIB").as_deref(),
-        )
+        )?;
+        if let Some(value) = env::var_os("REGIONAL_TENANT_WORKERS") {
+            schedule.per_tenant = value
+                .to_str()
+                .and_then(|s| s.parse().ok())
+                .filter(|n| (1..=parallel).contains(n))
+                .ok_or("REGIONAL_TENANT_WORKERS must be 1..REGIONAL_WORKERS")?;
+        }
+        Ok(schedule)
     }
 
     fn configured(dispatch: &'a Dispatch, value: Option<&OsStr>) -> Result<Self> {
@@ -91,13 +114,36 @@ impl<'a> Schedule<'a> {
         active: &HashMap<String, (String, T)>,
     ) -> Vec<String> {
         let memory = self.memory;
-        self.admit(
-            keys,
-            parallel.saturating_sub(active.len()),
-            |tenant| active.contains_key(tenant),
-            self.available_mib(active).unwrap_or(0),
-            |key| memory.map_or(0, |m| m.cost(key)),
-        )
+        let cost = |key: &str| memory.map_or(0, |m| m.cost(key));
+        let mut keys = keys;
+        keys.retain(|key| !active.contains_key(key));
+        let mut turns = HashMap::<String, usize>::new();
+        for key in active.keys() {
+            *turns.entry(tenant(key).to_owned()).or_default() += 1;
+        }
+        let limit = self.per_tenant;
+        let mut available = self.available_mib(active).unwrap_or(0);
+        let mut batch = Vec::new();
+        // Each round gives every waiting tenant at most one more turn, so one
+        // tenant takes several slots only when others have been offered theirs.
+        for _ in 0..self.per_tenant {
+            let round = self.round(
+                keys.clone(),
+                parallel.saturating_sub(active.len() + batch.len()),
+                |name| turns.get(name).is_some_and(|n| *n >= limit),
+                &mut available,
+                cost,
+            );
+            if round.is_empty() {
+                break;
+            }
+            for key in &round {
+                *turns.entry(tenant(key).to_owned()).or_default() += 1;
+            }
+            keys.retain(|key| !round.contains(key));
+            batch.extend(round);
+        }
+        batch
     }
 
     #[cfg(test)]
@@ -110,14 +156,26 @@ impl<'a> Schedule<'a> {
         self.admit(keys, limit, busy, 0, |_| 0)
     }
 
-    // Preserve the position of every still-ready tenant and object. Sorting
-    // breaks ties only on first sight, so arrivals cannot jump the queue.
+    #[cfg(test)]
     fn admit(
         &mut self,
         keys: Vec<String>,
         limit: usize,
         busy: impl Fn(&str) -> bool,
         mut available: u32,
+        cost: impl Fn(&str) -> u32,
+    ) -> Vec<String> {
+        self.round(keys, limit, busy, &mut available, cost)
+    }
+
+    // Preserve the position of every still-ready tenant and object. Sorting
+    // breaks ties only on first sight, so arrivals cannot jump the queue.
+    fn round(
+        &mut self,
+        keys: Vec<String>,
+        limit: usize,
+        busy: impl Fn(&str) -> bool,
+        available: &mut u32,
         cost: impl Fn(&str) -> u32,
     ) -> Vec<String> {
         let mut ready = BTreeMap::<String, BTreeSet<String>>::new();
@@ -160,14 +218,14 @@ impl<'a> Schedule<'a> {
                 continue;
             }
             let required = cost(tenant.objects.front().unwrap());
-            if required > available {
+            if required > *available {
                 // Preserve this tenant's place and drain memory for it. A stream
                 // of smaller guests must not starve it. Host work may still fit.
-                available = 0;
+                *available = 0;
                 waiting.push_back(tenant);
                 continue;
             }
-            available -= required;
+            *available -= required;
             let key = tenant.objects.pop_front().unwrap();
             tenant.objects.push_back(key.clone());
             batch.push(key);
@@ -213,8 +271,8 @@ mod tests {
         let dispatch = guest_dispatch();
         let mut schedule = Schedule::configured(&dispatch, Some(OsStr::new("384"))).unwrap();
         let mut active = HashMap::from([
-            ("a".into(), ("agent/a/claimed".into(), ())),
-            ("host".into(), ("agent/host/model".into(), ())),
+            ("agent/a/claimed".into(), ("agent/a/claimed".into(), ())),
+            ("agent/host/model".into(), ("agent/host/model".into(), ())),
         ]);
         let keys = || {
             [
@@ -233,7 +291,7 @@ mod tests {
             schedule.dispatch(keys(), 5, &active),
             ["agent/b/one", "agent/x/no-grant"]
         );
-        active.insert("b".into(), ("agent/b/one".into(), ()));
+        active.insert("agent/b/one".into(), ("agent/b/one".into(), ()));
         assert_eq!(schedule.available_mib(&active), Some(0));
         assert_eq!(schedule.dispatch(keys(), 4, &active), ["agent/x/no-grant"]);
         assert!(schedule.dispatch(keys(), 3, &active).is_empty());
@@ -249,6 +307,37 @@ mod tests {
         let host = Dispatch::Unrouted(None);
         let mut host_only = Schedule::configured(&host, Some(OsStr::new("1"))).unwrap();
         assert_eq!(host_only.dispatch(keys(), 2, &active).len(), 2);
+    }
+
+    #[test]
+    fn one_tenant_fills_spare_slots_only_after_others_get_a_turn() {
+        let dispatch = guest_dispatch();
+        let mut schedule = Schedule::configured(&dispatch, Some(OsStr::new("768"))).unwrap();
+        schedule.per_tenant = 3;
+        let keys = |names: &[&str]| names.iter().map(|n| format!("agent/{n}")).collect();
+        let ready: Vec<String> = keys(&["a/1", "a/2", "a/3", "a/4", "b/1"]);
+        let mut active = HashMap::new();
+        let batch = schedule.dispatch(ready.clone(), 8, &active);
+        assert_eq!(batch, ["agent/a/1", "agent/b/1", "agent/a/2", "agent/a/3"]);
+        for key in batch {
+            active.insert(key.clone(), (key, ()));
+        }
+        // The tenant is at its limit, and a running object is never picked again.
+        assert!(schedule.dispatch(ready.clone(), 8, &active).is_empty());
+        active.remove("agent/a/2");
+        assert_eq!(schedule.dispatch(ready, 8, &active), ["agent/a/4"]);
+
+        // A guest waiting for memory stops later rounds from going around it.
+        let mut schedule = Schedule::configured(&dispatch, Some(OsStr::new("192"))).unwrap();
+        schedule.per_tenant = 3;
+        let batch = schedule.dispatch(
+            keys(&["a/1", "a/2", "b/1", "x/1", "x/2"]),
+            8,
+            &HashMap::<_, (_, ())>::new(),
+        );
+        assert_eq!(batch, ["agent/a/1", "agent/x/1", "agent/x/2"]);
+        let batch = schedule.dispatch(keys(&["a/2", "b/1"]), 8, &HashMap::<_, (_, ())>::new());
+        assert_eq!(batch, ["agent/b/1"]);
     }
 
     #[test]
